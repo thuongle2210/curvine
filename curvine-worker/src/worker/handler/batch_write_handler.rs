@@ -41,18 +41,11 @@ pub struct BatchWriteHandler {
     /// `BlockClient::write_commit_batch()` treat an aborted batch as
     /// committed); Cancel stays idempotent and successful.
     rolled_back: bool,
-    /// Rollback aborts that failed non-terminally (the block is still
-    /// `Writing`), replayed on the next Complete/Cancel instead of being
-    /// forgotten. Cancel answers `Ok` only once every entry landed; Complete
-    /// re-returns `rollback_error`. Like the per-block handler, the list does
-    /// not survive a connection drop: a block left `Writing` is then the
-    /// orphan sweep's.
+    /// Rollback aborts that left the block `Writing`, replayed on the next
+    /// Complete/Cancel. Dies with the handler; the master's delete frees it.
     pending_aborts: Vec<PendingAbort>,
-    /// The failure that triggered the rollback, re-returned by a retried
-    /// Complete while aborts are still parked so the client keeps seeing the
-    /// same cause. Only `IO` keeps its kind; every other kind is answered as
-    /// `Common` with the same message. Boxed: set on the failure path only,
-    /// and `BlockHandler` carries this struct by value.
+    /// The rollback's cause, re-returned by a retried Complete while aborts
+    /// are parked. Only `IO` keeps its kind. Boxed to keep `BlockHandler` small.
     rollback_error: Option<Box<(ErrorKind, String)>>,
     pub(crate) write_handler: WriteHandler,
 }
@@ -404,10 +397,8 @@ impl BatchWriteHandler {
                     "The block has been committed and data cannot be written anymore."
                 );
             }
-            // Aborts the rollback could not land are retried first: a Cancel
-            // is only "done" once every sibling is terminal, and a Complete
-            // gets the rollback's cause, as the client saw it the first time,
-            // whether the replay landed now or is still pending.
+            // Replay parked aborts first: Cancel is done once every sibling
+            // is terminal; Complete gets the rollback's cause either way.
             if !self.pending_aborts.is_empty() {
                 let still_pending = self.replay_pending_aborts();
                 if still_pending || commit {
@@ -1382,10 +1373,8 @@ mod tests {
 
     // ---- parked aborts: a rollback abort that fails is replayed ----
 
-    /// The first rollback abort fails transiently: the block is parked, the
-    /// siblings are freed. The retried Complete replays it, frees the block
-    /// and returns the rollback's cause; a further Complete gets the usual
-    /// "rolled back" refusal.
+    /// Transient abort failure parks the block; the retried Complete replays
+    /// it, frees it and returns the cause; a further Complete is refused.
     #[test]
     fn rollback_parks_a_transiently_failing_abort_and_complete_replays_it() -> CommonResult<()> {
         let store = store()?;
