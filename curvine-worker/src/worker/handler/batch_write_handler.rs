@@ -1076,6 +1076,8 @@ mod tests {
     struct FakeIO {
         flush_ok: bool,
         uncertain: bool,
+        /// `write_region` fails with "write timed out" when false.
+        write_ok: bool,
     }
 
     impl BlockIO for FakeIO {
@@ -1088,7 +1090,13 @@ mod tests {
         }
 
         fn write_region(&mut self, _region: &DataSlice) -> curvine_io::IOResult<()> {
-            Ok(())
+            if self.write_ok {
+                Ok(())
+            } else {
+                Err(curvine_io::IOError::new(std::io::Error::other(
+                    "write timed out",
+                )))
+            }
         }
 
         fn write_all(&mut self, _buf: &[u8]) -> curvine_io::IOResult<()> {
@@ -1228,6 +1236,7 @@ mod tests {
         FakeIO {
             flush_ok: true,
             uncertain: false,
+            write_ok: true,
         }
     }
 
@@ -1241,6 +1250,7 @@ mod tests {
                 FakeIO {
                     flush_ok: false,
                     uncertain: true,
+                    write_ok: true,
                 },
                 ok(),
             ],
@@ -1275,6 +1285,7 @@ mod tests {
                 FakeIO {
                     flush_ok: false,
                     uncertain: true,
+                    write_ok: true,
                 },
                 ok(),
             ],
@@ -1305,6 +1316,7 @@ mod tests {
                 FakeIO {
                     flush_ok: true,
                     uncertain: true,
+                    write_ok: true,
                 },
             ],
         )?;
@@ -1327,6 +1339,7 @@ mod tests {
                 FakeIO {
                     flush_ok: true,
                     uncertain: true,
+                    write_ok: true,
                 },
                 ok(),
                 ok(),
@@ -1454,6 +1467,7 @@ mod tests {
                 FakeIO {
                     flush_ok: true,
                     uncertain: true,
+                    write_ok: true,
                 },
                 ok(),
                 ok(),
@@ -1482,6 +1496,136 @@ mod tests {
         Ok(())
     }
 
+    // ---- Complete refuses a batch with a quarantined sibling ----
+
+    /// Sibling 2 already `Quarantined` in the raw meta, fresh handle, flush
+    /// fine: Complete refuses before any finalize; sibling 1 is freed.
+    #[test]
+    fn complete_with_quarantined_sibling_is_refused_and_finalizes_nothing() -> CommonResult<()> {
+        let (store, mut handler) = spdk_batch("batch-refuse-quarantined", vec![ok(), ok(), ok()])?;
+        store.abort_block_uncertain(&spdk_block(2, SPDK_BLOCK))?;
+        assert_eq!(raw_state(&store, 2)?, Some(BlockState::Quarantined));
+
+        let err = handler
+            .complete_batch(&spdk_commit_msg(7), true)
+            .unwrap_err();
+        assert!(err.to_string().contains("quarantined"), "{err}");
+        assert!(err.to_string().contains("[2]"), "names the sibling: {err}");
+
+        assert_eq!(
+            raw_state(&store, 1)?,
+            None,
+            "nothing finalized, certain sibling freed"
+        );
+        assert_eq!(
+            raw_state(&store, 2)?,
+            Some(BlockState::Quarantined),
+            "stays pinned"
+        );
+        assert_eq!(raw_state(&store, 3)?, None);
+        assert!(handler.rolled_back);
+        assert!(handler.is_commit);
+        assert!(handler.pending_aborts.is_empty());
+
+        // Refusal is terminal: retried Complete refused, Cancel Ok.
+        assert!(handler.complete_batch(&spdk_commit_msg(7), true).is_err());
+        handler.complete_batch(&spdk_commit_msg(7), false)?;
+        Ok(())
+    }
+
+    /// Mixed batch: 1 raw `Quarantined`, 2 sticky flag, 3 finalized by another
+    /// writer. Both offenders named and pinned; the foreign copy left alone.
+    #[test]
+    fn refusal_keeps_pinned_sibling_frees_certain_siblings_leaves_foreign_finalized_copy(
+    ) -> CommonResult<()> {
+        let (store, mut handler) = spdk_batch(
+            "batch-refuse-mixed",
+            vec![
+                ok(),
+                FakeIO {
+                    flush_ok: true,
+                    uncertain: true,
+                    write_ok: true,
+                },
+                ok(),
+            ],
+        )?;
+        store.abort_block_uncertain(&spdk_block(1, SPDK_BLOCK))?;
+        store.finalize_block(&spdk_block(3, 0))?;
+        assert!(store.get_block(3)?.is_final());
+
+        let err = handler
+            .complete_batch(&spdk_commit_msg(7), true)
+            .unwrap_err();
+        assert!(err.to_string().contains("[1, 2]"), "{err}");
+
+        assert_eq!(raw_state(&store, 1)?, Some(BlockState::Quarantined));
+        assert_eq!(raw_state(&store, 2)?, Some(BlockState::Quarantined));
+        assert!(
+            store.get_block(3)?.is_final(),
+            "foreign committed copy untouched"
+        );
+        assert!(handler.rolled_back);
+        Ok(())
+    }
+
+    /// Sibling 2's write times out mid-stream: quarantined at once, batch stays
+    /// open with all handles (guards `write_batch`'s error branch hand-back).
+    #[test]
+    fn batch_write_timeout_quarantines_the_sibling_and_complete_is_refused() -> CommonResult<()> {
+        let (store, mut handler) = spdk_batch(
+            "batch-write-timeout",
+            vec![
+                ok(),
+                FakeIO {
+                    flush_ok: true,
+                    uncertain: true,
+                    write_ok: false,
+                },
+                ok(),
+            ],
+        )?;
+        let available_before = store.read()?.available();
+
+        let files = (1..=3)
+            .map(|i| curvine_proto::FileWriteData {
+                path: format!("f{i}"),
+                content: vec![b'x'],
+            })
+            .collect();
+        let msg = Builder::new()
+            .code(RpcCode::WriteBlocksBatch)
+            .request(RequestStatus::Running)
+            .req_id(7)
+            .proto_header(FilesBatchWriteRequest {
+                files,
+                req_id: 7,
+                seq_id: 0,
+                component_info: None,
+            })
+            .build();
+        let err = handler.write_batch(&msg).unwrap_err();
+        assert!(err.to_string().contains("write timed out"), "{err}");
+
+        assert_eq!(raw_state(&store, 2)?, Some(BlockState::Quarantined));
+        assert_eq!(raw_state(&store, 1)?, Some(BlockState::Writing));
+        assert_eq!(raw_state(&store, 3)?, Some(BlockState::Writing));
+        assert_eq!(store.read()?.available(), available_before);
+        assert_eq!(handler.file.as_ref().map(Vec::len), Some(3), "handles kept");
+        assert_eq!(handler.context.as_ref().map(Vec::len), Some(3));
+        assert!(!handler.is_commit, "batch stays open");
+
+        let err = handler
+            .complete_batch(&spdk_commit_msg(7), true)
+            .unwrap_err();
+        assert!(err.to_string().contains("[2]"), "{err}");
+        assert_eq!(raw_state(&store, 2)?, Some(BlockState::Quarantined));
+        assert_eq!(raw_state(&store, 1)?, None);
+        assert_eq!(raw_state(&store, 3)?, None);
+        assert!(handler.rolled_back);
+        Ok(())
+    }
+
     /// Flag on sibling 2 (not the first): Complete must refuse before the
     /// first finalize, so sibling 1 is freed, not published.
     #[test]
@@ -1493,6 +1637,7 @@ mod tests {
                 FakeIO {
                     flush_ok: true,
                     uncertain: true,
+                    write_ok: true,
                 },
                 ok(),
             ],
@@ -1542,6 +1687,7 @@ mod tests {
                 FakeIO {
                     flush_ok: true,
                     uncertain: true,
+                    write_ok: true,
                 },
                 ok(),
             ],
