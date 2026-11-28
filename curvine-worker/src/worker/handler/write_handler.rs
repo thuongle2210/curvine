@@ -124,9 +124,8 @@ impl PendingAbort {
     }
 }
 
-/// Raw-meta verdict after an abort/finalize attempt. `Some` is terminal
-/// (safe to latch is_commit); `None` means still Writing or unreadable, so
-/// stay retryable. Shared by the per-block and batch handlers.
+/// Raw-meta verdict after an abort/finalize: `Some` is terminal (latch
+/// is_commit); `None` is still Writing or unreadable, so stay retryable.
 pub(crate) fn terminal_state(store: &BlockStore, block_id: i64) -> Option<Terminal> {
     match store.get_raw_block_opt(block_id) {
         Ok(Some(meta)) if meta.is_quarantined() => Some(Terminal::Quarantined),
@@ -511,9 +510,8 @@ impl WriteHandler {
         Ok(())
     }
 
-    /// Raw-meta verdict after an abort/finalize attempt. `Some` is terminal
-    /// (safe to latch is_commit); `None` means still Writing or unreadable,
-    /// so stay retryable.
+    /// Raw-meta verdict after an abort/finalize: `Some` is terminal (latch
+    /// is_commit); `None` is still Writing or unreadable, so stay retryable.
     fn terminal_state(&self, block_id: i64) -> Option<Terminal> {
         terminal_state(&self.store, block_id)
     }
