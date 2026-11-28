@@ -18,7 +18,7 @@ use crate::worker::handler::WriteHandler;
 use crate::worker::storage::BlockWriteContext;
 use curvine_core_error::err_box;
 use curvine_core_error::CommonResult;
-use curvine_error::FsResult;
+use curvine_error::{FsError, FsResult};
 use curvine_fs_api::RpcCode;
 use curvine_io::DataSlice;
 use curvine_model::{ExtendedBlock, ProtoUtils};
@@ -103,17 +103,25 @@ impl BatchWriteHandler {
         self.rollback_batch_with_evidence(start, &uncertain);
     }
 
-    /// Per-sibling sticky uncertain flags; a missing handle reads as certain.
+    /// Per-sibling evidence: the handle's sticky uncertain flag, or a raw meta
+    /// the write path already quarantined. A missing handle reads as certain.
     fn uncertain_evidence(&self) -> Vec<bool> {
-        self.file
-            .as_ref()
-            .map(|files| {
-                files
-                    .iter()
-                    .map(|file| file.as_ref().is_some_and(|f| f.has_uncertain_writes()))
-                    .collect()
+        let (Some(files), Some(contexts)) = (self.file.as_ref(), self.context.as_ref()) else {
+            return Vec::new();
+        };
+        files
+            .iter()
+            .zip(contexts.iter())
+            .map(|(file, context)| {
+                file.as_ref().is_some_and(|f| f.has_uncertain_writes())
+                    || self
+                        .store
+                        .get_raw_block_opt(context.block.id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|m| m.is_quarantined())
             })
-            .unwrap_or_default()
+            .collect()
     }
 
     /// [`Self::rollback_batch_from`] with the uncertain flags already read.
@@ -368,15 +376,27 @@ impl BatchWriteHandler {
             file.take();
         }
 
+        // Commit is all-or-nothing: an uncertain sibling anywhere refuses the
+        // batch before the first finalize, so nothing is published.
+        if commit {
+            let unpublishable: Vec<i64> = commit_blocks
+                .iter()
+                .zip(uncertain.iter())
+                .filter(|(_, &u)| u)
+                .map(|(block, _)| block.id)
+                .collect();
+            if !unpublishable.is_empty() {
+                self.rollback_batch_with_evidence(0, &uncertain);
+                return Err(FsError::io(std::io::Error::other(format!(
+                    "batch blocks {:?} write outcome uncertain, extent quarantined",
+                    unpublishable
+                ))));
+            }
+        }
+
         for (i, block) in commit_blocks.into_iter().enumerate() {
             let sibling_uncertain = uncertain.get(i).copied().unwrap_or(false);
-            let result: CommonResult<()> = if commit && sibling_uncertain {
-                // Data may still be in flight: never publish this extent.
-                err_box!(
-                    "block {} write outcome uncertain, extent quarantined",
-                    block.id
-                )
-            } else if commit {
+            let result: CommonResult<()> = if commit {
                 let checksum_hint = checksum_hints.get(i).cloned().flatten();
                 self.store
                     .finalize_block_with_checksum(&block, checksum_hint)
@@ -1257,6 +1277,92 @@ mod tests {
         );
         assert!(store.get_block(1).is_err());
         assert!(store.get_block(3).is_err());
+        Ok(())
+    }
+
+    /// Flag on sibling 2 (not the first): Complete must refuse before the
+    /// first finalize, so sibling 1 is freed, not published.
+    #[test]
+    fn complete_with_uncertain_later_sibling_finalizes_nothing() -> CommonResult<()> {
+        let (store, mut handler) = spdk_batch(
+            "batch-complete-uncertain-later",
+            vec![
+                ok(),
+                FakeIO {
+                    flush_ok: true,
+                    uncertain: true,
+                },
+                ok(),
+            ],
+        )?;
+
+        let err = handler
+            .complete_batch(&spdk_commit_msg(7), true)
+            .unwrap_err();
+        assert!(err.to_string().contains("[2]"), "names the sibling: {err}");
+
+        assert_eq!(raw_state(&store, 1)?, None, "must not be published");
+        assert_eq!(raw_state(&store, 2)?, Some(BlockState::Quarantined));
+        assert_eq!(raw_state(&store, 3)?, None);
+        assert!(handler.rolled_back);
+        Ok(())
+    }
+
+    /// Sibling 2 already quarantined in the raw meta (eager quarantine from an
+    /// earlier write), fresh handle with no flag: evidence still says
+    /// uncertain, Complete is refused, the sibling stays pinned.
+    #[test]
+    fn raw_quarantined_sibling_counts_as_uncertain_evidence() -> CommonResult<()> {
+        let (store, mut handler) = spdk_batch("batch-raw-quarantined", vec![ok(), ok(), ok()])?;
+        store.abort_block_uncertain(&spdk_block(2, SPDK_BLOCK))?;
+
+        assert_eq!(handler.uncertain_evidence(), vec![false, true, false]);
+        let err = handler
+            .complete_batch(&spdk_commit_msg(7), true)
+            .unwrap_err();
+        assert!(err.to_string().contains("[2]"), "{err}");
+        assert_eq!(raw_state(&store, 1)?, None);
+        assert_eq!(raw_state(&store, 2)?, Some(BlockState::Quarantined));
+        assert_eq!(raw_state(&store, 3)?, None);
+        Ok(())
+    }
+
+    /// An uncertain SPDK sibling whose extent another writer already
+    /// finalized is quarantined anyway (shared extent); a certain finalized
+    /// sibling is skipped. Pins the carve-out of the "left alone" rule.
+    #[test]
+    fn rollback_quarantines_uncertain_spdk_sibling_finalized_by_another_writer() -> CommonResult<()>
+    {
+        let (store, mut handler) = spdk_batch(
+            "batch-rollback-foreign-finalized",
+            vec![
+                ok(),
+                FakeIO {
+                    flush_ok: true,
+                    uncertain: true,
+                },
+                ok(),
+            ],
+        )?;
+        // Another writer finalizes siblings 2 and 3 on the shared extents.
+        store.finalize_block(&spdk_block(2, 0))?;
+        store.finalize_block(&spdk_block(3, 0))?;
+
+        // Roll back via req_id mismatch.
+        assert!(handler.complete_batch(&spdk_commit_msg(42), true).is_err());
+        assert!(handler.rolled_back);
+
+        assert_eq!(raw_state(&store, 1)?, None, "certain, this batch's: freed");
+        assert_eq!(
+            raw_state(&store, 2)?,
+            Some(BlockState::Quarantined),
+            "uncertain: quarantined even though another writer finalized it"
+        );
+        assert_eq!(
+            raw_state(&store, 3)?,
+            Some(BlockState::Finalized),
+            "certain, foreign committed copy: left alone"
+        );
         Ok(())
     }
 }
