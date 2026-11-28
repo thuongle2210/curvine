@@ -1498,10 +1498,8 @@ mod tests {
 
     // ---- Complete refuses a batch with a quarantined sibling ----
 
-    /// Sibling 2 was quarantined during the write (eager quarantine, raw meta
-    /// `Quarantined`, no sticky flag left on a fresh handle); flush is fine.
-    /// Complete must refuse before finalizing anything: sibling 1, which the
-    /// finalize loop would otherwise have published first, is freed instead.
+    /// Sibling 2 already `Quarantined` in the raw meta, fresh handle, flush
+    /// fine: Complete refuses before any finalize; sibling 1 is freed.
     #[test]
     fn complete_with_quarantined_sibling_is_refused_and_finalizes_nothing() -> CommonResult<()> {
         let (store, mut handler) = spdk_batch("batch-refuse-quarantined", vec![ok(), ok(), ok()])?;
@@ -1529,17 +1527,14 @@ mod tests {
         assert!(handler.is_commit);
         assert!(handler.pending_aborts.is_empty());
 
-        // The refusal is terminal for this batch: retried Complete is refused,
-        // Cancel is Ok.
+        // Refusal is terminal: retried Complete refused, Cancel Ok.
         assert!(handler.complete_batch(&spdk_commit_msg(7), true).is_err());
         handler.complete_batch(&spdk_commit_msg(7), false)?;
         Ok(())
     }
 
-    /// Mixed batch: sibling 1 quarantined in the raw meta, sibling 2 carries
-    /// the sticky flag, sibling 3 was finalized by another writer. The
-    /// refusal keeps both unpublishable siblings pinned, leaves the foreign
-    /// committed copy alone, and names both offenders.
+    /// Mixed batch: 1 raw `Quarantined`, 2 sticky flag, 3 finalized by another
+    /// writer. Both offenders named and pinned; the foreign copy left alone.
     #[test]
     fn refusal_keeps_pinned_sibling_frees_certain_siblings_leaves_foreign_finalized_copy(
     ) -> CommonResult<()> {
@@ -1574,11 +1569,8 @@ mod tests {
         Ok(())
     }
 
-    /// Sibling 2's mid-stream write times out: the per-block write path
-    /// quarantines it at once and the batch stays open with every handle in
-    /// place. Complete is then refused for that sibling, Cancel leaves it
-    /// pinned. Guards `write_batch`'s hand-rebuilt error branch, which must
-    /// hand the failing sibling's handle (and its sticky flag) back.
+    /// Sibling 2's write times out mid-stream: quarantined at once, batch stays
+    /// open with all handles (guards `write_batch`'s error branch hand-back).
     #[test]
     fn batch_write_timeout_quarantines_the_sibling_and_complete_is_refused() -> CommonResult<()> {
         let (store, mut handler) = spdk_batch(
