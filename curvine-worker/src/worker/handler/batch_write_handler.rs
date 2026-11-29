@@ -1727,6 +1727,7 @@ mod tests {
                 FakeIO {
                     flush_ok: true,
                     uncertain: true,
+                    write_ok: true,
                 },
             ],
         )?;
@@ -1759,6 +1760,7 @@ mod tests {
         let flagged = || FakeIO {
             flush_ok: true,
             uncertain: true,
+            write_ok: true,
         };
         let (store, mut handler) =
             spdk_batch("batch-cancel-two-flagged", vec![flagged(), ok(), flagged()])?;
