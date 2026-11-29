@@ -12,6 +12,7 @@
 #![cfg(feature = "spdk")]
 
 use crate::spdk_env::RetiredDmaRegistry;
+use crate::spdk_poller::SpdkCommandTerminalEvent;
 use bytes::BytesMut;
 use curvine_core_error::err_box;
 use curvine_io::BlockIO;
@@ -220,6 +221,18 @@ pub struct SpdkBdev {
     /// confirmed (timeout or synthesized completion); sticky like
     /// `qpair_dead`.
     uncertain_writes: AtomicBool,
+    /// Block this writer belongs to; `None` (readers, raw handles) never emits.
+    block_identity: Option<BlockIdentity>,
+    /// Sink for late genuine completions of uncertain commands.
+    terminal_tx: crossbeam::channel::Sender<SpdkCommandTerminalEvent>,
+}
+
+/// Identity a late terminal completion is reported with.
+#[derive(Debug, Clone, Copy)]
+struct BlockIdentity {
+    block_id: i64,
+    bdev_offset: i64,
+    extent_size: i64,
 }
 
 // SAFETY: owns qpair and DMA buffers exclusively
@@ -331,7 +344,32 @@ impl SpdkBdev {
                 inflight: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 retired_dma,
                 uncertain_writes: AtomicBool::new(false),
+                block_identity: None,
+                terminal_tx: env.terminal_event_sender(),
             })
+        }
+    }
+
+    /// Tag this writer so an uncertain command reports its genuine
+    /// completion with the block's identity.
+    pub fn set_block_identity(&mut self, block_id: i64, bdev_offset: i64, extent_size: i64) {
+        self.block_identity = Some(BlockIdentity {
+            block_id,
+            bdev_offset,
+            extent_size,
+        });
+    }
+
+    /// A write or flush turned uncertain: arm its completion for a terminal event.
+    fn mark_uncertain(&self, completion: &crate::spdk_poller::IoCompletion) {
+        self.uncertain_writes.store(true, Ordering::Release);
+        if let Some(id) = self.block_identity {
+            completion.arm_terminal_event(
+                self.terminal_tx.clone(),
+                id.block_id,
+                id.bdev_offset,
+                id.extent_size,
+            );
         }
     }
 
@@ -624,7 +662,7 @@ impl SpdkBdev {
                 {
                     // Timeout, synthesized status, or genuine device
                     // abort; none confirm the write did not reach disk.
-                    self.uncertain_writes.store(true, Ordering::Release);
+                    self.mark_uncertain(&completion);
                 }
                 return err_box!(
                     "NVMe write failed on '{}' at offset={}, len={}: {}",
@@ -669,7 +707,7 @@ impl SpdkBdev {
             {
                 // Timeout, synthesized status, or genuine device
                 // abort; none confirm the flush did not reach disk.
-                self.uncertain_writes.store(true, Ordering::Release);
+                self.mark_uncertain(&completion);
             }
             return err_box!(
                 "NVMe flush failed on '{}': {}",
@@ -1061,6 +1099,8 @@ mod test {
             inflight,
             retired_dma,
             uncertain_writes: AtomicBool::new(false),
+            block_identity: None,
+            terminal_tx: crossbeam::channel::unbounded().0,
         })
     }
 
@@ -1265,8 +1305,130 @@ mod test {
             inflight: Arc::new(AtomicUsize::new(0)),
             retired_dma: RetiredDmaRegistry::new(),
             uncertain_writes: AtomicBool::new(false),
+            block_identity: None,
+            terminal_tx: crossbeam::channel::unbounded().0,
         };
         (bdev, rx)
+    }
+
+    /// Replace the terminal sink so a test can observe emitted events.
+    fn terminal_events_of(
+        bdev: &mut SpdkBdev,
+    ) -> crossbeam::channel::Receiver<SpdkCommandTerminalEvent> {
+        let (tx, rx) = crossbeam::channel::unbounded();
+        bdev.terminal_tx = tx;
+        rx
+    }
+
+    /// A timed-out write reports the block identity on the late genuine callback.
+    #[test]
+    fn spdk_write_timeout_reports_late_genuine_completion() {
+        let (mut bdev, rx) = test_bdev_with_fake_channel(true);
+        bdev.set_block_identity(42, 1000, 4096);
+        let events = terminal_events_of(&mut bdev);
+
+        let err = bdev
+            .spdk_write(0, &[0u8; 512])
+            .expect_err("write should time out");
+        assert!(err.to_string().contains("NVMe write failed"), "{}", err);
+        assert!(bdev.has_uncertain_writes());
+        assert!(
+            events.try_recv().is_err(),
+            "no proof while the command is outstanding"
+        );
+
+        let req = rx.try_recv().expect("write submitted once");
+        assert!(req.completion.complete(0), "the late SPDK callback wins");
+        let event = events.try_recv().expect("genuine completion is reported");
+        assert_eq!(
+            event,
+            SpdkCommandTerminalEvent {
+                block_id: 42,
+                bdev_offset: 1000,
+                size: 4096,
+                success: true,
+            }
+        );
+        assert!(events.try_recv().is_err(), "exactly one event per command");
+        std::mem::forget(bdev);
+    }
+
+    /// A timed-out flush is armed the same way as a write.
+    #[test]
+    fn spdk_flush_timeout_reports_late_genuine_completion() {
+        let (mut bdev, rx) = test_bdev_with_fake_channel(true);
+        bdev.set_block_identity(43, 8192, 4096);
+        let events = terminal_events_of(&mut bdev);
+
+        bdev.spdk_flush().expect_err("flush should time out");
+        let req = rx.try_recv().expect("flush submitted once");
+        assert!(req.completion.complete(-libc::EIO));
+        let event = events
+            .try_recv()
+            .expect("late flush completion is reported");
+        assert_eq!(event.block_id, 43);
+        assert!(!event.success, "status is carried, not interpreted");
+        std::mem::forget(bdev);
+    }
+
+    /// A synthesized status is not proof: nothing is emitted.
+    #[test]
+    fn spdk_write_timeout_then_forced_completion_emits_nothing() {
+        let (mut bdev, rx) = test_bdev_with_fake_channel(true);
+        bdev.set_block_identity(44, 0, 4096);
+        let events = terminal_events_of(&mut bdev);
+
+        bdev.spdk_write(0, &[0u8; 512])
+            .expect_err("write should time out");
+        let req = rx.try_recv().expect("write submitted once");
+        assert!(req.completion.force_complete(-libc::EIO));
+        assert!(
+            events.try_recv().is_err(),
+            "force-completed command must not release the extent"
+        );
+        std::mem::forget(bdev);
+    }
+
+    /// A genuine abort status is terminal: the proof is emitted right away.
+    #[test]
+    fn spdk_write_uncertain_abort_status_reports_immediately() {
+        let (mut bdev, rx) = test_bdev_with_fake_channel(true);
+        bdev.set_block_identity(45, 0, 4096);
+        let events = terminal_events_of(&mut bdev);
+
+        let completer = std::thread::spawn(move || {
+            let req = rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("write submitted");
+            assert!(req.completion.complete(-0x08)); // ABORTED_SQ_DELETION
+        });
+        bdev.spdk_write(0, &[0u8; 512])
+            .expect_err("write should fail with the abort status");
+        completer.join().unwrap();
+        assert!(bdev.has_uncertain_writes());
+        let event = events
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("aborted command is already terminal");
+        assert_eq!(event.block_id, 45);
+        assert!(!event.success);
+        std::mem::forget(bdev);
+    }
+
+    /// Readers and raw handles carry no identity and never emit.
+    #[test]
+    fn spdk_write_timeout_without_identity_emits_no_terminal_event() {
+        let (mut bdev, rx) = test_bdev_with_fake_channel(true);
+        let events = terminal_events_of(&mut bdev);
+
+        bdev.spdk_write(0, &[0u8; 512])
+            .expect_err("write should time out");
+        let req = rx.try_recv().expect("write submitted once");
+        assert!(req.completion.complete(0));
+        assert!(
+            events.try_recv().is_err(),
+            "untagged handle must stay silent"
+        );
+        std::mem::forget(bdev);
     }
 
     #[test]

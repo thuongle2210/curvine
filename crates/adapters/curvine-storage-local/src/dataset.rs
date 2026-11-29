@@ -29,6 +29,26 @@ pub struct DirFreeRatio {
     pub free_ratio: f64,
 }
 
+/// Identity of a timed-out SPDK command whose genuine completion arrived.
+/// Every field must match the block's metadata for a release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuarantineReleaseProof {
+    pub block_id: i64,
+    pub bdev_offset: i64,
+    pub size: i64,
+}
+
+/// Result of applying a proof.
+#[derive(Debug, Clone)]
+pub enum QuarantineReleaseOutcome {
+    /// Exact match on a quarantined block: removed, extent freed.
+    Released(BlockMeta),
+    /// Same identity, not quarantined yet (retry pending). Keep the proof.
+    NotYetQuarantined,
+    /// No block, or a different identity under this id. Drop the proof.
+    Stale,
+}
+
 // block data collection.
 pub trait Dataset {
     // Total capacity
@@ -72,6 +92,15 @@ pub trait Dataset {
 
     // Delete a block.
     fn remove_block(&mut self, block: &ExtendedBlock) -> CommonResult<()>;
+
+    /// Release a quarantined extent on an exact proof; default never quarantines.
+    fn release_quarantined_block_with_proof(
+        &mut self,
+        proof: &QuarantineReleaseProof,
+    ) -> CommonResult<QuarantineReleaseOutcome> {
+        let _ = proof;
+        Ok(QuarantineReleaseOutcome::Stale)
+    }
 
     fn get_block_check(&self, id: i64) -> CommonResult<&BlockMeta> {
         match self.get_block(id) {

@@ -15,7 +15,7 @@
 use crate::worker::block::{BlockMeta, BlockState};
 use crate::worker::storage::{
     BlockChecksum, BlockDataset, BlockLayout, BlockReadContext, BlockTruncated, BlockWriteContext,
-    ChecksumVerify, Dataset,
+    ChecksumVerify, Dataset, QuarantineReleaseOutcome, QuarantineReleaseProof,
 };
 use crate::worker::Worker;
 use curvine_config::ClusterConf;
@@ -656,6 +656,18 @@ impl BlockStore {
                 e
             );
         }
+    }
+
+    /// Release a quarantined extent on an exact terminal proof, under the
+    /// stripe lock; see `Dataset::release_quarantined_block_with_proof`.
+    pub fn release_quarantined_block_with_proof(
+        &self,
+        proof: &QuarantineReleaseProof,
+    ) -> CommonResult<QuarantineReleaseOutcome> {
+        let _block_lock = self.block_lock(proof.block_id, "release_quarantine");
+        self.with_dataset_write("release_quarantine", |state| {
+            state.release_quarantined_block_with_proof(proof)
+        })
     }
 
     #[cfg(test)]

@@ -11,7 +11,7 @@ use crate::spdk_poller::{
 use crate::spdk_poller::{CtrlHandle, PollerConfig};
 use crate::spdk_poller::{
     IoRequest, RetiredQpair, RetiredQpairCleanup, RetiredQpairPollOutcome, RetiredQpairRegistry,
-    SpdkPoller, UnregisterResult,
+    SpdkCommandTerminalEvent, SpdkPoller, UnregisterResult,
 };
 use curvine_core_error::{err_box, err_msg, CommonResult};
 use curvine_io::{NvmeTarget, SpdkConf};
@@ -879,6 +879,9 @@ pub struct SpdkEnv {
     lifecycle: Mutex<()>,
     /// Rejects a second concurrent `shutdown()` call (lifecycle alone no longer blocks it).
     shutdown_in_progress: AtomicBool,
+    /// Late genuine completions of timed-out writes; drained by the heartbeat.
+    terminal_tx: crossbeam::channel::Sender<SpdkCommandTerminalEvent>,
+    terminal_rx: crossbeam::channel::Receiver<SpdkCommandTerminalEvent>,
     #[cfg(test)]
     test_hooks: SpdkEnvTestHooks,
 }
@@ -907,6 +910,7 @@ impl SpdkEnv {
         let qpair_pool = QpairPool::with_qpair_acquire_timeout(Duration::from_millis(
             conf.qpair_acquire_timeout_ms,
         ));
+        let (terminal_tx, terminal_rx) = crossbeam::channel::unbounded();
 
         Ok(Self {
             conf,
@@ -922,6 +926,8 @@ impl SpdkEnv {
             retired_dma: RetiredDmaRegistry::new(),
             lifecycle: Mutex::new(()),
             shutdown_in_progress: AtomicBool::new(false),
+            terminal_tx,
+            terminal_rx,
             #[cfg(test)]
             test_hooks: SpdkEnvTestHooks::default(),
         })
@@ -1414,6 +1420,16 @@ impl SpdkEnv {
             .as_ref()
             .expect("SpdkPoller not started — was init() called?")
             .sender()
+    }
+
+    /// Sender cloned into tagged `SpdkBdev` writers.
+    pub fn terminal_event_sender(&self) -> crossbeam::channel::Sender<SpdkCommandTerminalEvent> {
+        self.terminal_tx.clone()
+    }
+
+    /// Terminal events accumulated since the last drain.
+    pub fn drain_terminal_events(&self) -> Vec<SpdkCommandTerminalEvent> {
+        self.terminal_rx.try_iter().collect()
     }
 
     /// Get eventfd for waking poller on new I/O

@@ -104,6 +104,37 @@ fn unregister_ack_error_to_result(err: RecvTimeoutError) -> UnregisterResult {
 // SAFETY: exclusive ownership - blocks until completion.
 unsafe impl Send for IoOp {}
 
+/// A timed-out write/flush for an identified block reached a genuine
+/// terminal completion (real SPDK callback, never a synthesized status):
+/// proof the command can no longer touch the extent. `success` is
+/// informational.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpdkCommandTerminalEvent {
+    pub block_id: i64,
+    pub bdev_offset: i64,
+    pub size: i64,
+    pub success: bool,
+}
+
+/// Terminal-event sink armed on a completion after its waiter gave up.
+struct TerminalArm {
+    tx: crossbeam::channel::Sender<SpdkCommandTerminalEvent>,
+    block_id: i64,
+    bdev_offset: i64,
+    size: i64,
+}
+
+impl TerminalArm {
+    fn fire(self, status: i32) {
+        let _ = self.tx.send(SpdkCommandTerminalEvent {
+            block_id: self.block_id,
+            bdev_offset: self.bdev_offset,
+            size: self.size,
+            success: status == 0,
+        });
+    }
+}
+
 /// Completion state shared between poller callback and waiting handler.
 pub struct IoCompletion {
     inner: Mutex<IoCompletionInner>,
@@ -115,6 +146,8 @@ struct IoCompletionInner {
     status: i32,
     /// True if synthesized by the poller, not a genuine terminal completion.
     forced: bool,
+    /// Set after the waiter timed out; fired by the genuine completion.
+    terminal: Option<TerminalArm>,
 }
 
 impl IoCompletion {
@@ -124,6 +157,7 @@ impl IoCompletion {
                 done: false,
                 status: 0,
                 forced: false,
+                terminal: None,
             }),
             cond: Condvar::new(),
         })
@@ -151,7 +185,40 @@ impl IoCompletion {
         inner.status = status;
         inner.forced = forced;
         self.cond.notify_one();
+        // A synthesized status is not terminal: the arm is dropped, no event.
+        if let Some(arm) = inner.terminal.take() {
+            if !forced {
+                arm.fire(status);
+            }
+        }
         true
+    }
+
+    /// Request a `SpdkCommandTerminalEvent` on the genuine completion.
+    /// Already done: fires now if genuine, no-op if forced. No thread.
+    pub fn arm_terminal_event(
+        &self,
+        tx: crossbeam::channel::Sender<SpdkCommandTerminalEvent>,
+        block_id: i64,
+        bdev_offset: i64,
+        size: i64,
+    ) {
+        let arm = TerminalArm {
+            tx,
+            block_id,
+            bdev_offset,
+            size,
+        };
+        let mut inner = self.inner.lock().unwrap();
+        if inner.done {
+            let (forced, status) = (inner.forced, inner.status);
+            drop(inner);
+            if !forced {
+                arm.fire(status);
+            }
+            return;
+        }
+        inner.terminal = Some(arm);
     }
 
     /// True if the completion was synthesized by the poller, not confirmed
@@ -1437,6 +1504,64 @@ mod test {
         // First-call-wins applies across complete/force_complete too.
         assert!(!forced.complete(0));
         assert!(forced.was_forced(), "second caller must not clear forced");
+    }
+
+    fn terminal_rx(
+        completion: &IoCompletion,
+    ) -> crossbeam::channel::Receiver<SpdkCommandTerminalEvent> {
+        let (tx, rx) = crossbeam::channel::unbounded();
+        completion.arm_terminal_event(tx, 7, 4096, 8192);
+        rx
+    }
+
+    #[test]
+    fn armed_completion_fires_terminal_event_on_genuine_complete() {
+        let completion = IoCompletion::new();
+        let rx = terminal_rx(&completion);
+        assert!(rx.try_recv().is_err(), "nothing before the completion");
+
+        assert!(completion.complete(-libc::EIO));
+        let event = rx.try_recv().expect("genuine completion fires the arm");
+        assert_eq!(
+            event,
+            SpdkCommandTerminalEvent {
+                block_id: 7,
+                bdev_offset: 4096,
+                size: 8192,
+                success: false,
+            }
+        );
+        assert!(rx.try_recv().is_err(), "fires once");
+    }
+
+    #[test]
+    fn armed_completion_emits_nothing_on_force_complete() {
+        let completion = IoCompletion::new();
+        let rx = terminal_rx(&completion);
+
+        assert!(completion.force_complete(-libc::EIO));
+        assert!(rx.try_recv().is_err(), "a synthesized status is not proof");
+
+        // The late genuine callback loses first-call-wins: still no event.
+        assert!(!completion.complete(0));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn arming_an_already_genuine_completion_fires_immediately() {
+        let completion = IoCompletion::new();
+        assert!(completion.complete(0));
+        let rx = terminal_rx(&completion);
+        let event = rx.try_recv().expect("done and genuine fires at arm time");
+        assert!(event.success);
+    }
+
+    #[test]
+    fn arming_an_already_forced_completion_is_a_no_op() {
+        let completion = IoCompletion::new();
+        assert!(completion.force_complete(-libc::ESHUTDOWN));
+        let rx = terminal_rx(&completion);
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

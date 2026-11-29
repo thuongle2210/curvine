@@ -15,7 +15,9 @@
 use crate::worker::block::{
     BlockActor, BlockStore, CorruptCheck, FullReportSnapshot, MasterClient,
 };
-use crate::worker::storage::{is_quarantined_error, Dataset};
+use crate::worker::storage::{
+    is_quarantined_error, Dataset, QuarantineReleaseOutcome, QuarantineReleaseProof,
+};
 use curvine_core_error::CommonResult;
 use curvine_error::FsError;
 use curvine_error::FsResult;
@@ -27,7 +29,7 @@ use curvine_runtime::runtime::{GroupExecutor, LoopTask};
 use curvine_runtime::sync::StateCtl;
 use dashmap::{DashMap, DashSet};
 use log::{error, info, warn};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Re-checks of a corrupt block that may fail with an error before it is
 /// dropped. A later failing read queues it again.
@@ -98,6 +100,9 @@ pub struct HeartbeatTask {
     /// delete can complete.
     pub(crate) pending_deletes: Arc<DashSet<i64>>,
     pub(crate) block_report_limit: usize,
+    /// Terminal proofs not released yet (quarantine still landing, or store
+    /// error). Never capped: dropping one pins its extent for good.
+    pub(crate) pending_quarantine_proofs: Mutex<Vec<QuarantineReleaseProof>>,
 }
 
 impl HeartbeatTask {
@@ -163,6 +168,88 @@ impl HeartbeatTask {
                     }
                 }
             }
+        }
+    }
+
+    /// Release extents proven safe by late genuine completions. Runs after
+    /// the remembered quarantines were retried.
+    fn settle_quarantine_proofs(&self) {
+        Self::settle_proofs(
+            &self.store,
+            &self.pending_quarantine_proofs,
+            Self::drain_terminal_proofs(),
+            &self.report_blocks,
+        );
+    }
+
+    #[cfg(feature = "spdk")]
+    fn drain_terminal_proofs() -> Vec<QuarantineReleaseProof> {
+        curvine_storage_spdk::SpdkEnv::global()
+            .map(|env| {
+                env.drain_terminal_events()
+                    .into_iter()
+                    .map(|event| QuarantineReleaseProof {
+                        block_id: event.block_id,
+                        bdev_offset: event.bdev_offset,
+                        size: event.size,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[cfg(not(feature = "spdk"))]
+    fn drain_terminal_proofs() -> Vec<QuarantineReleaseProof> {
+        Vec::new()
+    }
+
+    /// Try every pending proof once. `Released` reports `Deleted` (the ack
+    /// clears `pending_deletes`); `Stale` is dropped; `NotYetQuarantined`
+    /// and store errors are kept, one summary line per tick.
+    pub(crate) fn settle_proofs(
+        store: &BlockStore,
+        pending: &Mutex<Vec<QuarantineReleaseProof>>,
+        new_proofs: Vec<QuarantineReleaseProof>,
+        report_blocks: &DashMap<i64, BlockReportInfo>,
+    ) {
+        let mut pending = pending.lock().unwrap_or_else(|p| p.into_inner());
+        pending.extend(new_proofs);
+        if pending.is_empty() {
+            return;
+        }
+        let mut failing = 0usize;
+        let mut first: Option<(i64, String)> = None;
+        pending.retain(|proof| match store.release_quarantined_block_with_proof(proof) {
+            Ok(QuarantineReleaseOutcome::Released(meta)) => {
+                info!(
+                    "released quarantined SPDK extent of block {} (offset={} size={}) on a                      terminal completion",
+                    proof.block_id, proof.bdev_offset, proof.size
+                );
+                report_blocks.insert(
+                    proof.block_id,
+                    BlockReportInfo::with_deleted(proof.block_id, meta.len),
+                );
+                false
+            }
+            Ok(QuarantineReleaseOutcome::NotYetQuarantined) => true,
+            Ok(QuarantineReleaseOutcome::Stale) => {
+                info!(
+                    "dropped terminal proof for block {} (offset={} size={}): block gone or                      identity changed",
+                    proof.block_id, proof.bdev_offset, proof.size
+                );
+                false
+            }
+            Err(e) => {
+                failing += 1;
+                first.get_or_insert_with(|| (proof.block_id, e.to_string()));
+                true
+            }
+        });
+        if let Some((id, e)) = first {
+            warn!(
+                "{} quarantine release(s) failed, kept for retry; first: block {}: {}",
+                failing, id, e
+            );
         }
     }
 
@@ -266,6 +353,7 @@ impl LoopTask for HeartbeatTask {
         // Retry pending quarantines before the delete commands and the block
         // report below can see the block.
         self.store.retry_uncertain_unquarantined();
+        self.settle_quarantine_proofs();
         // Perform heartbeat sending.
         let mut proof = self.capacity_proof.lock().unwrap();
         if let Err(error) = proof.recover(|| {
