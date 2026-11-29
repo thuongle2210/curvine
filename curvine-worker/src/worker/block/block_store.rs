@@ -818,33 +818,38 @@ impl BlockStore {
         Ok(state.num_blocks())
     }
 
-    /// A delete never frees a remembered-uncertain extent: try the quarantine
-    /// under the caller's stripe lock, then answer as for a quarantined block
-    /// so the master defers and retries. Non-members pass.
+    /// A delete never frees a remembered-uncertain extent. Non-members and
+    /// gone blocks pass; a member is quarantined here: landed -> parked as a
+    /// quarantined block, not landed -> plain error so the master re-sends.
     fn refuse_delete_of_remembered_uncertain(&self, id: i64) -> CommonResult<()> {
         if !self.uncertain_unquarantined.contains(&id) {
             return Ok(());
         }
+        if self.get_raw_block_opt(id)?.is_none() {
+            // Already freed: nothing left to pin, let the delete report it.
+            self.uncertain_unquarantined.remove(&id);
+            return Ok(());
+        }
         let abort = self.abort_with_locked(&ExtendedBlock::with_id(id), "remove_quarantine", true);
+        if self.is_quarantined_raw(id) {
+            self.uncertain_unquarantined.remove(&id);
+            log::info!(
+                "delete of block {} quarantined it instead: write outcome uncertain",
+                id
+            );
+            return Err(Box::new(QuarantinedBlockError(id)));
+        }
         match abort {
-            Ok(()) if self.is_quarantined_raw(id) => {
-                self.uncertain_unquarantined.remove(&id);
-                log::info!(
-                    "delete of block {} quarantined it instead: write outcome uncertain",
-                    id
-                );
-            }
-            Ok(()) => log::warn!(
-                "delete of block {} deferred: write outcome uncertain, quarantine did not land",
+            Ok(()) => curvine_core_error::err_box!(
+                "delete of block {} deferred: write outcome uncertain, quarantine pending",
                 id
             ),
-            Err(e) => log::warn!(
+            Err(e) => curvine_core_error::err_box!(
                 "delete of block {} deferred: write outcome uncertain, quarantine failed: {}",
                 id,
                 e
             ),
         }
-        Err(Box::new(QuarantinedBlockError(id)))
     }
 
     pub fn remove_block(&self, id: i64) -> CommonResult<()> {
@@ -2373,7 +2378,9 @@ mod tests {
         Ok(())
     }
 
-    /// Quarantine still failing at delete time: deferred anyway, nothing freed.
+    /// Quarantine still failing at delete time: plain error (master re-sends),
+    /// nothing freed; once a retry lands, the next delete is deferred as
+    /// quarantined and parked.
     #[test]
     fn delete_of_remembered_uncertain_block_is_deferred_while_abort_fails() -> CommonResult<()> {
         let (store, block) = spdk_store_with_remembered_block(2)?;
@@ -2382,7 +2389,11 @@ mod tests {
 
         store.set_force_transient_abort_failure_for_test(true);
         let err = store.async_remove_block(block.id).unwrap_err();
-        assert!(crate::worker::storage::is_quarantined_error(&err), "{err}");
+        assert!(
+            !crate::worker::storage::is_quarantined_error(&err),
+            "not quarantined yet, must stay retryable: {err}"
+        );
+        assert!(err.to_string().contains("quarantine failed"), "{err}");
         assert_eq!(
             store.get_raw_block_opt(block.id)?.map(|m| *m.state()),
             Some(BlockState::Writing)
@@ -2394,8 +2405,35 @@ mod tests {
         // Synchronous remove takes the same guard.
         store.set_force_transient_abort_failure_for_test(true);
         let err = store.remove_block(block.id).unwrap_err();
-        assert!(crate::worker::storage::is_quarantined_error(&err), "{err}");
+        assert!(!crate::worker::storage::is_quarantined_error(&err), "{err}");
         assert!(store.get_raw_block_opt(block.id)?.is_some());
+
+        // The heartbeat retry lands; the master's re-sent delete is now parked.
+        store.retry_uncertain_unquarantined();
+        assert_eq!(
+            store.get_raw_block_opt(block.id)?.map(|m| *m.state()),
+            Some(BlockState::Quarantined)
+        );
+        store.read()?.increment_blocks_to_delete();
+        let err = store.async_remove_block(block.id).unwrap_err();
+        assert!(crate::worker::storage::is_quarantined_error(&err), "{err}");
+        assert_eq!(store.read()?.available(), available_before);
+        Ok(())
+    }
+
+    /// Member whose block is already gone: the delete reports it deleted as
+    /// before and the stale entry leaves the set.
+    #[test]
+    fn delete_of_stale_member_reports_deleted() -> CommonResult<()> {
+        let (store, block) = spdk_store_with_remembered_block(4)?;
+        // Freed behind the store's back; the entry is stale.
+        store.abort_block(&block)?;
+        assert_eq!(store.uncertain_unquarantined_for_test(), vec![block.id]);
+        store.read()?.increment_blocks_to_delete();
+
+        assert!(store.async_remove_block(block.id)?.is_none());
+        assert!(store.uncertain_unquarantined_for_test().is_empty());
+        assert_eq!(store.read()?.num_blocks_to_delete(), 0);
         Ok(())
     }
 
