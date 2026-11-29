@@ -316,6 +316,7 @@ impl BlockActor {
                 report_blocks: self.report_blocks.clone(),
                 pending_deletes: self.pending_deletes.clone(),
                 block_report_limit: self.block_report_limit,
+                pending_quarantine_proofs: Default::default(),
             },
             self.heartbeat_interval_ms,
         )?;
