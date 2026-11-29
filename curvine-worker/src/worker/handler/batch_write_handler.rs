@@ -1713,4 +1713,61 @@ mod tests {
         );
         Ok(())
     }
+
+    /// Sibling 2 is gone (its finalize would fail) and sibling 3 is flagged:
+    /// the flag refuses the batch before sibling 1 is published, so 1 is
+    /// freed, not finalized; 3 is pinned by the pre-read flags.
+    #[test]
+    fn finalize_error_at_later_index_quarantines_flagged_remaining_sibling() -> CommonResult<()> {
+        let (store, mut handler) = spdk_batch(
+            "batch-finalize-error-flagged-later",
+            vec![
+                ok(),
+                ok(),
+                FakeIO {
+                    flush_ok: true,
+                    uncertain: true,
+                },
+            ],
+        )?;
+        store.abort_block(&spdk_block(2, 0))?;
+        assert_eq!(raw_state(&store, 2)?, None);
+
+        let err = handler
+            .complete_batch(&spdk_commit_msg(7), true)
+            .unwrap_err();
+        assert!(err.to_string().contains("[3]"), "{err}");
+        assert!(handler.rolled_back);
+
+        assert_eq!(
+            raw_state(&store, 1)?,
+            None,
+            "refused before the first finalize: freed, not published"
+        );
+        assert_eq!(raw_state(&store, 2)?, None);
+        assert_eq!(
+            raw_state(&store, 3)?,
+            Some(BlockState::Quarantined),
+            "flag read before the handles dropped: pinned, not freed"
+        );
+        Ok(())
+    }
+
+    /// Two flagged siblings on Cancel: both pinned, the certain one freed.
+    #[test]
+    fn cancel_quarantines_every_flagged_sibling() -> CommonResult<()> {
+        let flagged = || FakeIO {
+            flush_ok: true,
+            uncertain: true,
+        };
+        let (store, mut handler) =
+            spdk_batch("batch-cancel-two-flagged", vec![flagged(), ok(), flagged()])?;
+
+        handler.complete_batch(&spdk_commit_msg(7), false)?;
+
+        assert_eq!(raw_state(&store, 1)?, Some(BlockState::Quarantined));
+        assert_eq!(raw_state(&store, 2)?, None);
+        assert_eq!(raw_state(&store, 3)?, Some(BlockState::Quarantined));
+        Ok(())
+    }
 }
