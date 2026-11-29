@@ -12,7 +12,7 @@
 #![cfg(feature = "spdk")]
 
 use crate::spdk_env::RetiredDmaRegistry;
-use crate::spdk_poller::SpdkCommandTerminalEvent;
+use crate::spdk_poller::TerminalSink;
 use bytes::BytesMut;
 use curvine_core_error::err_box;
 use curvine_io::BlockIO;
@@ -224,7 +224,7 @@ pub struct SpdkBdev {
     /// Block this writer belongs to; `None` (readers, raw handles) never emits.
     block_identity: Option<BlockIdentity>,
     /// Sink for late genuine completions of uncertain commands.
-    terminal_tx: crossbeam::channel::Sender<SpdkCommandTerminalEvent>,
+    terminal: Arc<TerminalSink>,
 }
 
 /// Identity a late terminal completion is reported with.
@@ -345,7 +345,7 @@ impl SpdkBdev {
                 retired_dma,
                 uncertain_writes: AtomicBool::new(false),
                 block_identity: None,
-                terminal_tx: env.terminal_event_sender(),
+                terminal: env.terminal_sink(),
             })
         }
     }
@@ -365,7 +365,7 @@ impl SpdkBdev {
         self.uncertain_writes.store(true, Ordering::Release);
         if let Some(id) = self.block_identity {
             completion.arm_terminal_event(
-                self.terminal_tx.clone(),
+                self.terminal.clone(),
                 id.block_id,
                 id.bdev_offset,
                 id.extent_size,
@@ -995,7 +995,7 @@ mod test {
     use super::*;
     use crate::spdk_env::RetiredDmaRegistry;
     use crate::spdk_env::SpdkEnv;
-    use crate::spdk_poller::IoCompletion;
+    use crate::spdk_poller::{IoCompletion, SpdkCommandTerminalEvent};
     use curvine_io::SpdkConf;
     use nix::sys::eventfd::EfdFlags;
     use std::mem::ManuallyDrop;
@@ -1100,7 +1100,7 @@ mod test {
             retired_dma,
             uncertain_writes: AtomicBool::new(false),
             block_identity: None,
-            terminal_tx: crossbeam::channel::unbounded().0,
+            terminal: TerminalSink::new(),
         })
     }
 
@@ -1306,18 +1306,16 @@ mod test {
             retired_dma: RetiredDmaRegistry::new(),
             uncertain_writes: AtomicBool::new(false),
             block_identity: None,
-            terminal_tx: crossbeam::channel::unbounded().0,
+            terminal: TerminalSink::new(),
         };
         (bdev, rx)
     }
 
     /// Replace the terminal sink so a test can observe emitted events.
-    fn terminal_events_of(
-        bdev: &mut SpdkBdev,
-    ) -> crossbeam::channel::Receiver<SpdkCommandTerminalEvent> {
-        let (tx, rx) = crossbeam::channel::unbounded();
-        bdev.terminal_tx = tx;
-        rx
+    fn terminal_events_of(bdev: &mut SpdkBdev) -> Arc<TerminalSink> {
+        let sink = TerminalSink::new();
+        bdev.terminal = sink.clone();
+        sink
     }
 
     /// A timed-out write reports the block identity on the late genuine callback.
@@ -1333,23 +1331,24 @@ mod test {
         assert!(err.to_string().contains("NVMe write failed"), "{}", err);
         assert!(bdev.has_uncertain_writes());
         assert!(
-            events.try_recv().is_err(),
+            events.drain().is_empty(),
             "no proof while the command is outstanding"
         );
+        assert_eq!(events.outstanding(42), 1);
 
         let req = rx.try_recv().expect("write submitted once");
         assert!(req.completion.complete(0), "the late SPDK callback wins");
-        let event = events.try_recv().expect("genuine completion is reported");
         assert_eq!(
-            event,
-            SpdkCommandTerminalEvent {
+            events.drain(),
+            vec![SpdkCommandTerminalEvent {
                 block_id: 42,
                 bdev_offset: 1000,
                 size: 4096,
                 success: true,
-            }
+            }]
         );
-        assert!(events.try_recv().is_err(), "exactly one event per command");
+        assert_eq!(events.outstanding(42), 0);
+        assert!(events.drain().is_empty(), "exactly one event per command");
         std::mem::forget(bdev);
     }
 
@@ -1363,11 +1362,10 @@ mod test {
         bdev.spdk_flush().expect_err("flush should time out");
         let req = rx.try_recv().expect("flush submitted once");
         assert!(req.completion.complete(-libc::EIO));
-        let event = events
-            .try_recv()
-            .expect("late flush completion is reported");
-        assert_eq!(event.block_id, 43);
-        assert!(!event.success, "status is carried, not interpreted");
+        let events = events.drain();
+        assert_eq!(events.len(), 1, "late flush completion is reported");
+        assert_eq!(events[0].block_id, 43);
+        assert!(!events[0].success, "status is carried, not interpreted");
         std::mem::forget(bdev);
     }
 
@@ -1383,9 +1381,10 @@ mod test {
         let req = rx.try_recv().expect("write submitted once");
         assert!(req.completion.force_complete(-libc::EIO));
         assert!(
-            events.try_recv().is_err(),
+            events.drain().is_empty(),
             "force-completed command must not release the extent"
         );
+        assert_eq!(events.outstanding(44), 1, "block stays pinned");
         std::mem::forget(bdev);
     }
 
@@ -1406,11 +1405,10 @@ mod test {
             .expect_err("write should fail with the abort status");
         completer.join().unwrap();
         assert!(bdev.has_uncertain_writes());
-        let event = events
-            .recv_timeout(std::time::Duration::from_secs(1))
-            .expect("aborted command is already terminal");
-        assert_eq!(event.block_id, 45);
-        assert!(!event.success);
+        let events = events.drain();
+        assert_eq!(events.len(), 1, "aborted command is already terminal");
+        assert_eq!(events[0].block_id, 45);
+        assert!(!events[0].success);
         std::mem::forget(bdev);
     }
 
@@ -1425,7 +1423,7 @@ mod test {
         let req = rx.try_recv().expect("write submitted once");
         assert!(req.completion.complete(0));
         assert!(
-            events.try_recv().is_err(),
+            events.drain().is_empty(),
             "untagged handle must stay silent"
         );
         std::mem::forget(bdev);

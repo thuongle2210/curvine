@@ -100,8 +100,8 @@ pub struct HeartbeatTask {
     /// delete can complete.
     pub(crate) pending_deletes: Arc<DashSet<i64>>,
     pub(crate) block_report_limit: usize,
-    /// Terminal proofs not released yet (quarantine still landing, or store
-    /// error). Never capped: dropping one pins its extent for good.
+    /// Terminal proofs not released yet. Never capped: dropping one pins its
+    /// extent for good.
     pub(crate) pending_quarantine_proofs: Mutex<Vec<QuarantineReleaseProof>>,
 }
 
@@ -204,8 +204,8 @@ impl HeartbeatTask {
     }
 
     /// Try every pending proof once. `Released` reports `Deleted` (the ack
-    /// clears `pending_deletes`); `Stale` is dropped; `NotYetQuarantined`
-    /// and store errors are kept, one summary line per tick.
+    /// clears `pending_deletes`); `Stale` is dropped; `NotYetQuarantined`,
+    /// `Held` and store errors are kept, one summary line per tick.
     pub(crate) fn settle_proofs(
         store: &BlockStore,
         pending: &Mutex<Vec<QuarantineReleaseProof>>,
@@ -231,7 +231,9 @@ impl HeartbeatTask {
                 );
                 false
             }
-            Ok(QuarantineReleaseOutcome::NotYetQuarantined) => true,
+            Ok(QuarantineReleaseOutcome::NotYetQuarantined | QuarantineReleaseOutcome::Held) => {
+                true
+            }
             Ok(QuarantineReleaseOutcome::Stale) => {
                 info!(
                     "dropped terminal proof for block {} (offset={} size={}): block gone or                      identity changed",

@@ -537,6 +537,80 @@ fn stale_proofs_are_dropped_without_touching_blocks() -> CommonResult<()> {
     Ok(())
 }
 
+/// Leases are not exclusive: writer A timed out and its command is terminal,
+/// but writer B still holds the block. The proof must wait until B's lease
+/// is gone, and the allocator must not hand the extent out before that.
+#[test]
+fn proof_waits_while_another_writer_holds_the_block() -> CommonResult<()> {
+    let dataset = curvine_storage_local::BlockDataset::new_spdk_test_dataset(1, 1 << 30)?;
+    let store = BlockStore::from_dataset_for_test(dataset);
+    let block = ExtendedBlock::new(25, 4096, StorageType::SpdkDisk, FileType::File);
+    let meta = store.open_block(&block)?;
+    let lease_a = store.ordinary_write_lease(25)?.expect("lease A");
+    let lease_b = store.ordinary_write_lease(25)?.expect("lease B");
+    // A's command timed out: eager quarantine, then A's handler goes away.
+    store.abort_block_uncertain(&block)?;
+    drop(lease_a);
+    let proof = proof_for(&store, 25)?;
+
+    let reports = DashMap::new();
+    let pending_proofs = std::sync::Mutex::new(Vec::new());
+    HeartbeatTask::settle_proofs(&store, &pending_proofs, vec![proof], &reports);
+    assert!(
+        store.get_raw_block_opt(25)?.unwrap().is_quarantined(),
+        "B still holds the block: must not release"
+    );
+    assert_eq!(pending_proofs.lock().unwrap().len(), 1, "proof kept");
+    assert!(reports.is_empty());
+    let other = ExtendedBlock::new(26, 4096, StorageType::SpdkDisk, FileType::File);
+    assert_ne!(
+        store.open_block(&other)?.bdev_offset,
+        meta.bdev_offset,
+        "the held extent must not be reallocated"
+    );
+
+    // B is done: the kept proof releases on the next tick.
+    drop(lease_b);
+    HeartbeatTask::settle_proofs(&store, &pending_proofs, vec![], &reports);
+    assert!(
+        store.get_raw_block_opt(25)?.is_none(),
+        "released once B left"
+    );
+    assert!(pending_proofs.lock().unwrap().is_empty());
+    assert_eq!(reports.get(&25).unwrap().status, BlockReportStatus::Deleted);
+    Ok(())
+}
+
+/// Writer B also timed out: its lease is gone, but its command is not
+/// genuinely terminal yet (outstanding count > 0). A's proof must wait for
+/// B's own completion.
+#[test]
+fn proof_waits_while_another_timed_out_command_is_outstanding() -> CommonResult<()> {
+    let dataset = curvine_storage_local::BlockDataset::new_spdk_test_dataset(1, 1 << 30)?;
+    let store = BlockStore::from_dataset_for_test(dataset);
+    let block = ExtendedBlock::new(27, 4096, StorageType::SpdkDisk, FileType::File);
+    store.open_block(&block)?;
+    store.abort_block_uncertain(&block)?;
+    let proof = proof_for(&store, 27)?;
+    // B armed its completion before dropping its lease.
+    store.set_outstanding_uncertain_for_test(27, 1);
+
+    let reports = DashMap::new();
+    let pending_proofs = std::sync::Mutex::new(Vec::new());
+    HeartbeatTask::settle_proofs(&store, &pending_proofs, vec![proof], &reports);
+    assert!(store.get_raw_block_opt(27)?.unwrap().is_quarantined());
+    assert_eq!(pending_proofs.lock().unwrap().len(), 1, "proof kept");
+
+    // B's command completes genuinely (its own proof follows); A's proof
+    // may now release, B's is then stale.
+    store.set_outstanding_uncertain_for_test(27, 0);
+    HeartbeatTask::settle_proofs(&store, &pending_proofs, vec![proof], &reports);
+    assert!(store.get_raw_block_opt(27)?.is_none());
+    assert!(pending_proofs.lock().unwrap().is_empty());
+    assert_eq!(reports.len(), 1);
+    Ok(())
+}
+
 /// `run` settles proofs after retrying remembered quarantines, so a proof
 /// that arrived before the quarantine landed releases in the same tick that
 /// lands it.

@@ -11,7 +11,7 @@ use crate::spdk_poller::{
 use crate::spdk_poller::{CtrlHandle, PollerConfig};
 use crate::spdk_poller::{
     IoRequest, RetiredQpair, RetiredQpairCleanup, RetiredQpairPollOutcome, RetiredQpairRegistry,
-    SpdkCommandTerminalEvent, SpdkPoller, UnregisterResult,
+    SpdkCommandTerminalEvent, SpdkPoller, TerminalSink, UnregisterResult,
 };
 use curvine_core_error::{err_box, err_msg, CommonResult};
 use curvine_io::{NvmeTarget, SpdkConf};
@@ -879,9 +879,8 @@ pub struct SpdkEnv {
     lifecycle: Mutex<()>,
     /// Rejects a second concurrent `shutdown()` call (lifecycle alone no longer blocks it).
     shutdown_in_progress: AtomicBool,
-    /// Late genuine completions of timed-out writes; drained by the heartbeat.
-    terminal_tx: crossbeam::channel::Sender<SpdkCommandTerminalEvent>,
-    terminal_rx: crossbeam::channel::Receiver<SpdkCommandTerminalEvent>,
+    /// Terminal events and per-block outstanding count; read by the heartbeat.
+    terminal: Arc<TerminalSink>,
     #[cfg(test)]
     test_hooks: SpdkEnvTestHooks,
 }
@@ -910,7 +909,6 @@ impl SpdkEnv {
         let qpair_pool = QpairPool::with_qpair_acquire_timeout(Duration::from_millis(
             conf.qpair_acquire_timeout_ms,
         ));
-        let (terminal_tx, terminal_rx) = crossbeam::channel::unbounded();
 
         Ok(Self {
             conf,
@@ -926,8 +924,7 @@ impl SpdkEnv {
             retired_dma: RetiredDmaRegistry::new(),
             lifecycle: Mutex::new(()),
             shutdown_in_progress: AtomicBool::new(false),
-            terminal_tx,
-            terminal_rx,
+            terminal: TerminalSink::new(),
             #[cfg(test)]
             test_hooks: SpdkEnvTestHooks::default(),
         })
@@ -1422,14 +1419,19 @@ impl SpdkEnv {
             .sender()
     }
 
-    /// Sender cloned into tagged `SpdkBdev` writers.
-    pub fn terminal_event_sender(&self) -> crossbeam::channel::Sender<SpdkCommandTerminalEvent> {
-        self.terminal_tx.clone()
+    /// Sink shared with every `SpdkBdev` writer.
+    pub fn terminal_sink(&self) -> Arc<TerminalSink> {
+        self.terminal.clone()
     }
 
     /// Terminal events accumulated since the last drain.
     pub fn drain_terminal_events(&self) -> Vec<SpdkCommandTerminalEvent> {
-        self.terminal_rx.try_iter().collect()
+        self.terminal.drain()
+    }
+
+    /// Timed-out commands on `block_id` not genuinely terminal yet.
+    pub fn outstanding_uncertain(&self, block_id: i64) -> usize {
+        self.terminal.outstanding(block_id)
     }
 
     /// Get eventfd for waking poller on new I/O

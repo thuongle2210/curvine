@@ -45,6 +45,8 @@ pub enum QuarantineReleaseOutcome {
     Released(BlockMeta),
     /// Same identity, not quarantined yet (retry pending). Keep the proof.
     NotYetQuarantined,
+    /// A lease or a timed-out command is still open on the block. Keep the proof.
+    Held,
     /// No block, or a different identity under this id. Drop the proof.
     Stale,
 }
