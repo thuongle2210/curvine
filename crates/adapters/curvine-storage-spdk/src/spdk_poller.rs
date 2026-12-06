@@ -104,6 +104,97 @@ fn unregister_ack_error_to_result(err: RecvTimeoutError) -> UnregisterResult {
 // SAFETY: exclusive ownership - blocks until completion.
 unsafe impl Send for IoOp {}
 
+/// A timed-out write/flush for an identified block reached a genuine
+/// terminal completion (real SPDK callback, never a synthesized status):
+/// proof the command can no longer touch the extent. `success` is
+/// informational.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpdkCommandTerminalEvent {
+    pub block_id: i64,
+    pub bdev_offset: i64,
+    pub size: i64,
+    pub success: bool,
+}
+
+/// Terminal events plus, per block, the timed-out commands not yet genuinely
+/// terminal. Forced completions never decrement: the block stays pinned.
+pub struct TerminalSink {
+    tx: crossbeam::channel::Sender<SpdkCommandTerminalEvent>,
+    rx: crossbeam::channel::Receiver<SpdkCommandTerminalEvent>,
+    outstanding: Mutex<HashMap<i64, usize>>,
+}
+
+impl Default for TerminalSink {
+    fn default() -> Self {
+        let (tx, rx) = crossbeam::channel::unbounded();
+        Self {
+            tx,
+            rx,
+            outstanding: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl TerminalSink {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Events accumulated since the last drain.
+    pub fn drain(&self) -> Vec<SpdkCommandTerminalEvent> {
+        self.rx.try_iter().collect()
+    }
+
+    /// Timed-out commands on `block_id` not yet genuinely terminal.
+    pub fn outstanding(&self, block_id: i64) -> usize {
+        self.outstanding
+            .lock()
+            .unwrap()
+            .get(&block_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn armed(&self, block_id: i64) {
+        *self
+            .outstanding
+            .lock()
+            .unwrap()
+            .entry(block_id)
+            .or_insert(0) += 1;
+    }
+
+    fn fired(&self, block_id: i64) {
+        let mut map = self.outstanding.lock().unwrap();
+        if let Some(n) = map.get_mut(&block_id) {
+            *n -= 1;
+            if *n == 0 {
+                map.remove(&block_id);
+            }
+        }
+    }
+}
+
+/// Armed on a completion after its waiter timed out.
+struct TerminalArm {
+    sink: Arc<TerminalSink>,
+    block_id: i64,
+    bdev_offset: i64,
+    size: i64,
+}
+
+impl TerminalArm {
+    fn fire(self, status: i32) {
+        self.sink.fired(self.block_id);
+        let _ = self.sink.tx.send(SpdkCommandTerminalEvent {
+            block_id: self.block_id,
+            bdev_offset: self.bdev_offset,
+            size: self.size,
+            success: status == 0,
+        });
+    }
+}
+
 /// Completion state shared between poller callback and waiting handler.
 pub struct IoCompletion {
     inner: Mutex<IoCompletionInner>,
@@ -115,6 +206,8 @@ struct IoCompletionInner {
     status: i32,
     /// True if synthesized by the poller, not a genuine terminal completion.
     forced: bool,
+    /// Set after the waiter timed out; fired by the genuine completion.
+    terminal: Option<TerminalArm>,
 }
 
 impl IoCompletion {
@@ -124,6 +217,7 @@ impl IoCompletion {
                 done: false,
                 status: 0,
                 forced: false,
+                terminal: None,
             }),
             cond: Condvar::new(),
         })
@@ -151,7 +245,42 @@ impl IoCompletion {
         inner.status = status;
         inner.forced = forced;
         self.cond.notify_one();
+        // A synthesized status is not terminal: the arm is dropped, no event.
+        if let Some(arm) = inner.terminal.take() {
+            if !forced {
+                arm.fire(status);
+            }
+        }
         true
+    }
+
+    /// Request a `SpdkCommandTerminalEvent` on the genuine completion; the
+    /// command counts as outstanding until it fires. Already done: fires now
+    /// if genuine, stays outstanding if forced. No thread.
+    pub fn arm_terminal_event(
+        &self,
+        sink: Arc<TerminalSink>,
+        block_id: i64,
+        bdev_offset: i64,
+        size: i64,
+    ) {
+        sink.armed(block_id);
+        let arm = TerminalArm {
+            sink,
+            block_id,
+            bdev_offset,
+            size,
+        };
+        let mut inner = self.inner.lock().unwrap();
+        if inner.done {
+            let (forced, status) = (inner.forced, inner.status);
+            drop(inner);
+            if !forced {
+                arm.fire(status);
+            }
+            return;
+        }
+        inner.terminal = Some(arm);
     }
 
     /// True if the completion was synthesized by the poller, not confirmed
@@ -1437,6 +1566,86 @@ mod test {
         // First-call-wins applies across complete/force_complete too.
         assert!(!forced.complete(0));
         assert!(forced.was_forced(), "second caller must not clear forced");
+    }
+
+    fn armed(completion: &IoCompletion) -> Arc<TerminalSink> {
+        let sink = TerminalSink::new();
+        completion.arm_terminal_event(sink.clone(), 7, 4096, 8192);
+        sink
+    }
+
+    #[test]
+    fn armed_completion_fires_terminal_event_on_genuine_complete() {
+        let completion = IoCompletion::new();
+        let sink = armed(&completion);
+        assert!(sink.drain().is_empty(), "nothing before the completion");
+        assert_eq!(sink.outstanding(7), 1, "counted while pending");
+
+        assert!(completion.complete(-libc::EIO));
+        assert_eq!(
+            sink.drain(),
+            vec![SpdkCommandTerminalEvent {
+                block_id: 7,
+                bdev_offset: 4096,
+                size: 8192,
+                success: false,
+            }]
+        );
+        assert_eq!(sink.outstanding(7), 0, "released from the count");
+        assert!(sink.drain().is_empty(), "fires once");
+    }
+
+    #[test]
+    fn armed_completion_emits_nothing_on_force_complete_and_stays_outstanding() {
+        let completion = IoCompletion::new();
+        let sink = armed(&completion);
+
+        assert!(completion.force_complete(-libc::EIO));
+        assert!(sink.drain().is_empty(), "a synthesized status is not proof");
+        assert_eq!(sink.outstanding(7), 1, "device may still write: pinned");
+
+        // The late genuine callback loses first-call-wins: still no event.
+        assert!(!completion.complete(0));
+        assert!(sink.drain().is_empty());
+        assert_eq!(sink.outstanding(7), 1);
+    }
+
+    /// The waiter timed out, the genuine callback raced in before the arm.
+    #[test]
+    fn arming_an_already_genuine_completion_fires_immediately() {
+        let completion = IoCompletion::new();
+        assert!(completion.complete(0));
+        let sink = armed(&completion);
+        assert!(sink.drain()[0].success);
+        assert_eq!(sink.outstanding(7), 0);
+    }
+
+    #[test]
+    fn arming_an_already_forced_completion_pins_the_block() {
+        let completion = IoCompletion::new();
+        assert!(completion.force_complete(-libc::ESHUTDOWN));
+        let sink = armed(&completion);
+        assert!(sink.drain().is_empty());
+        assert_eq!(sink.outstanding(7), 1);
+    }
+
+    /// Two timed-out commands on one block: zero only when both are terminal.
+    #[test]
+    fn outstanding_count_covers_every_armed_command_on_a_block() {
+        let sink = TerminalSink::new();
+        let first = IoCompletion::new();
+        let second = IoCompletion::new();
+        first.arm_terminal_event(sink.clone(), 7, 0, 4096);
+        second.arm_terminal_event(sink.clone(), 7, 0, 4096);
+        assert_eq!(sink.outstanding(7), 2);
+
+        assert!(first.complete(0));
+        assert_eq!(sink.drain().len(), 1, "first proof emitted");
+        assert_eq!(sink.outstanding(7), 1, "second still outstanding");
+
+        assert!(second.complete(0));
+        assert_eq!(sink.outstanding(7), 0);
+        assert_eq!(sink.drain().len(), 1);
     }
 
     #[test]

@@ -13,13 +13,14 @@
 // limitations under the License.
 
 use super::{BlockStore, HeartbeatTask};
-use crate::worker::storage::Dataset;
+use crate::worker::storage::{Dataset, QuarantineReleaseProof};
 use bytes::BytesMut;
 use curvine_config::{ClusterConf, WorkerConf};
 use curvine_core_error::CommonResult;
 use curvine_io::DataSlice;
 use curvine_model::{
-    BlockReportStatus, DeleteBlockCmd, ExtendedBlock, FileType, StorageType, WorkerCommand,
+    BlockReportInfo, BlockReportStatus, DeleteBlockCmd, ExtendedBlock, FileType, StorageType,
+    WorkerCommand,
 };
 use curvine_runtime::runtime::GroupExecutor;
 use dashmap::{DashMap, DashSet};
@@ -286,6 +287,61 @@ fn quarantined_block_delete_is_parked_not_rescheduled() -> CommonResult<()> {
     Ok(())
 }
 
+/// A real `HeartbeatTask` whose master is `localhost:1`: nothing listens,
+/// so the RPC after the local steps fails fast and `run` tolerates it.
+/// Callers must `mem::forget` the task (it owns a runtime).
+fn heartbeat_task_against_unreachable_master(
+    store: &BlockStore,
+    report_blocks: Arc<DashMap<i64, BlockReportInfo>>,
+    pending_deletes: Arc<DashSet<i64>>,
+) -> CommonResult<HeartbeatTask> {
+    use crate::worker::block::{BlockActor, BlockActorConfig};
+    use curvine_model::WorkerAddress;
+    use curvine_rpc::server::ServerState;
+    use curvine_runtime::runtime::Runtime;
+    use curvine_runtime::sync::StateCtl;
+
+    let mut conf = ClusterConf::default();
+    conf.master.rpc_port = 1;
+    conf.client.conn_timeout_ms = 200;
+    conf.client.conn_retry_max_duration_ms = 1;
+    conf.client.rpc_timeout_ms = 200;
+    conf.client.rpc_retry_max_duration_ms = 1;
+    let rt = Arc::new(Runtime::new("heartbeat-unreachable-test", 1, 1));
+    let worker_ctl = StateCtl::new(ServerState::Running as i8);
+    let actor = BlockActor::new(
+        rt,
+        &conf,
+        store.clone(),
+        BlockActorConfig {
+            worker_addr: WorkerAddress {
+                worker_id: store.worker_id()?,
+                hostname: "localhost".into(),
+                ip_addr: "127.0.0.1".into(),
+                rpc_port: 0,
+                web_port: 0,
+            },
+            worker_session_id: "heartbeat-unreachable-test".into(),
+            worker_ctl: worker_ctl.clone(),
+            startup_time_ms: 0,
+            transfer_task_types: vec![],
+            report_blocks: report_blocks.clone(),
+        },
+    )?;
+    Ok(HeartbeatTask {
+        capacity_proof: Default::default(),
+        registration: actor.clone(),
+        executor: Arc::new(GroupExecutor::new("heartbeat-unreachable-test", 1, 2)),
+        worker_ctl,
+        client: actor.client.clone(),
+        store: store.clone(),
+        report_blocks,
+        pending_deletes,
+        block_report_limit: conf.master.block_report_limit,
+        pending_quarantine_proofs: Default::default(),
+    })
+}
+
 /// A newly quarantined block is reported once; the full report carries the same status.
 #[test]
 fn quarantined_block_is_reported_once_as_quarantined() -> CommonResult<()> {
@@ -324,11 +380,7 @@ fn quarantined_block_is_reported_once_as_quarantined() -> CommonResult<()> {
 /// failure after the retry is tolerated by `run`.
 #[test]
 fn heartbeat_tick_retries_remembered_uncertain_blocks() -> CommonResult<()> {
-    use crate::worker::block::{BlockActor, BlockActorConfig};
-    use curvine_model::WorkerAddress;
-    use curvine_rpc::server::ServerState;
-    use curvine_runtime::runtime::{LoopTask, Runtime};
-    use curvine_runtime::sync::StateCtl;
+    use curvine_runtime::runtime::LoopTask;
 
     let dataset = curvine_storage_local::BlockDataset::new_spdk_test_dataset(1, 1 << 30)?;
     let store = BlockStore::from_dataset_for_test(dataset);
@@ -341,45 +393,11 @@ fn heartbeat_tick_retries_remembered_uncertain_blocks() -> CommonResult<()> {
     store.note_uncertain_unquarantined(block.id);
     assert_eq!(store.uncertain_unquarantined_for_test(), vec![block.id]);
 
-    let mut conf = ClusterConf::default();
-    conf.master.rpc_port = 1; // nothing listens: the heartbeat RPC fails fast
-    conf.client.conn_timeout_ms = 200;
-    conf.client.conn_retry_max_duration_ms = 1;
-    conf.client.rpc_timeout_ms = 200;
-    conf.client.rpc_retry_max_duration_ms = 1;
-    let rt = Arc::new(Runtime::new("heartbeat-retry-test", 1, 1));
-    let report_blocks = Arc::new(DashMap::new());
-    let worker_ctl = StateCtl::new(ServerState::Running as i8);
-    let actor = BlockActor::new(
-        rt,
-        &conf,
-        store.clone(),
-        BlockActorConfig {
-            worker_addr: WorkerAddress {
-                worker_id: store.worker_id()?,
-                hostname: "localhost".into(),
-                ip_addr: "127.0.0.1".into(),
-                rpc_port: 0,
-                web_port: 0,
-            },
-            worker_session_id: "heartbeat-retry-test".into(),
-            worker_ctl: worker_ctl.clone(),
-            startup_time_ms: 0,
-            transfer_task_types: vec![],
-            report_blocks: report_blocks.clone(),
-        },
+    let task = heartbeat_task_against_unreachable_master(
+        &store,
+        Arc::new(DashMap::new()),
+        Arc::new(DashSet::new()),
     )?;
-    let task = HeartbeatTask {
-        capacity_proof: Default::default(),
-        registration: actor.clone(),
-        executor: Arc::new(GroupExecutor::new("heartbeat-retry-test", 1, 2)),
-        worker_ctl,
-        client: actor.client.clone(),
-        store: store.clone(),
-        report_blocks,
-        pending_deletes: Arc::new(DashSet::new()),
-        block_report_limit: conf.master.block_report_limit,
-    };
 
     // Tick 1: the store is still failing; the entry must survive.
     store.set_force_transient_abort_failure_for_test(true);
@@ -404,6 +422,264 @@ fn heartbeat_tick_retries_remembered_uncertain_blocks() -> CommonResult<()> {
         Some(BlockReportStatus::Quarantined),
         "run() must queue newly quarantined blocks for the report"
     );
+    std::mem::forget(task);
+    Ok(())
+}
+
+fn proof_for(store: &BlockStore, id: i64) -> CommonResult<QuarantineReleaseProof> {
+    let meta = store.get_raw_block_opt(id)?.expect("block exists");
+    Ok(QuarantineReleaseProof {
+        block_id: id,
+        bdev_offset: meta.bdev_offset,
+        size: meta.physical_bytes(),
+    })
+}
+
+/// A quarantined block whose delete was parked: the matching proof releases
+/// the extent and queues a `Deleted` report; the master's ack then clears
+/// the parked id, so the delete completes without operator action.
+#[test]
+fn matching_proof_releases_parked_block_and_reports_deleted() -> CommonResult<()> {
+    let dataset = curvine_storage_local::BlockDataset::new_spdk_test_dataset(1, 1 << 30)?;
+    let store = BlockStore::from_dataset_for_test(dataset);
+    let block = ExtendedBlock::new(21, 4096, StorageType::SpdkDisk, FileType::File);
+    store.open_block(&block)?;
+    store.abort_block_uncertain(&block)?;
+    let proof = proof_for(&store, 21)?;
+
+    let executor = Arc::new(GroupExecutor::new("heartbeat-release", 1, 2));
+    let reports = Arc::new(DashMap::new());
+    let pending_deletes = Arc::new(DashSet::new());
+    HeartbeatTask::delete_block_task(
+        executor.clone(),
+        store.clone(),
+        vec![WorkerCommand::DeleteBlock(DeleteBlockCmd {
+            blocks: vec![21],
+        })],
+        reports.clone(),
+        pending_deletes.clone(),
+    );
+    drain(&executor);
+    assert!(
+        pending_deletes.contains(&21),
+        "delete parked on the quarantine"
+    );
+    assert!(reports.is_empty());
+
+    let pending_proofs = std::sync::Mutex::new(Vec::new());
+    HeartbeatTask::settle_proofs(&store, &pending_proofs, vec![proof], &reports);
+
+    assert!(store.get_raw_block_opt(21)?.is_none(), "block released");
+    assert!(pending_proofs.lock().unwrap().is_empty(), "proof consumed");
+    // Taken the way `get_report_blocks` hands it to the heartbeat.
+    let (_, report) = reports.remove(&21).expect("Deleted report queued");
+    assert_eq!(report.status, BlockReportStatus::Deleted);
+    assert!(!report.corrupted);
+
+    // The master acknowledges the report: the parked id is forgotten and a
+    // repeat of the command schedules nothing.
+    HeartbeatTask::acknowledge(&store, &pending_deletes, &[report]);
+    assert!(!pending_deletes.contains(&21));
+    HeartbeatTask::delete_block_task(
+        executor.clone(),
+        store.clone(),
+        vec![WorkerCommand::DeleteBlock(DeleteBlockCmd {
+            blocks: vec![21],
+        })],
+        reports.clone(),
+        pending_deletes.clone(),
+    );
+    drain(&executor);
+    assert_eq!(store.read()?.num_blocks_to_delete(), 0);
+    std::mem::forget(executor);
+    Ok(())
+}
+
+/// A proof that arrives while the block is still `Writing` (the eager
+/// quarantine failed and is remembered) is kept, not dropped; once the
+/// retry lands the quarantine the next tick releases it.
+#[test]
+fn proof_before_quarantine_landed_waits_for_the_retry() -> CommonResult<()> {
+    let dataset = curvine_storage_local::BlockDataset::new_spdk_test_dataset(1, 1 << 30)?;
+    let store = BlockStore::from_dataset_for_test(dataset);
+    let block = ExtendedBlock::new(22, 4096, StorageType::SpdkDisk, FileType::File);
+    store.open_block(&block)?;
+    store.set_force_transient_abort_failure_for_test(true);
+    assert!(store.abort_block_uncertain(&block).is_err());
+    store.note_uncertain_unquarantined(22);
+    let proof = proof_for(&store, 22)?;
+
+    let reports = DashMap::new();
+    let pending_proofs = std::sync::Mutex::new(Vec::new());
+    HeartbeatTask::settle_proofs(&store, &pending_proofs, vec![proof], &reports);
+    assert_eq!(
+        store.get_raw_block_opt(22)?.map(|m| *m.state()),
+        Some(curvine_storage_local::BlockState::Writing),
+        "a Writing block is never released"
+    );
+    assert_eq!(pending_proofs.lock().unwrap().len(), 1, "proof kept");
+    assert!(reports.is_empty());
+
+    // The remembered quarantine lands (what the tick does first), then the
+    // kept proof releases the block.
+    store.retry_uncertain_unquarantined();
+    assert!(store.get_raw_block_opt(22)?.unwrap().is_quarantined());
+    HeartbeatTask::settle_proofs(&store, &pending_proofs, vec![], &reports);
+    assert!(store.get_raw_block_opt(22)?.is_none());
+    assert!(pending_proofs.lock().unwrap().is_empty());
+    assert_eq!(reports.get(&22).unwrap().status, BlockReportStatus::Deleted);
+    Ok(())
+}
+
+/// A proof whose identity no longer matches is dropped and touches nothing:
+/// gone block, foreign offset, and a second proof for an already released
+/// block.
+#[test]
+fn stale_proofs_are_dropped_without_touching_blocks() -> CommonResult<()> {
+    let dataset = curvine_storage_local::BlockDataset::new_spdk_test_dataset(1, 1 << 30)?;
+    let store = BlockStore::from_dataset_for_test(dataset);
+    let block = ExtendedBlock::new(23, 4096, StorageType::SpdkDisk, FileType::File);
+    store.open_block(&block)?;
+    store.abort_block_uncertain(&block)?;
+    let exact = proof_for(&store, 23)?;
+
+    let reports = DashMap::new();
+    let pending_proofs = std::sync::Mutex::new(Vec::new());
+    let wrong_offset = QuarantineReleaseProof {
+        bdev_offset: exact.bdev_offset + 4096,
+        ..exact
+    };
+    let unknown = QuarantineReleaseProof {
+        block_id: 99,
+        ..exact
+    };
+    HeartbeatTask::settle_proofs(
+        &store,
+        &pending_proofs,
+        vec![wrong_offset, unknown],
+        &reports,
+    );
+    assert!(
+        pending_proofs.lock().unwrap().is_empty(),
+        "stale proofs dropped"
+    );
+    assert!(reports.is_empty());
+    assert!(store.get_raw_block_opt(23)?.unwrap().is_quarantined());
+
+    // Two identical proofs (a write and a flush timed out on the same
+    // block): the first releases, the second is stale.
+    HeartbeatTask::settle_proofs(&store, &pending_proofs, vec![exact, exact], &reports);
+    assert!(store.get_raw_block_opt(23)?.is_none());
+    assert!(pending_proofs.lock().unwrap().is_empty());
+    assert_eq!(reports.len(), 1);
+    Ok(())
+}
+
+/// Leases are not exclusive: writer A timed out and its command is terminal,
+/// but writer B still holds the block. The proof must wait until B's lease
+/// is gone, and the allocator must not hand the extent out before that.
+#[test]
+fn proof_waits_while_another_writer_holds_the_block() -> CommonResult<()> {
+    let dataset = curvine_storage_local::BlockDataset::new_spdk_test_dataset(1, 1 << 30)?;
+    let store = BlockStore::from_dataset_for_test(dataset);
+    let block = ExtendedBlock::new(25, 4096, StorageType::SpdkDisk, FileType::File);
+    let meta = store.open_block(&block)?;
+    let lease_a = store.ordinary_write_lease(25)?.expect("lease A");
+    let lease_b = store.ordinary_write_lease(25)?.expect("lease B");
+    // A's command timed out: eager quarantine, then A's handler goes away.
+    store.abort_block_uncertain(&block)?;
+    drop(lease_a);
+    let proof = proof_for(&store, 25)?;
+
+    let reports = DashMap::new();
+    let pending_proofs = std::sync::Mutex::new(Vec::new());
+    HeartbeatTask::settle_proofs(&store, &pending_proofs, vec![proof], &reports);
+    assert!(
+        store.get_raw_block_opt(25)?.unwrap().is_quarantined(),
+        "B still holds the block: must not release"
+    );
+    assert_eq!(pending_proofs.lock().unwrap().len(), 1, "proof kept");
+    assert!(reports.is_empty());
+    let other = ExtendedBlock::new(26, 4096, StorageType::SpdkDisk, FileType::File);
+    assert_ne!(
+        store.open_block(&other)?.bdev_offset,
+        meta.bdev_offset,
+        "the held extent must not be reallocated"
+    );
+
+    // B is done: the kept proof releases on the next tick.
+    drop(lease_b);
+    HeartbeatTask::settle_proofs(&store, &pending_proofs, vec![], &reports);
+    assert!(
+        store.get_raw_block_opt(25)?.is_none(),
+        "released once B left"
+    );
+    assert!(pending_proofs.lock().unwrap().is_empty());
+    assert_eq!(reports.get(&25).unwrap().status, BlockReportStatus::Deleted);
+    Ok(())
+}
+
+/// Writer B also timed out: its lease is gone, but its command is not
+/// genuinely terminal yet (outstanding count > 0). A's proof must wait for
+/// B's own completion.
+#[test]
+fn proof_waits_while_another_timed_out_command_is_outstanding() -> CommonResult<()> {
+    let dataset = curvine_storage_local::BlockDataset::new_spdk_test_dataset(1, 1 << 30)?;
+    let store = BlockStore::from_dataset_for_test(dataset);
+    let block = ExtendedBlock::new(27, 4096, StorageType::SpdkDisk, FileType::File);
+    store.open_block(&block)?;
+    store.abort_block_uncertain(&block)?;
+    let proof = proof_for(&store, 27)?;
+    // B armed its completion before dropping its lease.
+    store.set_outstanding_uncertain_for_test(27, 1);
+
+    let reports = DashMap::new();
+    let pending_proofs = std::sync::Mutex::new(Vec::new());
+    HeartbeatTask::settle_proofs(&store, &pending_proofs, vec![proof], &reports);
+    assert!(store.get_raw_block_opt(27)?.unwrap().is_quarantined());
+    assert_eq!(pending_proofs.lock().unwrap().len(), 1, "proof kept");
+
+    // B's command completes genuinely (its own proof follows); A's proof
+    // may now release, B's is then stale.
+    store.set_outstanding_uncertain_for_test(27, 0);
+    HeartbeatTask::settle_proofs(&store, &pending_proofs, vec![proof], &reports);
+    assert!(store.get_raw_block_opt(27)?.is_none());
+    assert!(pending_proofs.lock().unwrap().is_empty());
+    assert_eq!(reports.len(), 1);
+    Ok(())
+}
+
+/// `run` settles proofs after retrying remembered quarantines, so a proof
+/// that arrived before the quarantine landed releases in the same tick that
+/// lands it.
+#[test]
+fn heartbeat_tick_lands_quarantine_then_releases_on_kept_proof() -> CommonResult<()> {
+    use curvine_runtime::runtime::LoopTask;
+
+    let dataset = curvine_storage_local::BlockDataset::new_spdk_test_dataset(1, 1 << 30)?;
+    let store = BlockStore::from_dataset_for_test(dataset);
+    let block = ExtendedBlock::new(24, 4096, StorageType::SpdkDisk, FileType::File);
+    store.open_block(&block)?;
+    store.set_force_transient_abort_failure_for_test(true);
+    assert!(store.abort_block_uncertain(&block).is_err());
+    store.note_uncertain_unquarantined(24);
+    let proof = proof_for(&store, 24)?;
+
+    let reports = Arc::new(DashMap::new());
+    let task = heartbeat_task_against_unreachable_master(
+        &store,
+        reports.clone(),
+        Arc::new(DashSet::new()),
+    )?;
+    task.pending_quarantine_proofs.lock().unwrap().push(proof);
+
+    task.run()?;
+    assert!(
+        store.get_raw_block_opt(24)?.is_none(),
+        "the tick must land the quarantine and then release on the proof"
+    );
+    assert!(store.uncertain_unquarantined_for_test().is_empty());
+    assert_eq!(reports.get(&24).unwrap().status, BlockReportStatus::Deleted);
     std::mem::forget(task);
     Ok(())
 }

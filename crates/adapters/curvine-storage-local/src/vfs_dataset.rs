@@ -16,7 +16,8 @@ use crate::layout::{FileFinalizePlan, SidecarSync};
 use crate::{BlockChecksum, BlockMeta, BlockState, ChecksumVerify};
 use crate::{
     BlockLayout, BlockLayoutKind, BlockLayouts, Dataset, DirFreeRatio, DirList, FileLayout,
-    SpdkMetaStore, StorageRequest, StorageVersion, VfsDir, VfsMetaStore,
+    QuarantineReleaseOutcome, QuarantineReleaseProof, SpdkMetaStore, StorageRequest,
+    StorageVersion, VfsDir, VfsMetaStore,
 };
 use curvine_config::{ClusterConf, WorkerDataDir};
 use curvine_core_error::{err_box, CommonResult};
@@ -599,9 +600,25 @@ impl VfsDataset {
             Some(meta) => meta,
         };
         if meta.is_quarantined() {
-            // Write may still be in flight; keep the extent reserved.
+            // Write may still be in flight; only `take_quarantined_block` may take it.
             return Err(Box::new(crate::QuarantinedBlockError(id)));
         }
+        self.take_block_state(meta)
+    }
+
+    /// Release path: the caller holds a terminal proof, so the guard above
+    /// does not apply.
+    fn take_quarantined_block(&mut self, id: i64) -> CommonResult<RemovedBlockState> {
+        let meta = match self.meta.get(id).cloned() {
+            None => return err_box!("Not found block {}", id),
+            Some(meta) => meta,
+        };
+        debug_assert!(meta.is_quarantined());
+        self.take_block_state(meta)
+    }
+
+    fn take_block_state(&mut self, meta: BlockMeta) -> CommonResult<RemovedBlockState> {
+        let id = meta.id();
         let layout = self.layouts.get(meta.storage_type()).clone();
         let dir = match self.dir_list.get_dir(meta.dir_id()) {
             None => return err_box!("No storage directory found: {:?}", meta.dir_id()),
@@ -628,6 +645,10 @@ impl VfsDataset {
 
     pub(crate) fn remove_block_by_id(&mut self, id: i64) -> CommonResult<BlockMeta> {
         let removed = self.remove_block_state_by_id(id)?;
+        self.finish_remove(removed)
+    }
+
+    fn finish_remove(&mut self, removed: RemovedBlockState) -> CommonResult<BlockMeta> {
         if let Err(e) = removed.deallocate() {
             self.restore_removed_block(removed);
             return Err(e);
@@ -883,6 +904,29 @@ impl Dataset for VfsDataset {
         self.remove_block_by_id(block.id)?;
         Ok(())
     }
+
+    /// Release only on an exact identity match of a `Quarantined` block. A
+    /// `Finalized` block is kept: another writer owns the extent.
+    fn release_quarantined_block_with_proof(
+        &mut self,
+        proof: &QuarantineReleaseProof,
+    ) -> CommonResult<QuarantineReleaseOutcome> {
+        let Some(meta) = self.meta.get(proof.block_id) else {
+            return Ok(QuarantineReleaseOutcome::Stale);
+        };
+        let identity_matches = meta.storage_type() == StorageType::SpdkDisk
+            && meta.bdev_offset == proof.bdev_offset
+            && meta.physical_bytes() == proof.size;
+        if !identity_matches {
+            return Ok(QuarantineReleaseOutcome::Stale);
+        }
+        if !meta.is_quarantined() {
+            return Ok(QuarantineReleaseOutcome::NotYetQuarantined);
+        }
+        let removed = self.take_quarantined_block(proof.block_id)?;
+        let meta = self.finish_remove(removed)?;
+        Ok(QuarantineReleaseOutcome::Released(meta))
+    }
 }
 
 #[cfg(test)]
@@ -890,7 +934,8 @@ mod test {
     use super::{normalize_free_ratio, MAX_FREE_RATIO};
     use crate::{
         BlockChecksum, BlockLayout, BlockTruncated, Dataset, DirList, DirState, FileLayout,
-        SpdkMetaStore, StorageVersion, VfsDataset, VfsDir, DEFAULT_CHECKSUM_CHUNK_SIZE,
+        QuarantineReleaseOutcome, QuarantineReleaseProof, SpdkMetaStore, StorageVersion,
+        VfsDataset, VfsDir, DEFAULT_CHECKSUM_CHUNK_SIZE,
     };
     use crate::{BlockMeta, BlockState, ChecksumHeader, ChecksumVerify};
     use curvine_config::{ClusterConf, WorkerConf};
@@ -2292,6 +2337,154 @@ mod test {
             Some(BlockState::Quarantined),
             "raw view must still see the quarantined block"
         );
+        Ok(())
+    }
+
+    fn proof_for(ds: &VfsDataset, id: i64) -> QuarantineReleaseProof {
+        let meta = ds.get_block(id).expect("block exists");
+        QuarantineReleaseProof {
+            block_id: id,
+            bdev_offset: meta.bdev_offset,
+            size: meta.physical_bytes(),
+        }
+    }
+
+    /// An exact proof releases the block and frees the extent.
+    #[test]
+    fn release_with_matching_proof_frees_quarantined_extent() -> CommonResult<()> {
+        let mut ds = spdk_dataset()?;
+        let available = ds.available();
+        let b1 = ExtendedBlock::new(1, 4096, StorageType::SpdkDisk, FileType::File);
+        ds.open_block(&b1)?;
+        ds.abort_block_uncertain(&b1)?;
+        let proof = proof_for(&ds, 1);
+
+        let outcome = ds.release_quarantined_block_with_proof(&proof)?;
+        let QuarantineReleaseOutcome::Released(meta) = outcome else {
+            panic!("exact proof must release, got {outcome:?}");
+        };
+        assert_eq!(meta.id(), 1);
+        assert!(ds.get_block(1).is_none(), "released block is removed");
+        assert_eq!(ds.available(), available, "capacity restored");
+        let alloc = ds.offset_alloc_for_dir(1).unwrap();
+        assert_eq!(alloc.free_list_size(), 1, "extent back on the free list");
+
+        // The extent is reusable again.
+        let b2 = ExtendedBlock::new(2, 4096, StorageType::SpdkDisk, FileType::File);
+        let m2 = ds.open_block(&b2)?;
+        assert_eq!(m2.bdev_offset, proof.bdev_offset);
+        Ok(())
+    }
+
+    /// Any mismatching field is `Stale`: the block stays pinned untouched.
+    #[test]
+    fn release_with_mismatching_proof_is_stale_and_keeps_block() -> CommonResult<()> {
+        let mut ds = spdk_dataset()?;
+        let b1 = ExtendedBlock::new(1, 4096, StorageType::SpdkDisk, FileType::File);
+        ds.open_block(&b1)?;
+        ds.abort_block_uncertain(&b1)?;
+        let exact = proof_for(&ds, 1);
+
+        let wrong_offset = QuarantineReleaseProof {
+            bdev_offset: exact.bdev_offset + 4096,
+            ..exact
+        };
+        let wrong_size = QuarantineReleaseProof {
+            size: exact.size * 2,
+            ..exact
+        };
+        let unknown_id = QuarantineReleaseProof {
+            block_id: 99,
+            ..exact
+        };
+        for proof in [wrong_offset, wrong_size, unknown_id] {
+            assert!(
+                matches!(
+                    ds.release_quarantined_block_with_proof(&proof)?,
+                    QuarantineReleaseOutcome::Stale
+                ),
+                "{proof:?} must be stale"
+            );
+        }
+        assert_eq!(ds.get_block(1).unwrap().state(), &BlockState::Quarantined);
+        assert_eq!(ds.offset_alloc_for_dir(1).unwrap().free_list_size(), 0);
+        Ok(())
+    }
+
+    /// Same identity but still `Writing`: kept, nothing released.
+    #[test]
+    fn release_before_quarantine_landed_is_not_yet_quarantined() -> CommonResult<()> {
+        let mut ds = spdk_dataset()?;
+        let b1 = ExtendedBlock::new(1, 4096, StorageType::SpdkDisk, FileType::File);
+        ds.open_block(&b1)?;
+        let proof = proof_for(&ds, 1);
+
+        assert!(matches!(
+            ds.release_quarantined_block_with_proof(&proof)?,
+            QuarantineReleaseOutcome::NotYetQuarantined
+        ));
+        assert_eq!(ds.get_block(1).unwrap().state(), &BlockState::Writing);
+
+        // Finalized by another writer: also kept.
+        ds.finalize_block(&b1)?;
+        assert!(matches!(
+            ds.release_quarantined_block_with_proof(&proof)?,
+            QuarantineReleaseOutcome::NotYetQuarantined
+        ));
+        assert_eq!(ds.get_block(1).unwrap().state(), &BlockState::Finalized);
+
+        // Once quarantined, the same proof releases it.
+        ds.abort_block_uncertain(&b1)?;
+        assert!(matches!(
+            ds.release_quarantined_block_with_proof(&proof)?,
+            QuarantineReleaseOutcome::Released(_)
+        ));
+        assert!(ds.get_block(1).is_none());
+        Ok(())
+    }
+
+    /// A proof against a file block is stale; the block is left alone.
+    #[test]
+    fn release_proof_against_file_block_is_stale() -> CommonResult<()> {
+        let mut ds = create_data_set(true, "release_proof_file_block");
+        let b1 = ExtendedBlock::new(1, 100, StorageType::Ssd, FileType::File);
+        ds.open_block(&b1)?;
+        let proof = QuarantineReleaseProof {
+            block_id: 1,
+            bdev_offset: 0,
+            size: ds.get_block(1).unwrap().physical_bytes(),
+        };
+        assert!(matches!(
+            ds.release_quarantined_block_with_proof(&proof)?,
+            QuarantineReleaseOutcome::Stale
+        ));
+        assert!(ds.get_block(1).is_some());
+        Ok(())
+    }
+
+    /// Release also deletes the SPDK record, so a reload does not pin it again.
+    #[test]
+    fn release_removes_persisted_record() -> CommonResult<()> {
+        let path = "../testing/spdk_release_record";
+        let _ = std::fs::remove_dir_all(path);
+        let store = Arc::new(SpdkMetaStore::open(path, true)?);
+        let dir = spdk_dir(1, spdk_state());
+        let mut ds = VfsDataset::new("t", DirList::new(vec![dir])?, Some(store.clone()))?;
+        let b1 = ExtendedBlock::new(1, 4096, StorageType::SpdkDisk, FileType::File);
+        ds.open_block(&b1)?;
+        ds.abort_block_uncertain(&b1)?;
+        assert!(store.get(1)?.is_some_and(|r| r.quarantined));
+
+        let proof = proof_for(&ds, 1);
+        assert!(matches!(
+            ds.release_quarantined_block_with_proof(&proof)?,
+            QuarantineReleaseOutcome::Released(_)
+        ));
+        assert!(store.get(1)?.is_none(), "record removed with the block");
+
+        drop(ds);
+        drop(store);
+        let _ = std::fs::remove_dir_all(path);
         Ok(())
     }
 
