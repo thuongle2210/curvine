@@ -526,17 +526,23 @@ impl FsClient {
         Ok(res)
     }
 
-    pub async fn list_options(
-        &self,
-        path: &Path,
-        options: ListOptions,
-    ) -> FsResult<Vec<FileStatus>> {
-        let header = ListOptionsRequest {
+    /// Expands a glob pattern into matching paths and lists every match.
+    pub async fn glob_status(&self, path: &Path) -> FsResult<Vec<FileStatus>> {
+        self.glob(path, false).await
+    }
+
+    /// Expands a glob pattern and returns the matched entries themselves.
+    pub async fn glob_entries(&self, path: &Path) -> FsResult<Vec<FileStatus>> {
+        self.glob(path, true).await
+    }
+
+    async fn glob(&self, path: &Path, entries_only: bool) -> FsResult<Vec<FileStatus>> {
+        let header = GlobStatusRequest {
             path: path.encode(),
-            options: ProtoUtils::list_options_to_pb(options),
+            entries_only: Some(entries_only),
         };
 
-        let rep_header: ListOptionsResponse = self.rpc(RpcCode::ListOptions, header).await?;
+        let rep_header: ListStatusResponse = self.rpc(RpcCode::GlobStatus, header).await?;
 
         let res = rep_header
             .statuses
@@ -545,6 +551,27 @@ impl FsClient {
             .collect();
 
         Ok(res)
+    }
+
+    pub async fn list_options(&self, path: &Path, options: ListOptions) -> FsResult<ListResult> {
+        let header = ListOptionsRequest {
+            path: path.encode(),
+            options: ProtoUtils::list_options_to_pb(options),
+        };
+
+        let rep_header: ListOptionsResponse = self.rpc(RpcCode::ListOptions, header).await?;
+
+        let statuses = rep_header
+            .statuses
+            .into_iter()
+            .map(ProtoUtils::file_status_from_pb)
+            .collect();
+
+        Ok(ListResult {
+            statuses,
+            // Older masters omit the flag; keep paging until an empty page.
+            has_more: rep_header.has_more.unwrap_or(true),
+        })
     }
 
     pub async fn list_options_bytes(

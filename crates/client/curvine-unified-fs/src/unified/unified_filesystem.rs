@@ -1301,7 +1301,9 @@ async fn wait_transfer_complete0(
     let elapsed = TimeSpent::new();
 
     loop {
-        let status = match client.status(job_id).await {
+        // Poll the job summary only: the waiter never reads task rows, and
+        // enumerating them on every tick costs the active master a store scan.
+        let status = match client.status_summary(job_id).await {
             Ok(status) => status,
             Err(FsError::JobNotFound(_)) if !fail_if_not_found => {
                 time::sleep(Duration::from_millis(
@@ -1498,6 +1500,42 @@ impl FileSystem<UnifiedWriter, UnifiedReader> for UnifiedFileSystem {
         self.track("ListStatus", path.path(), "", fut).await
     }
 
+    /// Expands a glob pattern into matching Curvine paths. As with
+    /// [`FileSystem::list_status`], only a cache_mode mount reads UFS, and it
+    /// does so literally (the unescaped name): a pattern under a mount is not
+    /// expanded. An fs_mode mount lists the Curvine tree.
+    async fn glob_status(&self, path: &Path) -> FsResult<Vec<FileStatus>> {
+        let fut = async {
+            match self.get_mount_checked(path, RpcCode::GlobStatus).await? {
+                None => self.cv.glob_status(path).await,
+                Some((_, mount)) => {
+                    let literal = Path::from_str(curvine_fs_api::glob::unescape_glob(path.path()))?;
+                    let ufs_path = mount.get_ufs_path(&literal)?;
+                    mount.ufs()?.list_status(&ufs_path).await
+                }
+            }
+        };
+        self.track("GlobStatus", path.path(), "", fut).await
+    }
+
+    /// Expands a glob pattern into the matched entries themselves. As with
+    /// [`FileSystem::get_status`], only a cache_mode mount resolves the entry
+    /// in UFS; an fs_mode mount uses the Curvine tree.
+    async fn glob_entries(&self, path: &Path) -> FsResult<Vec<FileStatus>> {
+        let fut = async {
+            match self.get_mount_checked(path, RpcCode::GlobStatus).await? {
+                None => self.cv.glob_entries(path).await,
+                Some((_, mount)) => {
+                    let literal = Path::from_str(curvine_fs_api::glob::unescape_glob(path.path()))?;
+                    let ufs_path = mount.get_ufs_path(&literal)?;
+                    let status = mount.ufs()?.get_status(&ufs_path).await?;
+                    Ok(vec![status])
+                }
+            }
+        };
+        self.track("GlobEntries", path.path(), "", fut).await
+    }
+
     async fn list_status_bytes(&self, path: &Path) -> FsResult<BytesMut> {
         let fut = async {
             match self.get_mount_checked(path, RpcCode::ListStatus).await? {
@@ -1511,7 +1549,7 @@ impl FileSystem<UnifiedWriter, UnifiedReader> for UnifiedFileSystem {
     async fn list_options(&self, path: &Path, options: ListOptions) -> FsResult<Vec<FileStatus>> {
         let fut = async {
             match self.get_mount_checked(path, RpcCode::ListOptions).await? {
-                None => self.cv.list_options(path, options).await,
+                None => Ok(self.cv.list_options(path, options).await?.take()),
                 Some((ufs_path, mount)) => mount.ufs()?.list_options(&ufs_path, options).await,
             }
         };
@@ -1559,14 +1597,27 @@ impl FileSystem<UnifiedWriter, UnifiedReader> for UnifiedFileSystem {
 #[cfg(test)]
 mod tests {
     use super::{
-        ensure_restore_dst_supported, AsyncCacheAdmission, AsyncCachePending, MountValue,
-        UnifiedFileSystem,
+        ensure_restore_dst_supported, wait_transfer_complete0, AsyncCacheAdmission,
+        AsyncCachePending, MountValue, UnifiedFileSystem,
     };
+    use curvine_config::{ClientConf, ClusterConf};
     use curvine_error::{ErrorKind, FsError};
     use curvine_fs_api::{Path, RpcCode};
     use curvine_model::{AccessMode, MountInfo, WriteType};
+    use curvine_net::net::{ConnState, NetUtils};
+    use curvine_proto::{
+        GetTransferStatusRequest, GetTransferStatusResponse, TransferProgressProto,
+        TransferStateProto,
+    };
+    use curvine_rpc::handler::{HandlerService, MessageHandler};
+    use curvine_rpc::message::{Message, MessageBuilder};
+    use curvine_rpc::server::{RpcServer, ServerConf};
+    use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+    use curvine_transfer_client::TransferClient;
+    use std::collections::VecDeque;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     #[test]
     fn async_cache_pending_enforces_capacity_and_releases_slots() {
@@ -1684,6 +1735,59 @@ mod tests {
     }
 
     #[test]
+    fn glob_status_lists_a_cache_mode_mount_literally() {
+        use curvine_fs_api::FileSystem;
+
+        let dir = std::env::temp_dir().join(format!(
+            "curvine-glob-mount-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"a").unwrap();
+        std::fs::write(dir.join("b.txt"), b"b").unwrap();
+
+        let mut conf = ClusterConf::default();
+        conf.client.mount_update_ttl_ms = 60_000;
+        let rt = Arc::new(AsyncRuntime::single());
+        let fs = UnifiedFileSystem::with_rt(conf, rt.clone()).unwrap();
+        fs.mount_cache
+            .insert_mount_for_test(MountInfo {
+                mount_id: 1,
+                cv_path: "/mnt".to_string(),
+                ufs_path: format!("file://{}", dir.display()),
+                write_type: WriteType::CacheMode,
+                access_mode: AccessMode::ReadWrite,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let statuses = rt
+            .block_on(fs.glob_status(&Path::from_str("/mnt").unwrap()))
+            .expect("list the mounted directory");
+        assert_eq!(statuses.len(), 2, "{statuses:?}");
+        assert!(statuses.iter().any(|s| s.name == "a.txt"));
+        assert!(statuses.iter().any(|s| s.name == "b.txt"));
+
+        let entries = rt
+            .block_on(fs.glob_entries(&Path::from_str("/mnt/a.txt").unwrap()))
+            .expect("list the mounted file entry");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "a.txt");
+
+        // A pattern under a cache_mode mount is not expanded; it is a literal
+        // (missing) name, matching list_status.
+        assert!(rt
+            .block_on(fs.glob_status(&Path::from_str("/mnt/*.txt").unwrap()))
+            .is_err());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn ensure_restore_dst_supported_rejects_cache_mode_mounts() {
         let dst = Path::from_str("/mnt/cache/a.log").unwrap();
         assert!(ensure_restore_dst_supported(&dst, None).is_ok());
@@ -1698,5 +1802,159 @@ mod tests {
         let cache_mode = MountValue::new(MountInfo::default()).unwrap();
         let err = ensure_restore_dst_supported(&dst, Some(&cache_mode)).unwrap_err();
         assert!(matches!(err, FsError::Unsupported(_)), "got {err:?}");
+    }
+
+    /// Stub transfer master: records `GetTransferStatus` requests and answers
+    /// them from a prepared queue.
+    #[derive(Clone, Default)]
+    struct SummaryOnlyTransferMaster {
+        requests: Arc<Mutex<Vec<GetTransferStatusRequest>>>,
+        responses: Arc<Mutex<VecDeque<GetTransferStatusResponse>>>,
+    }
+
+    impl HandlerService for SummaryOnlyTransferMaster {
+        type Item = Self;
+
+        fn get_message_handler(&self, _: Option<ConnState>) -> Self::Item {
+            self.clone()
+        }
+    }
+
+    impl MessageHandler for SummaryOnlyTransferMaster {
+        type Error = FsError;
+
+        fn handle(&self, msg: &Message) -> Result<Message, FsError> {
+            assert_eq!(msg.code(), RpcCode::GetTransferStatus as i8);
+            self.requests.lock().unwrap().push(msg.parse_header()?);
+            let response = self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("the waiter polled more often than the stub was fed");
+            Ok(MessageBuilder::success_with_header(msg, response).build())
+        }
+    }
+
+    fn summary_status(job_id: &str, state: TransferStateProto) -> GetTransferStatusResponse {
+        GetTransferStatusResponse {
+            job_id: job_id.to_string(),
+            run_id: 1,
+            state: state as i32,
+            progress: TransferProgressProto::default(),
+            tasks: Vec::new(),
+            task_summary: None,
+            ..Default::default()
+        }
+    }
+
+    /// Starts the stub master on a held port and returns a closure that stops
+    /// the server and waits for its accept loop to end.
+    fn start_summary_master(
+        responses: Vec<GetTransferStatusResponse>,
+    ) -> (SummaryOnlyTransferMaster, String, impl FnOnce()) {
+        let master = SummaryOnlyTransferMaster::default();
+        master.responses.lock().unwrap().extend(responses);
+
+        let server = RpcServer::new(
+            ServerConf::with_hostname("127.0.0.1", NetUtils::hold_available_port()),
+            master.clone(),
+        );
+        let stop = server.stop_handle();
+        let endpoint = format!("127.0.0.1:{}", server.bind_addr().port);
+        let server_rt = server.clone_rt();
+        let mut listener = server.start();
+        server_rt
+            .block_on(listener.wait_startup())
+            .expect("the stub transfer master must start");
+
+        let stop_master = move || {
+            stop.notify_one();
+            server_rt.block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), listener.wait_stop())
+                    .await
+                    .expect("the stub transfer master must stop within 5s")
+                    .expect("the stub transfer master must stop cleanly")
+            });
+        };
+        (master, endpoint, stop_master)
+    }
+
+    fn summary_wait_client(endpoint: &str) -> (TransferClient, Arc<AsyncRuntime>, ClientConf) {
+        let mut conf = ClusterConf::default();
+        conf.transfer.endpoints = vec![endpoint.to_string()];
+        let client_rt = Arc::new(AsyncRuntime::single());
+        let client = TransferClient::with_rt(&conf, client_rt.clone()).expect("transfer client");
+
+        let client_conf = ClientConf {
+            sync_check_interval_min_ms: 1,
+            sync_check_interval_max_ms: 1,
+            // Keep the periodic "still waiting" log out of the test output.
+            sync_check_log_tick: u32::MAX,
+            ..Default::default()
+        };
+        (client, client_rt, client_conf)
+    }
+
+    #[test]
+    fn wait_transfer_complete_polls_the_job_summary_only() {
+        let (master, endpoint, stop_master) = start_summary_master(vec![
+            summary_status("job-1", TransferStateProto::TransferRunning),
+            summary_status("job-1", TransferStateProto::TransferCompleted),
+        ]);
+        let (client, client_rt, client_conf) = summary_wait_client(&endpoint);
+
+        client_rt
+            .block_on(wait_transfer_complete0(
+                &client,
+                "job-1",
+                &client_conf,
+                true,
+            ))
+            .expect("summary-only responses must complete the wait");
+
+        let requests = master.requests.lock().unwrap();
+        assert_eq!(
+            requests.len(),
+            2,
+            "Running then Completed is polled once each"
+        );
+        for request in requests.iter() {
+            assert_eq!(request.job_id, "job-1");
+            assert_eq!(
+                request.include_tasks,
+                Some(false),
+                "the waiter must not enumerate task rows"
+            );
+        }
+        drop(requests);
+        stop_master();
+    }
+
+    #[test]
+    fn wait_transfer_complete_reports_the_failure_message_from_the_summary() {
+        let mut failed = summary_status("job-2", TransferStateProto::TransferFailed);
+        failed.progress.message = "quota exceeded on /data".to_string();
+        let (master, endpoint, stop_master) = start_summary_master(vec![failed]);
+        let (client, client_rt, client_conf) = summary_wait_client(&endpoint);
+
+        let err = client_rt
+            .block_on(wait_transfer_complete0(
+                &client,
+                "job-2",
+                &client_conf,
+                true,
+            ))
+            .expect_err("a failed summary must surface as an error");
+        assert!(
+            err.to_string().contains("quota exceeded on /data"),
+            "the failure reason must reach the caller: {err}"
+        );
+
+        let requests = master.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1, "a terminal Failed summary ends the wait");
+        assert_eq!(requests[0].include_tasks, Some(false));
+        drop(requests);
+        stop_master();
     }
 }

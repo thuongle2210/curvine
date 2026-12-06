@@ -207,6 +207,15 @@ impl MountCache {
         }
     }
 
+    /// Test-only: publish a mount without a master round-trip and mark the
+    /// cache as populated so `get_mount` uses it.
+    #[cfg(test)]
+    pub fn insert_mount_for_test(&self, info: MountInfo) -> CommonResult<()> {
+        self.mounts.write().unwrap().insert(info)?;
+        self.last_update.set(LocalTime::mills());
+        Ok(())
+    }
+
     fn need_update(&self) -> bool {
         LocalTime::mills() > self.update_interval + self.last_update.get()
     }
@@ -327,7 +336,9 @@ impl MountCache {
             return Ok(None);
         }
 
-        for mount_path in path.get_possible_mounts() {
+        // Most specific first: nested UFS mounts are legal and must win over
+        // their parent. CV paths cannot nest, so this only changes UFS lookup.
+        for mount_path in path.get_possible_mounts().into_iter().rev() {
             if let Some(mount) = state.get(path.is_cv(), &mount_path) {
                 return Ok(Some(mount));
             }

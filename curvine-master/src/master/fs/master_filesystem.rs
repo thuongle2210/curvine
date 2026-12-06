@@ -32,7 +32,6 @@ use crate::master::meta::{
 use crate::master::fs::state::{monotonic_ms, ClientSession, SessionHeartbeat, SessionMap};
 use crate::master::fs::worker_manager::WorkerManager;
 use crate::master::fs::{DeleteResult, PurgeStop};
-use crate::master::meta::parse_glob_pattern;
 use crate::master::meta::store::OwnerKind;
 use crate::master::replication::master_replication_handler::MasterReplicationHandler;
 use crate::master::{Master, MasterMonitor, SyncFsDir, SyncSessionMap, SyncWorkerManager};
@@ -475,7 +474,7 @@ impl MasterFilesystem {
                     Ok(())
                 }
             } else {
-                err_box!("Parent directory doesn't exist: {}", path.get_parent_path())
+                err_ext!(FsError::file_not_found(path.get_parent_path()))
             }
         } else {
             Ok(())
@@ -599,6 +598,19 @@ impl MasterFilesystem {
             return err_ext!(FsError::invalid_argument(
                 "the recycle bin root cannot be deleted"
             ));
+        }
+
+        // A mount root is removed by unmounting, never by a filesystem delete:
+        // dropping the inode would leave a mount table entry that can no longer
+        // be resolved. Mount roots are always directories, so the per-file
+        // delete path never pays for this mount-table lookup.
+        if matches!(inp.get_last_inode(), Some(inode) if inode.is_dir())
+            && fs_dir.is_mount_root(inp.path())?
+        {
+            return err_ext!(FsError::invalid_argument(format!(
+                "cannot delete mount point root: {}",
+                inp.path()
+            )));
         }
 
         // Entries already inside /.Trash are always purged permanently, so the
@@ -1380,57 +1392,97 @@ impl MasterFilesystem {
         Ok(inp.get_last_inode().is_some())
     }
 
+    /// Lists a directory by its literal path. Glob metacharacters (`*`, `?`,
+    /// `[`) are file-name characters here; use [`Self::glob_status`] to expand
+    /// a pattern.
     pub fn list_status<T: AsRef<str>>(&self, path: T) -> FsResult<Vec<FileStatus>> {
         let fs_dir = self.fs_dir.read();
-        let (is_glob_pattern, _) = parse_glob_pattern(path.as_ref());
-        if is_glob_pattern {
-            let paths = Self::resolve_path_by_glob_pattern(&fs_dir, path.as_ref())?;
-            let mut all_statuses = Vec::new();
-            for path in &paths {
-                if trash::is_staging_path(path.path()) {
-                    continue;
-                }
-                let statuses = fs_dir.list_status(path)?;
-                all_statuses.extend(Self::hide_pending(path.path(), statuses));
-            }
-            Ok(all_statuses)
-        } else {
-            let inp = Self::resolve_path(&fs_dir, path.as_ref())?;
-            let statuses = fs_dir.list_status(&inp)?;
-            Ok(Self::hide_pending(inp.path(), statuses))
-        }
+        let inp = Self::resolve_path(&fs_dir, path.as_ref())?;
+        let statuses = fs_dir.list_status(&inp)?;
+        Ok(Self::hide_pending(inp.path(), statuses))
     }
 
-    pub fn list_options<T: AsRef<str>>(
-        &self,
-        path: T,
-        opts: ListOptions,
-    ) -> FsResult<Vec<FileStatus>> {
+    /// Expands a glob pattern and returns the matched entries themselves
+    /// (not their children). A literal path returns its own status.
+    pub fn glob_entries<T: AsRef<str>>(&self, path: T) -> FsResult<Vec<FileStatus>> {
         let path = path.as_ref();
-        let fs_dir = self.fs_dir.read();
-        let (is_glob_pattern, _) = parse_glob_pattern(path);
-        if is_glob_pattern {
-            err_box!("list_options does not support glob pattern, path {}", path)
-        } else {
-            let inp = Self::resolve_path(&fs_dir, path)?;
-            // `hide_pending` strips the `.pending`/`.purging` staging entries from
-            // a `/.Trash` page after the limit is applied, so a full raw page can
-            // come back short and callers mistake it for exhaustion. Over-fetch by
-            // the staging count and trim back so a full page still yields `limit`
-            // visible entries.
-            let statuses = match opts.limit {
-                Some(limit) if inp.path() == trash::TRASH_ROOT => {
-                    let mut fetch_opts = opts.clone();
-                    fetch_opts.limit = Some(limit + 2);
-                    let mut visible =
-                        Self::hide_pending(inp.path(), fs_dir.list_options(&inp, &fetch_opts)?);
-                    visible.truncate(limit);
-                    visible
-                }
-                _ => Self::hide_pending(inp.path(), fs_dir.list_options(&inp, &opts)?),
-            };
-            Ok(statuses)
+        let (is_pattern, _, literal) = curvine_fs_api::glob::parse_glob(path);
+        if !is_pattern {
+            return Ok(vec![self.file_status(literal)?]);
         }
+        let fs_dir = self.fs_dir.read();
+        let paths = Self::resolve_path_by_glob_pattern(&fs_dir, path)?;
+        let mut entries = Vec::new();
+        for p in &paths {
+            if trash::is_staging_path(p.path()) {
+                continue;
+            }
+            entries.push(fs_dir.file_status(p)?);
+        }
+        Ok(entries)
+    }
+
+    /// Expands a glob pattern and lists every match. This is the explicit
+    /// pattern entry point; `list_status`/`list_options` stay literal. A path
+    /// without a pattern is exactly [`Self::list_status`], including its
+    /// `FileNotFound` for a missing path and an empty listing for an empty dir.
+    pub fn glob_status<T: AsRef<str>>(&self, path: T) -> FsResult<Vec<FileStatus>> {
+        let path = path.as_ref();
+        let (is_pattern, _, literal) = curvine_fs_api::glob::parse_glob(path);
+        if !is_pattern {
+            return self.list_status(literal);
+        }
+        let fs_dir = self.fs_dir.read();
+        let paths = Self::resolve_path_by_glob_pattern(&fs_dir, path)?;
+        let mut all_statuses = Vec::new();
+        for path in &paths {
+            if trash::is_staging_path(path.path()) {
+                continue;
+            }
+            let statuses = fs_dir.list_status(path)?;
+            all_statuses.extend(Self::hide_pending(path.path(), statuses));
+        }
+        Ok(all_statuses)
+    }
+
+    fn list_options_at(
+        fs_dir: &FsDir,
+        inp: &InodePath,
+        opts: &ListOptions,
+    ) -> FsResult<ListResult> {
+        // `hide_pending` strips the `.pending`/`.purging` staging entries
+        // from a `/.Trash` page after the limit is applied, so a full raw
+        // page can come back short. `has_more` tells paging callers the
+        // truth, and over-fetching still keeps the page itself exact for
+        // callers that only look at its length.
+        let (statuses, has_more) = match opts.limit {
+            Some(limit) if inp.path() == trash::TRASH_ROOT => {
+                let mut fetch_opts = opts.clone();
+                fetch_opts.limit = Some(limit.saturating_add(2));
+                let res = fs_dir.list_options(inp, &fetch_opts)?;
+                let mut visible = Self::hide_pending(inp.path(), res.statuses);
+                let trimmed = visible.len() > limit;
+                visible.truncate(limit);
+                (visible, res.has_more || trimmed)
+            }
+            _ => {
+                let res = fs_dir.list_options(inp, opts)?;
+                (Self::hide_pending(inp.path(), res.statuses), res.has_more)
+            }
+        };
+        Ok(ListResult { statuses, has_more })
+    }
+
+    /// Lists one page plus whether more entries follow it. The page can be
+    /// shorter than `limit` when `/.Trash` staging dirs were hidden, so callers
+    /// cannot infer the end from its length; `has_more` answers it.
+    ///
+    /// Like [`Self::list_status`], the path is literal: glob metacharacters are
+    /// file-name characters, not a pattern (use [`Self::glob_status`]).
+    pub fn list_options<T: AsRef<str>>(&self, path: T, opts: ListOptions) -> FsResult<ListResult> {
+        let fs_dir = self.fs_dir.read();
+        let inp = Self::resolve_path(&fs_dir, path.as_ref())?;
+        Self::list_options_at(&fs_dir, &inp, &opts)
     }
 
     /// Resolves a client-supplied path. `/.Trash/.pending` and
@@ -2660,11 +2712,15 @@ impl MasterFilesystem {
             .check_cluster_id(&list.cluster_id)?;
         self.raise_inode_id_floor(&list.blocks);
 
+        // Quarantined too: a snapshot taken before the quarantine still lists
+        // the block as Writing and would re-add the location on completion.
         let invalidate_full_reconcile = !list.full_report
             && list.blocks.iter().any(|block| {
                 matches!(
                     block.status,
-                    BlockReportStatus::Finalized | BlockReportStatus::Writing
+                    BlockReportStatus::Finalized
+                        | BlockReportStatus::Writing
+                        | BlockReportStatus::Quarantined
                 )
             });
         if invalidate_full_reconcile {
@@ -2731,11 +2787,22 @@ impl MasterFilesystem {
         let mut not_file_blocks = 0usize;
         for item in list.blocks {
             match item.status {
-                BlockReportStatus::Finalized | BlockReportStatus::Writing => {
+                // Quarantined goes through the inode check too: a quarantined
+                // replica of a deleted file is told to delete.
+                BlockReportStatus::Finalized
+                | BlockReportStatus::Writing
+                | BlockReportStatus::Quarantined => {
+                    // Only Writing defers (the writer may still commit). A
+                    // Quarantined replica is unreadable and the worker parks
+                    // its delete until the extent is released.
                     let defer_writing_delete =
                         item.status == BlockReportStatus::Writing && !list.full_report;
                     let state = match self.block_inode_state(item.id) {
                         Ok(v) => v,
+                        // Store failure only (RocksDB read/decode); payload cannot cause it.
+                        // Pre-existing: item skipped, report acks, worker never resends, so a
+                        // Quarantined item stays a location until the next full report.
+                        // Fix shape: abort the session + return Err, as passive_block_report does.
                         Err(e) => {
                             warn!("block_report {item:?}: {e}");
                             continue;
@@ -2809,6 +2876,25 @@ impl MasterFilesystem {
                     }
                     batch.push((false, item.id, loc));
                     wm.deleted_block(list.worker_id, item.id);
+                }
+                // Pinned on that worker after an uncertain write: unreadable,
+                // so never a location. The worker parks any delete until the
+                // extent is released.
+                BlockReportStatus::Quarantined => {
+                    let state = match exists {
+                        Some(v) => v,
+                        None => {
+                            warn!(
+                                "block_report invariant violated: missing inode state for block {}",
+                                item.id
+                            );
+                            continue;
+                        }
+                    };
+                    batch.push((false, item.id, loc));
+                    if matches!(state, BlockInodeState::Missing | BlockInodeState::NotFile) {
+                        wm.remove_block(list.worker_id, item.id);
+                    }
                 }
             }
         }
@@ -2981,7 +3067,9 @@ impl MasterFilesystem {
             && list.blocks.iter().any(|block| {
                 matches!(
                     block.status,
-                    BlockReportStatus::Finalized | BlockReportStatus::Writing
+                    BlockReportStatus::Finalized
+                        | BlockReportStatus::Writing
+                        | BlockReportStatus::Quarantined
                 )
             })
         {
@@ -3043,6 +3131,11 @@ impl MasterFilesystem {
             let location = BlockLocation::new(worker_id, item.storage_type);
             match item.status {
                 BlockReportStatus::Deleted => {
+                    batch.push((false, item.id, location));
+                    clear_deferred.push(item.id);
+                }
+                // Unreadable on that worker: drop the location, as the leader does.
+                BlockReportStatus::Quarantined => {
                     batch.push((false, item.id, location));
                     clear_deferred.push(item.id);
                 }
@@ -5237,6 +5330,25 @@ mod tests {
     }
 
     #[test]
+    fn missing_parent_surfaces_file_not_found_for_create_and_mkdir() {
+        let fs = test_fs("check-parent-missing");
+
+        // A missing parent must surface FileNotFound (ENOENT) instead of the
+        // generic EIO, and the kind must survive wire encoding so the client
+        // can classify the failure as a namespace race.
+        let err = fs.create("/no_such_dir/file.log", false).unwrap_err();
+        assert_file_not_found_roundtrip(&err);
+
+        let err = fs.mkdir("/no_such_dir/sub", false).unwrap_err();
+        assert_file_not_found_roundtrip(&err);
+
+        // Negative control: with the parent present both calls succeed, so the
+        // branch cannot collapse into a blanket not-found for every create.
+        fs.mkdir("/ok", false).unwrap();
+        fs.create("/ok/file.log", false).unwrap();
+    }
+
+    #[test]
     fn fallocate_rejects_growth_larger_than_available_capacity() {
         let opts = FileAllocOpts::with_alloc(200, FileAllocMode::DEFAULT);
         let err = MasterFilesystem::validate_alloc_capacity(20, 2, &opts, 359).unwrap_err();
@@ -5585,7 +5697,11 @@ mod tests {
         let mut fs_dir = fs.fs_dir.write();
         assert!(fs_dir.replication_block_state(block_id).unwrap().is_none());
         assert!(!fs_dir
-            .add_replication_location_if_needed(block_id, BlockLocation::with_id(200))
+            .add_replication_location_if_needed(
+                block_id,
+                BlockLocation::with_id(200),
+                &fs.worker_manager.read()
+            )
             .unwrap());
     }
 
@@ -5608,7 +5724,11 @@ mod tests {
             .unwrap()
             .is_none());
         assert!(!fs_dir
-            .add_replication_location_if_needed(old_block_id, BlockLocation::with_id(200))
+            .add_replication_location_if_needed(
+                old_block_id,
+                BlockLocation::with_id(200),
+                &fs.worker_manager.read()
+            )
             .unwrap());
     }
 
@@ -5659,37 +5779,415 @@ mod tests {
         );
     }
 
+    /// A Quarantined report removes the worker as a location and does not
+    /// add it back; the committed replica elsewhere is untouched.
     #[test]
-    fn replication_location_update_is_idempotent_and_respects_replica_count() {
+    fn quarantined_report_drops_location() {
+        let fs = test_fs("quarantined-report-drops-location");
+        let block_id = replication_file(&fs, "/quarantined-report-drops-location.log");
+        fs.fs_dir
+            .write()
+            .add_block_location(block_id, BlockLocation::with_id(200))
+            .unwrap();
+
+        let result = fs
+            .block_report(
+                BlockReportList {
+                    report_id: 0,
+                    cluster_id: "curvine".into(),
+                    worker_id: 200,
+                    full_report: false,
+                    total_len: 0,
+                    batch_index: None,
+                    blocks: vec![BlockReportInfo::with_quarantined(
+                        block_id,
+                        StorageType::SpdkDisk,
+                        0,
+                    )],
+                },
+                None,
+            )
+            .unwrap();
+
+        assert!(result.delete_blocks.is_empty(), "the file is live");
+        let locations = fs.fs_dir.read().get_block_locations(block_id).unwrap();
+        assert_eq!(
+            locations.iter().map(|l| l.worker_id).collect::<Vec<_>>(),
+            vec![100],
+            "the quarantined worker is no longer a location"
+        );
+    }
+
+    /// Same on a follower: the mirrored view drops the quarantined worker.
+    #[test]
+    fn passive_quarantined_report_drops_location() {
+        let mut fs = test_fs("passive-quarantined-drops-location");
+        let block_id = replication_file(&fs, "/passive-quarantined.log");
+        fs.fs_dir
+            .write()
+            .add_block_location(block_id, BlockLocation::with_id(200))
+            .unwrap();
+
+        let mut conf = (*fs.conf).clone();
+        conf.follower_worker_state_enabled = true;
+        fs.conf = Arc::new(conf);
+        use_current_follower_view(&mut fs);
+        let cluster_id = fs.worker_manager.read().cluster_id.clone();
+        for status in [HeartbeatStatus::Start, HeartbeatStatus::Running] {
+            fs.observe_passive_worker_heartbeat(status, 200);
+            fs.worker_manager
+                .write()
+                .heartbeat_passive(
+                    &cluster_id,
+                    status,
+                    WorkerAddress {
+                        worker_id: 200,
+                        hostname: "worker-200".to_string(),
+                        ..Default::default()
+                    },
+                    1,
+                    "worker-session-200".to_string(),
+                    TransferWorkerCapabilities::default(),
+                    String::new(),
+                    0,
+                    vec![],
+                    None,
+                )
+                .unwrap();
+        }
+
+        // The resync full report is the path that carries Quarantined.
+        fs.passive_block_report(
+            BlockReportList {
+                cluster_id,
+                worker_id: 200,
+                full_report: true,
+                total_len: 1,
+                report_id: 10,
+                batch_index: Some(0),
+                blocks: vec![BlockReportInfo::with_quarantined(
+                    block_id,
+                    StorageType::SpdkDisk,
+                    0,
+                )],
+            },
+            Some("worker-session-200"),
+        )
+        .unwrap();
+        wait_for_follower_reconcile(&fs, 200);
+
+        let locations = fs.fs_dir.read().get_block_locations(block_id).unwrap();
+        assert_eq!(
+            locations.iter().map(|l| l.worker_id).collect::<Vec<_>>(),
+            vec![100]
+        );
+        assert_eq!(fs.follower_block_report_state.deferred_len(), 0);
+    }
+
+    /// A follower accepts an incremental Quarantined report once the worker
+    /// has completed its full report, and drops the location.
+    #[test]
+    fn passive_incremental_quarantined_report_drops_location() {
+        let mut fs = test_fs("passive-incremental-quarantined");
+        let block_id = replication_file(&fs, "/passive-incremental-quarantined.log");
+        fs.fs_dir
+            .write()
+            .add_block_location(block_id, BlockLocation::with_id(200))
+            .unwrap();
+
+        let mut conf = (*fs.conf).clone();
+        conf.follower_worker_state_enabled = true;
+        fs.conf = Arc::new(conf);
+        use_current_follower_view(&mut fs);
+        let cluster_id = fs.worker_manager.read().cluster_id.clone();
+        for status in [HeartbeatStatus::Start, HeartbeatStatus::Running] {
+            fs.observe_passive_worker_heartbeat(status, 200);
+            fs.worker_manager
+                .write()
+                .heartbeat_passive(
+                    &cluster_id,
+                    status,
+                    WorkerAddress {
+                        worker_id: 200,
+                        hostname: "worker-200".to_string(),
+                        ..Default::default()
+                    },
+                    1,
+                    "worker-session-200".to_string(),
+                    TransferWorkerCapabilities::default(),
+                    String::new(),
+                    0,
+                    vec![],
+                    None,
+                )
+                .unwrap();
+        }
+        let report =
+            |full_report: bool, report_id: u64, blocks: Vec<BlockReportInfo>| BlockReportList {
+                cluster_id: cluster_id.clone(),
+                worker_id: 200,
+                full_report,
+                total_len: 1,
+                report_id,
+                batch_index: full_report.then_some(0),
+                blocks,
+            };
+
+        // The resync full report the follower demands before incrementals.
+        fs.passive_block_report(
+            report(
+                true,
+                10,
+                vec![BlockReportInfo::new(
+                    block_id,
+                    BlockReportStatus::Finalized,
+                    StorageType::SpdkDisk,
+                    0,
+                )],
+            ),
+            Some("worker-session-200"),
+        )
+        .unwrap();
+        wait_for_follower_reconcile(&fs, 200);
+        let ids = |fs: &MasterFilesystem| {
+            let locations = fs.fs_dir.read().get_block_locations(block_id).unwrap();
+            locations.iter().map(|l| l.worker_id).collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&fs), vec![100, 200]);
+
+        fs.passive_block_report(
+            report(
+                false,
+                0,
+                vec![BlockReportInfo::with_quarantined(
+                    block_id,
+                    StorageType::SpdkDisk,
+                    0,
+                )],
+            ),
+            Some("worker-session-200"),
+        )
+        .unwrap();
+        wait_for_follower_reconcile(&fs, 200);
+
+        assert_eq!(ids(&fs), vec![100]);
+        assert_eq!(fs.follower_block_report_state.deferred_len(), 0);
+    }
+
+    /// Quarantined report for a block whose file is gone: the worker is told
+    /// to delete (it parks the command until the extent is released).
+    #[test]
+    fn quarantined_report_for_deleted_inode_schedules_delete() {
+        let fs = test_fs("quarantined-deleted-inode");
+        let block_id = replication_file(&fs, "/quarantined-deleted-inode.log");
+        fs.delete("/quarantined-deleted-inode.log", false).unwrap();
+        assert!(matches!(
+            fs.block_inode_state(block_id).unwrap(),
+            BlockInodeState::Missing
+        ));
+
+        let result = fs
+            .block_report(
+                BlockReportList {
+                    report_id: 0,
+                    cluster_id: "curvine".into(),
+                    worker_id: 200,
+                    full_report: true,
+                    total_len: 1,
+                    batch_index: None,
+                    blocks: vec![BlockReportInfo::with_quarantined(
+                        block_id,
+                        StorageType::SpdkDisk,
+                        0,
+                    )],
+                },
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(result.delete_blocks, vec![block_id]);
+        let cmds = fs.worker_manager.write().block_map.handle_heartbeat(200);
+        let pending: Vec<i64> = cmds
+            .into_iter()
+            .flat_map(|cmd| match cmd {
+                WorkerCommand::DeleteBlock(cmd) => cmd.blocks,
+            })
+            .collect();
+        assert_eq!(pending, vec![block_id], "the worker must be told to delete");
+    }
+
+    /// A full-report snapshot taken before the quarantine lists the block as
+    /// Writing. The incremental Quarantined report must invalidate that round,
+    /// or its remaining batches would re-add the location just dropped.
+    #[test]
+    fn incremental_quarantined_report_invalidates_in_flight_full_report() {
+        let fs = test_fs("quarantined-invalidates-full-report");
+        let block_id = replication_file(&fs, "/quarantined-invalidates-full-report.log");
+        fs.fs_dir
+            .write()
+            .add_block_location(block_id, BlockLocation::with_id(200))
+            .unwrap();
+        let other_block = block_id + 1;
+        let report =
+            |full_report: bool, total_len: u64, blocks: Vec<BlockReportInfo>| BlockReportList {
+                report_id: 7,
+                batch_index: None,
+                cluster_id: "curvine".into(),
+                worker_id: 200,
+                full_report,
+                total_len,
+                blocks,
+            };
+
+        // Batch 1 of 2: snapshot still shows the block as Writing.
+        fs.block_report(
+            report(
+                true,
+                2,
+                vec![BlockReportInfo::new(
+                    block_id,
+                    BlockReportStatus::Writing,
+                    StorageType::SpdkDisk,
+                    0,
+                )],
+            ),
+            None,
+        )
+        .unwrap();
+        assert_eq!(fs.full_report_open_sessions(), 1);
+
+        // The block is quarantined in between.
+        fs.block_report(
+            report(
+                false,
+                0,
+                vec![BlockReportInfo::with_quarantined(
+                    block_id,
+                    StorageType::SpdkDisk,
+                    0,
+                )],
+            ),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            fs.full_report_open_sessions(),
+            0,
+            "the stale round must be dropped"
+        );
+
+        // Batch 2 of 2 of the stale round: the round cannot complete.
+        fs.block_report(
+            report(
+                true,
+                2,
+                vec![BlockReportInfo::new(
+                    other_block,
+                    BlockReportStatus::Finalized,
+                    StorageType::SpdkDisk,
+                    0,
+                )],
+            ),
+            None,
+        )
+        .unwrap();
+        assert_eq!(fs.full_report_completed_round(200), None);
+
+        let locations = fs.fs_dir.read().get_block_locations(block_id).unwrap();
+        assert_eq!(
+            locations.iter().map(|l| l.worker_id).collect::<Vec<_>>(),
+            vec![100],
+            "the stale Writing entry must not re-add the quarantined worker"
+        );
+    }
+
+    #[test]
+    fn replication_location_update_rechecks_live_count_and_preserves_existing_locations() {
         let fs = test_fs("replication-location-guard");
         let block_id = replication_file(&fs, "/replication-location-guard.log");
         let mut fs_dir = fs.fs_dir.write();
+        let add = |fs_dir: &mut FsDir, id| {
+            fs_dir
+                .add_replication_location_if_needed(
+                    block_id,
+                    BlockLocation::with_id(id),
+                    &fs.worker_manager.read(),
+                )
+                .unwrap()
+        };
 
-        assert!(fs_dir
-            .add_replication_location_if_needed(block_id, BlockLocation::with_id(200))
-            .unwrap());
+        assert!(add(&mut fs_dir, 200));
+        assert!(!add(&mut fs_dir, 300)); // Already two Live replicas.
+        let original = fs_dir.replication_block_state(block_id).unwrap().unwrap();
+        assert!(!original.needs_replica(&fs.worker_manager.read()));
+
+        // A Worker changes state after the locations were loaded. It remains
+        // in the block index but no longer satisfies the replica count.
+        fs.worker_manager
+            .write()
+            .worker_map
+            .workers
+            .get_mut(&200)
+            .unwrap()
+            .status = WorkerStatus::Decommission;
+        assert!(original.needs_replica(&fs.worker_manager.read()));
         assert!(
             !fs_dir
                 .add_replication_location_if_needed(
                     block_id,
-                    BlockLocation::new(200, StorageType::Ssd),
+                    BlockLocation::new(100, StorageType::Ssd),
+                    &fs.worker_manager.read()
                 )
-                .unwrap()
+                .unwrap(),
+            "reject an existing target even when the block needs repair"
         );
-        assert!(!fs_dir
-            .add_replication_location_if_needed(block_id, BlockLocation::with_id(300))
-            .unwrap());
+
+        fs.worker_manager
+            .write()
+            .worker_map
+            .workers
+            .get_mut(&300)
+            .unwrap()
+            .status = WorkerStatus::Decommission;
+        let before_rejected_target = fs_dir.replication_block_state(block_id).unwrap().unwrap();
+        assert!(!add(&mut fs_dir, 300));
+        let after_rejected_target = fs_dir.replication_block_state(block_id).unwrap().unwrap();
+        assert_eq!(
+            after_rejected_target
+                .locations
+                .iter()
+                .map(|loc| (loc.worker_id, loc.storage_type))
+                .collect::<Vec<_>>(),
+            before_rejected_target
+                .locations
+                .iter()
+                .map(|loc| (loc.worker_id, loc.storage_type))
+                .collect::<Vec<_>>(),
+            "an ineligible target must not mutate block locations"
+        );
+        fs.worker_manager
+            .write()
+            .worker_map
+            .workers
+            .get_mut(&300)
+            .unwrap()
+            .status = WorkerStatus::Live;
+        assert!(add(&mut fs_dir, 300));
 
         let state = fs_dir.replication_block_state(block_id).unwrap().unwrap();
         assert_eq!(state.replicas, 2);
-        assert_eq!(state.locations.len(), 2);
+        assert!(!state.needs_replica(&fs.worker_manager.read()));
         assert_eq!(
             state
                 .locations
                 .iter()
-                .map(|location| location.worker_id)
+                .map(|loc| loc.worker_id)
                 .collect::<Vec<_>>(),
-            vec![100, 200]
+            [100, 200, 300]
+        );
+        assert_eq!(
+            state.locations[0].storage_type,
+            original.locations[0].storage_type
         );
     }
 
@@ -6463,6 +6961,49 @@ mod tests {
         assert_eq!(fs.list_trash().unwrap().len(), 250);
     }
 
+    #[test]
+    fn list_status_and_options_are_literal_but_glob_status_expands() {
+        let fs = test_fs("literal-list");
+        fs.mkdir("/data/run[1]", true).unwrap();
+        fs.create("/data/run1/child.log", true).unwrap();
+
+        // `[` is a file-name character for the literal listing APIs.
+        assert!(fs.list_status("/data/run[1]").unwrap().is_empty());
+        assert!(fs
+            .list_options("/data/run[1]", ListOptions::default())
+            .unwrap()
+            .statuses
+            .is_empty());
+
+        // The explicit glob entry point treats `[1]` as a character class.
+        let globbed = fs.glob_status("/data/run[1]").unwrap();
+        assert_eq!(globbed.len(), 1);
+        assert!(globbed[0].path.ends_with("run1/child.log"));
+
+        // An escaped metacharacter is the literal name: the empty `run[1]` dir.
+        assert!(fs.glob_status("/data/run\\[1\\]").unwrap().is_empty());
+    }
+
+    #[test]
+    fn glob_entries_returns_matches_not_children() {
+        let fs = test_fs("glob-entries");
+        fs.mkdir("/data/run1", true).unwrap();
+        fs.create("/data/run1/child.log", true).unwrap();
+        fs.mkdir("/data/run[1]", true).unwrap();
+
+        // A matched directory is returned as the entry itself, not its children.
+        let entries = fs.glob_entries("/data/run[1]").unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].is_dir);
+        assert!(entries[0].path.ends_with("run1"));
+
+        // A literal path returns its own status.
+        let literal = fs.glob_entries("/data/run\\[1\\]").unwrap();
+        assert_eq!(literal.len(), 1);
+        assert!(literal[0].is_dir);
+        assert!(literal[0].path.ends_with("run[1]"));
+    }
+
     // A full `/.Trash` page must still return `limit` visible entries even though
     // the master-owned `.pending`/`.purging` staging dirs are filtered out after
     // the limit is applied; otherwise the web browser disables Load more early.
@@ -6811,6 +7352,7 @@ mod tests {
         let children: Vec<String> = fs
             .list_options("/.Trash", ListOptions::default())
             .unwrap()
+            .statuses
             .into_iter()
             .map(|child| child.name)
             .collect();
@@ -7375,10 +7917,11 @@ mod tests {
         );
         let listed = names(
             fs.list_options(trash::TRASH_ROOT, ListOptions::default())
-                .unwrap(),
+                .unwrap()
+                .statuses,
         );
         assert_eq!(listed.len(), 1, "got {:?}", listed);
-        let globbed = names(fs.list_status("/.Trash/*").unwrap());
+        let globbed = names(fs.glob_status("/.Trash/*").unwrap());
         assert!(
             globbed.iter().all(|n| n != "a.log"),
             "glob must not descend into .pending: {:?}",
@@ -7387,6 +7930,176 @@ mod tests {
 
         // The staged entry is still drained by the purger.
         assert_eq!(fs.scan_pending_trash(16, None).unwrap().paths.len(), 1);
+    }
+
+    // `/.Trash` can return a page shorter than `limit` after hiding staging
+    // dirs, so `has_more` answers directly instead of letting clients infer the
+    // end from the page length.
+    #[test]
+    fn list_options_reports_more_past_hidden_staging_dirs() {
+        let fs = test_fs_with_trash("list-page-more");
+        for i in 1..=25 {
+            seed_trash_entry(&fs, &format!("1700000000000-{:02}", i));
+        }
+        {
+            let mut fs_dir = fs.fs_dir.write();
+            for staging in [trash::TRASH_PENDING_ROOT, trash::TRASH_PURGING_ROOT] {
+                let inp = InodePath::resolve(fs_dir.root_ptr(), staging, &fs_dir.store).unwrap();
+                fs_dir.mkdir(inp, MkdirOpts::with_create(false)).unwrap();
+            }
+        }
+
+        let mut listed = Vec::new();
+        let mut sizes = Vec::new();
+        let mut more = Vec::new();
+        let mut start_after = None;
+        loop {
+            let mut page = fs
+                .list_options(
+                    trash::TRASH_ROOT,
+                    ListOptions {
+                        limit: Some(10),
+                        start_after: start_after.clone(),
+                    },
+                )
+                .unwrap();
+            assert!(
+                !page
+                    .iter()
+                    .any(|s| s.name == trash::TRASH_PENDING_NAME
+                        || s.name == trash::TRASH_PURGING_NAME),
+                "staging dirs must stay hidden"
+            );
+            sizes.push(page.len());
+            more.push(page.has_more);
+            if page.is_empty() {
+                break;
+            }
+            start_after = page.last().map(|s| s.name.clone());
+            listed.extend(page.take().into_iter().map(|s| s.name));
+            if !page.has_more {
+                break;
+            }
+        }
+
+        let expected: Vec<String> = (1..=25)
+            .map(|i| format!("1700000000000-{:02}", i))
+            .collect();
+        assert_eq!(listed, expected);
+        assert_eq!(
+            sizes,
+            vec![10, 10, 5],
+            "over-fetch keeps the page full although both staging dirs were hidden"
+        );
+        assert_eq!(more, vec![true, true, false]);
+    }
+
+    // Over-fetching can return more visible entries than `limit` with nothing
+    // behind them. The trimmed tail must surface as `has_more`, or a paging
+    // client silently drops it.
+    #[test]
+    fn list_options_reports_more_when_over_fetched_page_is_trimmed() {
+        let fs = test_fs_with_trash("list-page-trimmed");
+        for i in 1..=12 {
+            seed_trash_entry(&fs, &format!("1700000000000-{:02}", i));
+        }
+
+        let page = fs
+            .list_options(
+                trash::TRASH_ROOT,
+                ListOptions {
+                    limit: Some(10),
+                    start_after: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(page.len(), 10, "the over-fetched page is trimmed to limit");
+        assert!(
+            page.has_more,
+            "the two trimmed entries must not look like the end"
+        );
+
+        let start_after = page.last().map(|s| s.name.clone());
+        let page = fs
+            .list_options(
+                trash::TRASH_ROOT,
+                ListOptions {
+                    limit: Some(10),
+                    start_after,
+                },
+            )
+            .unwrap();
+        assert_eq!(page.len(), 2);
+        assert!(!page.has_more, "the trimmed tail is the last page");
+    }
+
+    // A page that exactly fills the directory ends the listing, so a client
+    // that trusts `has_more` never issues an extra probe; a page shorter than
+    // the directory reports the rest; a short final page ends it.
+    #[test]
+    fn list_options_reports_has_more_from_the_page() {
+        let fs = test_fs_with_trash("list-options-has-more");
+        {
+            let mut fs_dir = fs.fs_dir.write();
+            let dir = InodePath::resolve(fs_dir.root_ptr(), "/plain", &fs_dir.store).unwrap();
+            fs_dir.mkdir(dir, MkdirOpts::with_create(true)).unwrap();
+            for i in 0..5 {
+                let inp =
+                    InodePath::resolve(fs_dir.root_ptr(), format!("/plain/f-{}", i), &fs_dir.store)
+                        .unwrap();
+                fs_dir
+                    .create_file(inp, CreateFileOpts::with_create(true))
+                    .unwrap();
+            }
+        }
+
+        let page = fs
+            .list_options(
+                "/plain",
+                ListOptions {
+                    limit: Some(2),
+                    start_after: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(page.len(), 2);
+        assert!(page.has_more, "3 entries remain past the page");
+
+        let page = fs
+            .list_options(
+                "/plain",
+                ListOptions {
+                    limit: Some(5),
+                    start_after: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(page.len(), 5);
+        assert!(!page.has_more, "an exact final page ends the listing");
+
+        let page = fs
+            .list_options(
+                "/plain",
+                ListOptions {
+                    limit: Some(8),
+                    start_after: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(page.len(), 5);
+        assert!(!page.has_more, "a short final page ends the listing");
+
+        let page = fs
+            .list_options(
+                "/plain",
+                ListOptions {
+                    limit: Some(2),
+                    start_after: Some("f-3".to_string()),
+                },
+            )
+            .unwrap();
+        assert_eq!(page.len(), 1);
+        assert!(!page.has_more, "the short page after f-3 is the last one");
     }
 
     // A blocking empty-trash owns `/.Trash/.pending` from the staging rename to
@@ -8281,6 +8994,297 @@ mod tests {
             .unwrap();
         assert!(applied.is_some_and(|(inodes, _)| inodes > 0));
         assert!(fs.scan_pending_trash(16, None).unwrap().paths.is_empty());
+    }
+    #[tokio::test]
+    async fn fs_list_rejects_file_paths() {
+        let fs = test_fs("fs-list-file");
+        fs.create("/data/report", true).unwrap();
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        let params = HashMap::from([("path".to_string(), "/data/report".to_string())]);
+
+        let response = crate::master::mount_http::fs_list(&fs, &mount_manager, &params).await;
+
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    fn local_mount(root: &std::path::Path, cv_path: &str, mount_id: u32) -> MountInfo {
+        MountInfo {
+            cv_path: cv_path.to_string(),
+            ufs_path: format!("file://{}", root.display()),
+            mount_id,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn mount_root_cannot_be_deleted_through_the_filesystem() {
+        let fs = test_fs("mount-root-delete");
+        fs.create("/mnt/data", true).unwrap();
+        fs.fs_dir()
+            .write()
+            .unprotected_store_mount(local_mount(std::path::Path::new("/tmp"), "/mnt", 9))
+            .unwrap();
+
+        // `delete_with_mode` callers pass normalized paths (the Web API
+        // normalizes before calling), so the mount-table lookup sees the same
+        // spelling the mount was created with.
+        let err = fs
+            .delete_with_mode("/mnt", true, DeleteMode::Mounted)
+            .unwrap_err();
+        assert!(matches!(err, FsError::InvalidArgument(_)), "{err}");
+        assert!(fs.exists("/mnt").unwrap());
+        assert!(fs.exists("/mnt/data").unwrap());
+
+        // Entries below the mount root stay deletable.
+        let res = fs
+            .delete_with_mode("/mnt/data", true, DeleteMode::Mounted)
+            .unwrap();
+        assert_eq!(res.inodes, 1);
+    }
+
+    async fn list_response(
+        fs: &MasterFilesystem,
+        mount_manager: &crate::master::mount::MountManager,
+        path: &str,
+    ) -> (axum::http::StatusCode, serde_json::Value) {
+        let params = HashMap::from([("path".to_string(), path.to_string())]);
+        let response = crate::master::mount_http::fs_list(fs, mount_manager, &params).await;
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    #[tokio::test]
+    async fn fs_list_merges_local_ufs_and_cached_entries() {
+        let fs = test_fs("fs-list-merge");
+        let root = std::env::temp_dir().join(format!("curvine-fs-list-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("local.txt"), b"abc").unwrap();
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        mount_manager
+            .unprotected_add_mount(local_mount(&root, "/mnt", 7))
+            .unwrap();
+        fs.create("/mnt/cached.txt", true).unwrap();
+
+        let (status, body) = list_response(&fs, &mount_manager, "/mnt").await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        let entries = body["entries"].as_array().unwrap();
+        let local = entries
+            .iter()
+            .find(|entry| entry["name"] == "local.txt")
+            .unwrap();
+        let cached = entries
+            .iter()
+            .find(|entry| entry["name"] == "cached.txt")
+            .unwrap();
+        assert_eq!(local["source"], "ufs");
+        assert_eq!(local["mount_id"], 7);
+        assert_eq!(local["len"], 3);
+        assert_eq!(cached["source"], "curvine");
+        assert_eq!(cached["mount_id"], 7);
+
+        let (status, _) = list_response(&fs, &mount_manager, "/missing").await;
+        assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn mount_api_inherits_parent_settings_for_nested_ufs() {
+        let fs = test_fs("mount-api-inherit");
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        let root =
+            std::env::temp_dir().join(format!("curvine-mount-inherit-{}", Utils::rand_str(8)));
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let mut parent = local_mount(&root, "/staging/parent", 10);
+        parent
+            .properties
+            .insert("marker".to_string(), "parent".to_string());
+        mount_manager.unprotected_add_mount(parent).unwrap();
+
+        let body = crate::master::mount_http::MountBody {
+            cv_path: "/staging/child".to_string(),
+            ufs_path: format!("file://{}", sub.display()),
+            write_type: Some("fs_mode".to_string()),
+            access_mode: Some("read_write".to_string()),
+            write_cache: None,
+            auto_cache: None,
+            ttl_ms: None,
+        };
+        let response = crate::master::mount_http::mount_add(&mount_manager, body).await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+
+        let table = mount_manager.get_mount_table().unwrap();
+        let child = table
+            .iter()
+            .find(|m| m.cv_path == "/staging/child")
+            .unwrap();
+        assert_eq!(
+            child.properties.get("marker").map(String::as_str),
+            Some("parent")
+        );
+
+        let probe =
+            curvine_fs_api::Path::from_str(format!("file://{}/file", sub.display())).unwrap();
+        let found = mount_manager.get_mount_info(&probe).unwrap().unwrap();
+        assert_eq!(found.cv_path, "/staging/child");
+    }
+
+    #[tokio::test]
+    async fn mount_api_normalizes_ufs_path() {
+        let fs = test_fs("mount-api-ufs-normalize");
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        let root = std::env::temp_dir().join(format!("curvine-mount-ufs-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        let body = crate::master::mount_http::MountBody {
+            cv_path: "/staging/ufs-normalize".to_string(),
+            ufs_path: format!("file://{}/", root.display()),
+            write_type: Some("fs_mode".to_string()),
+            access_mode: Some("read_write".to_string()),
+            write_cache: None,
+            auto_cache: None,
+            ttl_ms: None,
+        };
+
+        let response = crate::master::mount_http::mount_add(&mount_manager, body).await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+
+        let table = mount_manager.get_mount_table().unwrap();
+        let stored = table
+            .iter()
+            .find(|m| m.cv_path == "/staging/ufs-normalize")
+            .unwrap();
+        assert_eq!(
+            stored.ufs_path.trim_end_matches('/'),
+            format!("file://{}", root.display())
+        );
+    }
+
+    #[tokio::test]
+    async fn mount_api_defaults_write_cache_by_mode() {
+        let fs = test_fs("mount-api-defaults");
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        let root = std::env::temp_dir().join(format!("curvine-mount-api-{}", Utils::rand_str(8)));
+        let cache_root =
+            std::env::temp_dir().join(format!("curvine-mount-api-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&cache_root).unwrap();
+
+        let body = crate::master::mount_http::MountBody {
+            cv_path: "/staging/fs".to_string(),
+            ufs_path: format!("file://{}", root.display()),
+            write_type: Some("fs_mode".to_string()),
+            access_mode: Some("read_write".to_string()),
+            write_cache: None,
+            auto_cache: None,
+            ttl_ms: None,
+        };
+        let response = crate::master::mount_http::mount_add(&mount_manager, body).await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+
+        let body = crate::master::mount_http::MountBody {
+            cv_path: "/staging/cache".to_string(),
+            ufs_path: format!("file://{}", cache_root.display()),
+            write_type: Some("cache_mode".to_string()),
+            access_mode: Some("read_write".to_string()),
+            write_cache: None,
+            auto_cache: None,
+            ttl_ms: None,
+        };
+        let response = crate::master::mount_http::mount_add(&mount_manager, body).await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+
+        let table = mount_manager.get_mount_table().unwrap();
+        let fs_mode = table.iter().find(|m| m.cv_path == "/staging/fs").unwrap();
+        let cache_mode = table
+            .iter()
+            .find(|m| m.cv_path == "/staging/cache")
+            .unwrap();
+        assert!(!fs_mode.write_cache);
+        assert!(cache_mode.write_cache);
+    }
+
+    #[tokio::test]
+    async fn fs_free_validates_path_and_directory_mode() {
+        let fs = test_fs("fs-free-validate");
+        fs.create("/data/file", true).unwrap();
+        fs.mkdir("/data/dir", true).unwrap();
+        let free = |path: &str, recursive: bool| {
+            let fs = fs.clone();
+            let path = path.to_string();
+            async move {
+                crate::master::mount_http::fs_free(
+                    &fs,
+                    crate::master::mount_http::FreeBody { path, recursive },
+                )
+                .await
+                .status()
+            }
+        };
+
+        assert_eq!(free("/data/file", false).await, axum::http::StatusCode::OK);
+        assert_eq!(
+            free("/data/dir", false).await,
+            axum::http::StatusCode::BAD_REQUEST
+        );
+        assert_eq!(free("/data/dir", true).await, axum::http::StatusCode::OK);
+        assert_eq!(
+            free("/data/missing", false).await,
+            axum::http::StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            free("data/file", false).await,
+            axum::http::StatusCode::BAD_REQUEST
+        );
+        assert_eq!(free("", false).await, axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn fs_list_shared_ancestor_has_no_mount_id() {
+        let fs = test_fs("fs-list-ancestor");
+        let root_a = std::env::temp_dir().join(format!("curvine-fs-list-a-{}", Utils::rand_str(8)));
+        let root_b = std::env::temp_dir().join(format!("curvine-fs-list-b-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(&root_a).unwrap();
+        std::fs::create_dir_all(&root_b).unwrap();
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        mount_manager
+            .unprotected_add_mount(local_mount(&root_a, "/data/a", 1))
+            .unwrap();
+        mount_manager
+            .unprotected_add_mount(local_mount(&root_b, "/data/b", 2))
+            .unwrap();
+
+        let (status, body) = list_response(&fs, &mount_manager, "/").await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        let data = body["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["path"] == "/data")
+            .unwrap();
+        assert_eq!(data["source"], "mount");
+        assert!(data["mount_id"].is_null());
+    }
+
+    #[tokio::test]
+    async fn fs_list_caps_a_large_mount_page() {
+        let fs = test_fs("fs-list-cap");
+        let root = std::env::temp_dir().join(format!("curvine-fs-list-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        for id in 0..5001 {
+            std::fs::write(root.join(format!("file-{id}")), b"").unwrap();
+        }
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        mount_manager
+            .unprotected_add_mount(local_mount(&root, "/mnt", 8))
+            .unwrap();
+
+        let (status, body) = list_response(&fs, &mount_manager, "/mnt").await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(body["entries"].as_array().unwrap().len(), 5000);
+        assert_eq!(body["total"], 5001);
+        assert_eq!(body["truncated"], true);
     }
 }
 

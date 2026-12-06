@@ -23,7 +23,7 @@ use curvine_error::FsError;
 use curvine_error::FsResult;
 use curvine_fs_api::{FileSystem, FsKind, ListStream, Path, Reader, Writer};
 use curvine_model::ProtoUtils;
-use curvine_model::{CommitBlock, DeleteResult, FreeResult, ListOptions};
+use curvine_model::{CommitBlock, DeleteResult, FreeResult, ListOptions, ListResult};
 use curvine_model::{
     CreateFileOpts, CreateFileOptsBuilder, FileAllocOpts, FileBlocks, FileLock, FileStatus,
     FilesystemInfo, MkdirOpts, MkdirOptsBuilder, MountInfo, MountOptions, OpenFlags, RenameFlags,
@@ -33,11 +33,8 @@ use curvine_proto::GetCvMetadataSnapshotPageResponse;
 use curvine_rpc::client::ClientConf;
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use log::info;
-use log::warn;
 use std::future::Future;
 use std::sync::Arc;
-use std::time::Duration;
-use tokio::time::timeout;
 
 #[derive(Clone)]
 pub struct CurvineFileSystem {
@@ -287,6 +284,16 @@ impl CurvineFileSystem {
         self.fs_client.list_status(path).await
     }
 
+    /// Expands a glob pattern into matching paths and lists every match.
+    pub async fn glob_status(&self, path: &Path) -> FsResult<Vec<FileStatus>> {
+        self.fs_client.glob_status(path).await
+    }
+
+    /// Expands a glob pattern and returns the matched entries themselves.
+    pub async fn glob_entries(&self, path: &Path) -> FsResult<Vec<FileStatus>> {
+        self.fs_client.glob_entries(path).await
+    }
+
     pub async fn get_cv_metadata_snapshot_page(
         &self,
         page_token: Option<String>,
@@ -301,7 +308,7 @@ impl CurvineFileSystem {
         self.fs_client.list_status_bytes(path).await
     }
 
-    pub async fn list_options(&self, path: &Path, opts: ListOptions) -> FsResult<Vec<FileStatus>> {
+    pub async fn list_options(&self, path: &Path, opts: ListOptions) -> FsResult<ListResult> {
         self.fs_client.list_options(path, opts).await
     }
 
@@ -316,7 +323,7 @@ impl CurvineFileSystem {
                     limit,
                     start_after: start_after.clone(),
                 };
-                let list = match fs.list_options(&path, options).await {
+                let mut page = match fs.list_options(&path, options).await {
                     Ok(p) => p,
                     Err(e) => {
                         yield Err(e);
@@ -324,20 +331,21 @@ impl CurvineFileSystem {
                     }
                 };
 
-                if list.is_empty() {
+                // Older masters hide trash staging entries after truncating,
+                // so a short page is not EOF there. `has_more` answers
+                // directly; when it is unknown, keep paging until an empty
+                // page.
+                if page.is_empty() {
                     break;
                 }
 
-                let n = list.len();
-                let last_name = list.last().map(|s| s.name.clone());
-                for status in list {
+                let last_name = page.last().map(|s| s.name.clone());
+                for status in page.take() {
                     yield Ok(status);
                 }
 
-                if let Some(l) = limit {
-                    if n < l {
-                        break;
-                    }
+                if !page.has_more {
+                    break;
                 }
                 start_after = last_name;
             }
@@ -521,17 +529,11 @@ impl CurvineFileSystem {
         Ok(())
     }
 
-    // close fs, report metrics
-    pub async fn cleanup(&self) {
-        let res = timeout(
-            Duration::from_secs(self.conf().client.close_timeout_secs),
-            self.metrics_report(),
-        )
-        .await;
-        if let Err(e) = res {
-            warn!("close {}", e);
-        }
-    }
+    // close fs. The SDK close path still calls this; client metric reporting is
+    // disabled because the master kept per-client gauge series, so its metric
+    // set grew with the client count (#2750). Nothing to flush; the reporting
+    // path is kept for a future bounded re-enablement.
+    pub async fn cleanup(&self) {}
 
     pub async fn write_batch_string(&self, files: &[(Path, &str)]) -> FsResult<()> {
         let chunk_size = self.fs_context().write_chunk_size();
@@ -677,7 +679,7 @@ impl FileSystem<FsWriter, FsReader> for CurvineFileSystem {
     }
 
     async fn list_options(&self, path: &Path, opts: ListOptions) -> FsResult<Vec<FileStatus>> {
-        self.list_options(path, opts).await
+        Ok(self.list_options(path, opts).await?.take())
     }
 
     async fn list_options_bytes(&self, path: &Path, opts: ListOptions) -> FsResult<BytesMut> {

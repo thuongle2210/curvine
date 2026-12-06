@@ -222,7 +222,7 @@ impl HeartbeatTask {
         pending.retain(|proof| match store.release_quarantined_block_with_proof(proof) {
             Ok(QuarantineReleaseOutcome::Released(meta)) => {
                 info!(
-                    "released quarantined SPDK extent of block {} (offset={} size={}) on a                      terminal completion",
+                    "released quarantined SPDK extent of block {} (offset={} size={}) on a terminal completion",
                     proof.block_id, proof.bdev_offset, proof.size
                 );
                 report_blocks.insert(
@@ -236,7 +236,7 @@ impl HeartbeatTask {
             }
             Ok(QuarantineReleaseOutcome::Stale) => {
                 info!(
-                    "dropped terminal proof for block {} (offset={} size={}): block gone or                      identity changed",
+                    "dropped terminal proof for block {} (offset={} size={}): block gone or identity changed",
                     proof.block_id, proof.bdev_offset, proof.size
                 );
                 false
@@ -251,6 +251,19 @@ impl HeartbeatTask {
             warn!(
                 "{} quarantine release(s) failed, kept for retry; first: block {}: {}",
                 failing, id, e
+            );
+        }
+    }
+
+    /// Report newly quarantined blocks so the master drops the location.
+    pub(crate) fn report_quarantined_task(
+        store: &BlockStore,
+        report_blocks: &DashMap<i64, BlockReportInfo>,
+    ) {
+        for meta in store.take_quarantined_blocks() {
+            report_blocks.insert(
+                meta.id,
+                BlockReportInfo::with_quarantined(meta.id, meta.storage_type(), meta.len),
             );
         }
     }
@@ -352,10 +365,12 @@ impl LoopTask for HeartbeatTask {
     type Error = FsError;
 
     fn run(&self) -> FsResult<()> {
-        // Retry pending quarantines before the delete commands and the block
-        // report below can see the block.
+        // Retry pending quarantines, settle any terminal release proofs, then
+        // queue every still-quarantined block from this tick for the
+        // incremental report (before the delete commands and block report below).
         self.store.retry_uncertain_unquarantined();
         self.settle_quarantine_proofs();
+        Self::report_quarantined_task(&self.store, &self.report_blocks);
         // Perform heartbeat sending.
         let mut proof = self.capacity_proof.lock().unwrap();
         if let Err(error) = proof.recover(|| {

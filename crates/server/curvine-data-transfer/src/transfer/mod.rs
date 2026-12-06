@@ -23,9 +23,16 @@ mod mysql_store;
 pub use self::mysql_store::MysqlTransferStore;
 
 #[cfg(feature = "transfer-store-postgres")]
+mod pg_compat;
+#[cfg(feature = "transfer-store-postgres")]
 mod postgres_store;
 #[cfg(feature = "transfer-store-postgres")]
 pub use self::postgres_store::PostgresTransferStore;
+
+#[cfg(feature = "transfer-store-postgres")]
+mod postgres_async_worker;
+#[cfg(feature = "transfer-store-postgres")]
+pub use self::postgres_async_worker::AsyncPostgresWorker;
 
 mod metrics;
 pub use self::metrics::TransferMetrics;
@@ -46,8 +53,8 @@ pub use self::planner_registry::PlannerRegistry;
 
 mod planner;
 pub use self::planner::{
-    LoadExportPlanner, PlannedTransfer, PlannerContext, TaskDispatchContext, TaskPayloadBuilder,
-    TransferPlanner, TransferPlannerPlugin,
+    LoadExportPlanner, PlannedTransfer, PlannerContext, PlanningProgress, PlanningProgressSink,
+    TaskDispatchContext, TaskPayloadBuilder, TransferPlanner, TransferPlannerPlugin,
 };
 
 #[cfg(test)]
