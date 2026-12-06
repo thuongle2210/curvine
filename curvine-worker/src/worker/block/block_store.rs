@@ -15,7 +15,7 @@
 use crate::worker::block::{BlockMeta, BlockState};
 use crate::worker::storage::{
     BlockChecksum, BlockDataset, BlockLayout, BlockReadContext, BlockTruncated, BlockWriteContext,
-    ChecksumVerify, Dataset,
+    ChecksumVerify, Dataset, QuarantineReleaseOutcome, QuarantineReleaseProof,
 };
 use crate::worker::Worker;
 use curvine_config::ClusterConf;
@@ -139,6 +139,8 @@ pub struct BlockStore {
     /// Test-only: forces the next abort to fail (one-shot).
     #[cfg(test)]
     force_transient_abort_failure: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(test)]
+    outstanding_uncertain_for_test: Arc<DashMap<i64, usize>>,
 }
 
 impl BlockStore {
@@ -161,6 +163,8 @@ impl BlockStore {
             force_transient_finalize_failure: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
             force_transient_abort_failure: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            outstanding_uncertain_for_test: Arc::new(DashMap::new()),
         };
 
         Ok(block_store)
@@ -185,6 +189,8 @@ impl BlockStore {
             uncertain_unquarantined: Arc::new(DashSet::new()),
             force_transient_finalize_failure: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             force_transient_abort_failure: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            outstanding_uncertain_for_test: Arc::new(DashMap::new()),
         }
     }
 
@@ -664,6 +670,44 @@ impl BlockStore {
                 e
             );
         }
+    }
+
+    /// Release a quarantined extent on an exact terminal proof, under the
+    /// stripe lock; see `Dataset::release_quarantined_block_with_proof`.
+    /// Leases are not exclusive: `Held` while any lease is alive or any
+    /// timed-out command on the block is not terminal (a writer arms before
+    /// it drops its lease). No replication fence, as in `abort_with`.
+    pub fn release_quarantined_block_with_proof(
+        &self,
+        proof: &QuarantineReleaseProof,
+    ) -> CommonResult<QuarantineReleaseOutcome> {
+        let id = proof.block_id;
+        let _block_lock = self.block_lock(id, "release_quarantine");
+        if self.block_uses(id).lock().contains_key(&id) || self.outstanding_uncertain(id) > 0 {
+            return Ok(QuarantineReleaseOutcome::Held);
+        }
+        self.with_dataset_write("release_quarantine", |state| {
+            state.release_quarantined_block_with_proof(proof)
+        })
+    }
+
+    /// Timed-out SPDK commands on `block_id` not yet terminal; forced ones count forever.
+    fn outstanding_uncertain(&self, block_id: i64) -> usize {
+        #[cfg(test)]
+        if let Some(n) = self.outstanding_uncertain_for_test.get(&block_id) {
+            return *n;
+        }
+        #[cfg(feature = "spdk")]
+        if let Some(env) = curvine_storage_spdk::SpdkEnv::global() {
+            return env.outstanding_uncertain(block_id);
+        }
+        let _ = block_id;
+        0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_outstanding_uncertain_for_test(&self, block_id: i64, n: usize) {
+        self.outstanding_uncertain_for_test.insert(block_id, n);
     }
 
     #[cfg(test)]
