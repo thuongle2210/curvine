@@ -11,7 +11,7 @@ use crate::spdk_poller::{
 use crate::spdk_poller::{CtrlHandle, PollerConfig};
 use crate::spdk_poller::{
     IoRequest, RetiredQpair, RetiredQpairCleanup, RetiredQpairPollOutcome, RetiredQpairRegistry,
-    SpdkPoller, UnregisterResult,
+    SpdkCommandTerminalEvent, SpdkPoller, TerminalSink, UnregisterResult,
 };
 use curvine_core_error::{err_box, err_msg, CommonResult};
 use curvine_io::{NvmeTarget, SpdkConf};
@@ -879,6 +879,8 @@ pub struct SpdkEnv {
     lifecycle: Mutex<()>,
     /// Rejects a second concurrent `shutdown()` call (lifecycle alone no longer blocks it).
     shutdown_in_progress: AtomicBool,
+    /// Terminal events and per-block outstanding count; read by the heartbeat.
+    terminal: Arc<TerminalSink>,
     #[cfg(test)]
     test_hooks: SpdkEnvTestHooks,
 }
@@ -922,6 +924,7 @@ impl SpdkEnv {
             retired_dma: RetiredDmaRegistry::new(),
             lifecycle: Mutex::new(()),
             shutdown_in_progress: AtomicBool::new(false),
+            terminal: TerminalSink::new(),
             #[cfg(test)]
             test_hooks: SpdkEnvTestHooks::default(),
         })
@@ -1414,6 +1417,21 @@ impl SpdkEnv {
             .as_ref()
             .expect("SpdkPoller not started — was init() called?")
             .sender()
+    }
+
+    /// Sink shared with every `SpdkBdev` writer.
+    pub fn terminal_sink(&self) -> Arc<TerminalSink> {
+        self.terminal.clone()
+    }
+
+    /// Terminal events accumulated since the last drain.
+    pub fn drain_terminal_events(&self) -> Vec<SpdkCommandTerminalEvent> {
+        self.terminal.drain()
+    }
+
+    /// Timed-out commands on `block_id` not genuinely terminal yet.
+    pub fn outstanding_uncertain(&self, block_id: i64) -> usize {
+        self.terminal.outstanding(block_id)
     }
 
     /// Get eventfd for waking poller on new I/O
