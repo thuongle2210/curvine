@@ -158,6 +158,15 @@ pub struct MasterFilesystem {
     /// Test-only: fails the Nth (1-based) chunk of the next block-report apply; 0 is off.
     #[cfg(test)]
     force_block_report_apply_failure: Arc<AtomicUsize>,
+    /// Test-only: number of pre-apply quarantine location reads to fail next.
+    #[cfg(test)]
+    force_block_report_pre_apply_location_read_failures: Arc<AtomicUsize>,
+    /// Test-only: number of post-apply quarantine location reads to fail next.
+    #[cfg(test)]
+    force_block_report_post_apply_location_read_failures: Arc<AtomicUsize>,
+    /// Test-only: number of phase-2 quarantined inode re-checks to fail next.
+    #[cfg(test)]
+    force_block_report_inode_recheck_failures: Arc<AtomicUsize>,
     /// Serialises drains of `/.Trash/.pending`. The blocking empty-trash call
     /// owns the staging directory across staging and draining, and the
     /// background purger skips a cycle while that lock is held, so the two can
@@ -211,8 +220,8 @@ pub struct BlockReportResult {
     /// Blocks reported as removed for failing checksum verification and
     /// queued for re-replication.
     pub corrupt_blocks: Vec<i64>,
-    /// Test-only observation: quarantined replicas whose worker was a location
-    /// before apply and is absent afterward, including retry removals.
+    /// Test-only observation: quarantined replicas held or possibly held before
+    /// apply and absent or unknown afterward, including retry removals.
     #[cfg(test)]
     pub quarantined_blocks: Vec<i64>,
     /// This master never saw the batches before this one, so the worker must
@@ -231,6 +240,28 @@ pub(crate) enum BlockInodeState {
     File,
     Missing,
     NotFile,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum QuarantineLocationState {
+    Held,
+    Absent,
+    Unknown,
+}
+
+#[derive(Clone, Copy)]
+enum QuarantineLocationScan {
+    BeforeApply,
+    AfterApply,
+}
+
+impl QuarantineLocationScan {
+    fn selects(self, state: QuarantineLocationState) -> bool {
+        match self {
+            Self::BeforeApply => state != QuarantineLocationState::Absent,
+            Self::AfterApply => state != QuarantineLocationState::Held,
+        }
+    }
 }
 
 fn child_snapshot_path(parent: &str, child_name: &str) -> String {
@@ -405,6 +436,12 @@ impl MasterFilesystem {
             #[cfg(test)]
             force_block_report_apply_failure: Default::default(),
             #[cfg(test)]
+            force_block_report_pre_apply_location_read_failures: Default::default(),
+            #[cfg(test)]
+            force_block_report_post_apply_location_read_failures: Default::default(),
+            #[cfg(test)]
+            force_block_report_inode_recheck_failures: Default::default(),
+            #[cfg(test)]
             reconcile_prune_gate: Default::default(),
             #[cfg(test)]
             block_report_apply_gate: Default::default(),
@@ -448,6 +485,12 @@ impl MasterFilesystem {
             full_block_reconciles: Default::default(),
             #[cfg(test)]
             force_block_report_apply_failure: Default::default(),
+            #[cfg(test)]
+            force_block_report_pre_apply_location_read_failures: Default::default(),
+            #[cfg(test)]
+            force_block_report_post_apply_location_read_failures: Default::default(),
+            #[cfg(test)]
+            force_block_report_inode_recheck_failures: Default::default(),
             #[cfg(test)]
             reconcile_prune_gate: Default::default(),
             #[cfg(test)]
@@ -2954,6 +2997,32 @@ impl MasterFilesystem {
         }
     }
 
+    #[cfg(test)]
+    fn take_quarantine_location_read_failure(&self, scan: QuarantineLocationScan) -> bool {
+        let remaining = match scan {
+            QuarantineLocationScan::BeforeApply => {
+                &self.force_block_report_pre_apply_location_read_failures
+            }
+            QuarantineLocationScan::AfterApply => {
+                &self.force_block_report_post_apply_location_read_failures
+            }
+        };
+        remaining
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                value.checked_sub(1)
+            })
+            .is_ok()
+    }
+
+    #[cfg(test)]
+    fn take_block_report_inode_recheck_failure(&self) -> bool {
+        self.force_block_report_inode_recheck_failures
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                value.checked_sub(1)
+            })
+            .is_ok()
+    }
+
     /// Process block reports
     pub fn block_report(
         &self,
@@ -3175,11 +3244,25 @@ impl MasterFilesystem {
                         let was_file = matches!(state, BlockInodeState::File);
                         let recheck = match (state, fs_dir_guard.as_ref()) {
                             (BlockInodeState::File, Some(fs_dir)) => {
-                                match fs_dir.block_inode_state(item.id) {
-                                    Ok(v) => v,
-                                    Err(e) => {
-                                        warn!("block_report {item:?}: {e}");
-                                        continue;
+                                #[cfg(test)]
+                                let fail_recheck = self.take_block_report_inode_recheck_failure();
+                                #[cfg(not(test))]
+                                let fail_recheck = false;
+
+                                if fail_recheck {
+                                    warn!(
+                                        "block_report {item:?}: injected inode re-check failure; retaining last-known File state"
+                                    );
+                                    BlockInodeState::File
+                                } else {
+                                    match fs_dir.block_inode_state(item.id) {
+                                        Ok(v) => v,
+                                        Err(e) => {
+                                            warn!(
+                                                "block_report {item:?}: {e}; retaining last-known File state"
+                                            );
+                                            BlockInodeState::File
+                                        }
                                     }
                                 }
                             }
@@ -3221,39 +3304,92 @@ impl MasterFilesystem {
             }
         }
 
-        // Repair what this report removes: held before the apply, gone after.
-        // Read after the marker so a racing commit is seen; a resend removes
-        // nothing and so queues nothing.
-        let worker_holds = |fs_dir: &FsDir, id: i64| match fs_dir.get_block_locations(id) {
-            Ok(locs) => locs.iter().any(|l| l.worker_id == list.worker_id),
-            Err(e) => {
-                warn!("block_report quarantined block {}: {}", id, e);
-                false
+        // Repair what this report removes. A metadata read failure is Unknown,
+        // not Absent: before apply it must retain the candidate; after apply it
+        // must conservatively schedule recovery. A real Ok([]) remains Absent.
+        let worker_location_state = |fs_dir: &FsDir,
+                                     id: i64,
+                                     _scan: QuarantineLocationScan|
+         -> QuarantineLocationState {
+            #[cfg(test)]
+            if self.take_quarantine_location_read_failure(_scan) {
+                warn!(
+                    "block_report quarantined block {} membership is unknown: injected location read failure",
+                    id
+                );
+                return QuarantineLocationState::Unknown;
             }
-        };
-        let workers_holding = |fs_dir: &FsDir, ids: &[i64]| -> HashSet<i64> {
-            match fs_dir.store.get_block_locations_many(ids.iter().copied()) {
-                Ok(locations) => ids
-                    .iter()
-                    .copied()
-                    .filter(|id| {
-                        locations.get(id).is_some_and(|locations| {
-                            locations
-                                .iter()
-                                .any(|location| location.worker_id == list.worker_id)
-                        })
-                    })
-                    .collect(),
+            match fs_dir.get_block_locations(id) {
+                Ok(locations) if locations.iter().any(|loc| loc.worker_id == list.worker_id) => {
+                    QuarantineLocationState::Held
+                }
+                Ok(_) => QuarantineLocationState::Absent,
                 Err(e) => {
                     warn!(
-                        "block_report batched quarantine location read failed: {}; retrying each block",
-                        e
+                        "block_report quarantined block {} membership is unknown: {}",
+                        id, e
                     );
-                    ids.iter()
-                        .copied()
-                        .filter(|id| worker_holds(fs_dir, *id))
-                        .collect()
+                    QuarantineLocationState::Unknown
                 }
+            }
+        };
+        let worker_location_states = |fs_dir: &FsDir,
+                                      ids: &[i64],
+                                      scan: QuarantineLocationScan|
+         -> HashMap<i64, QuarantineLocationState> {
+            #[cfg(test)]
+            let force_batch_failure = self.take_quarantine_location_read_failure(scan);
+            #[cfg(not(test))]
+            let force_batch_failure = false;
+
+            let locations = if force_batch_failure {
+                warn!(
+                    "block_report batched quarantine location read failed: injected failure; retrying each block"
+                );
+                None
+            } else {
+                match fs_dir.store.get_block_locations_many(ids.iter().copied()) {
+                    Ok(locations) => Some(locations),
+                    Err(e) => {
+                        warn!(
+                            "block_report batched quarantine location read failed: {}; retrying each block",
+                            e
+                        );
+                        None
+                    }
+                }
+            };
+
+            match locations {
+                Some(locations) => ids
+                    .iter()
+                    .copied()
+                    .map(|id| {
+                        let state = match locations.get(&id) {
+                            Some(locations)
+                                if locations
+                                    .iter()
+                                    .any(|location| location.worker_id == list.worker_id) =>
+                            {
+                                QuarantineLocationState::Held
+                            }
+                            Some(_) => QuarantineLocationState::Absent,
+                            None => {
+                                warn!(
+                                    "block_report quarantined block {} missing from batch location result; treating membership as unknown",
+                                    id
+                                );
+                                QuarantineLocationState::Unknown
+                            }
+                        };
+                        (id, state)
+                    })
+                    .collect(),
+                None => ids
+                    .iter()
+                    .copied()
+                    .map(|id| (id, worker_location_state(fs_dir, id, scan)))
+                    .collect(),
             }
         };
         // Both scans run in apply-sized chunks, with one shared RocksDB iterator
@@ -3263,11 +3399,19 @@ impl MasterFilesystem {
             .chunks(Self::BLOCK_REPORT_WRITE_CHUNK)
             .flat_map(|chunk| {
                 let fs_dir = self.fs_dir.read();
-                let holding = workers_holding(&fs_dir, chunk);
+                let states =
+                    worker_location_states(&fs_dir, chunk, QuarantineLocationScan::BeforeApply);
                 chunk
                     .iter()
                     .copied()
-                    .filter(|id| holding.contains(id))
+                    .filter(|id| {
+                        QuarantineLocationScan::BeforeApply.selects(
+                            states
+                                .get(id)
+                                .copied()
+                                .unwrap_or(QuarantineLocationState::Unknown),
+                        )
+                    })
                     .collect::<Vec<_>>()
             })
             .collect();
@@ -3310,11 +3454,19 @@ impl MasterFilesystem {
             .chunks(Self::BLOCK_REPORT_WRITE_CHUNK)
             .flat_map(|chunk| {
                 let fs_dir = self.fs_dir.read();
-                let holding = workers_holding(&fs_dir, chunk);
+                let states =
+                    worker_location_states(&fs_dir, chunk, QuarantineLocationScan::AfterApply);
                 chunk
                     .iter()
                     .copied()
-                    .filter(|id| !holding.contains(id))
+                    .filter(|id| {
+                        QuarantineLocationScan::AfterApply.selects(
+                            states
+                                .get(id)
+                                .copied()
+                                .unwrap_or(QuarantineLocationState::Unknown),
+                        )
+                    })
                     .collect::<Vec<_>>()
             })
             .collect();
@@ -7331,6 +7483,10 @@ mod tests {
             }
         };
 
+        // The batch read fails and the first per-block retry is Unknown; the
+        // candidate is still retained across the partial apply and repaired now.
+        fs.force_block_report_pre_apply_location_read_failures
+            .store(2, Ordering::Release);
         fs.force_block_report_apply_failure
             .store(2, Ordering::Release);
         assert!(fs.block_report(report(), handler()).is_err());
@@ -7604,6 +7760,319 @@ mod tests {
             fs.worker_manager.read().quarantined_workers(block_id),
             vec![200],
             "the extent is pinned: the marker still excludes 200 as a target"
+        );
+    }
+
+    /// Phase 1 established that the inode is a file. If the phase-2 re-check
+    /// faults after the deletion was planned, keep that last-known state so the
+    /// marker and repair candidate survive the destructive apply.
+    #[test]
+    fn quarantined_report_inode_recheck_failure_preserves_repair() {
+        let fs = test_fs("quarantined-inode-recheck-failure");
+        let block_id = replication_file(&fs, "/quarantined-inode-recheck-failure.log");
+        fs.fs_dir
+            .write()
+            .add_block_location(block_id, BlockLocation::with_id(200))
+            .unwrap();
+        let manager = replication_manager_for(&fs);
+
+        fs.force_block_report_inode_recheck_failures
+            .store(1, Ordering::Release);
+        let result = fs
+            .block_report(
+                BlockReportList {
+                    report_id: 0,
+                    batch_index: None,
+                    cluster_id: "curvine".into(),
+                    worker_id: 200,
+                    full_report: false,
+                    total_len: 0,
+                    blocks: vec![BlockReportInfo::with_quarantined(
+                        block_id,
+                        StorageType::SpdkDisk,
+                        0,
+                    )],
+                },
+                Some(MasterReplicationHandler::new(manager.clone())),
+            )
+            .unwrap();
+
+        assert_eq!(result.quarantined_blocks, vec![block_id]);
+        assert_eq!(
+            fs.worker_manager.read().quarantined_workers(block_id),
+            vec![200]
+        );
+        assert_eq!(location_ids(&fs, block_id), vec![100]);
+        assert!(
+            manager.has_pending_repair(block_id),
+            "the already-planned deletion must retain its repair evidence"
+        );
+    }
+
+    /// A pre-apply metadata error is Unknown, not Absent: the block remains a
+    /// candidate and the successful removal still reaches repair recovery.
+    #[test]
+    fn quarantined_report_pre_apply_location_read_failure_preserves_repair() {
+        let fs = test_fs("quarantined-pre-location-read-failure");
+        let block_id = replication_file(&fs, "/quarantined-pre-location-read-failure.log");
+        fs.fs_dir
+            .write()
+            .add_block_location(block_id, BlockLocation::with_id(200))
+            .unwrap();
+        let manager = replication_manager_for(&fs);
+        let report = || BlockReportList {
+            report_id: 0,
+            batch_index: None,
+            cluster_id: "curvine".into(),
+            worker_id: 200,
+            full_report: false,
+            total_len: 0,
+            blocks: vec![BlockReportInfo::with_quarantined(
+                block_id,
+                StorageType::SpdkDisk,
+                0,
+            )],
+        };
+
+        // Fail both the batched read and its ordered per-block fallback.
+        fs.force_block_report_pre_apply_location_read_failures
+            .store(2, Ordering::Release);
+        let result = fs
+            .block_report(
+                report(),
+                Some(MasterReplicationHandler::new(manager.clone())),
+            )
+            .unwrap();
+
+        assert_eq!(result.quarantined_blocks, vec![block_id]);
+        assert_eq!(location_ids(&fs, block_id), vec![100]);
+        assert!(
+            manager.has_pending_repair(block_id),
+            "an unknown pre-apply location must survive the destructive apply"
+        );
+    }
+
+    /// Unknown after a successful apply is the conservative removed case.
+    #[test]
+    fn quarantined_report_post_apply_location_read_failure_preserves_repair() {
+        let fs = test_fs("quarantined-post-location-read-failure");
+        let block_id = replication_file(&fs, "/quarantined-post-location-read-failure.log");
+        fs.fs_dir
+            .write()
+            .add_block_location(block_id, BlockLocation::with_id(200))
+            .unwrap();
+        let manager = replication_manager_for(&fs);
+
+        // The pre-apply scan knows 200 held the replica. Both post-apply reads fail.
+        fs.force_block_report_post_apply_location_read_failures
+            .store(2, Ordering::Release);
+        let result = fs
+            .block_report(
+                BlockReportList {
+                    report_id: 0,
+                    batch_index: None,
+                    cluster_id: "curvine".into(),
+                    worker_id: 200,
+                    full_report: false,
+                    total_len: 0,
+                    blocks: vec![BlockReportInfo::with_quarantined(
+                        block_id,
+                        StorageType::SpdkDisk,
+                        0,
+                    )],
+                },
+                Some(MasterReplicationHandler::new(manager.clone())),
+            )
+            .unwrap();
+
+        assert_eq!(result.quarantined_blocks, vec![block_id]);
+        assert_eq!(location_ids(&fs, block_id), vec![100]);
+        assert!(manager.has_pending_repair(block_id));
+    }
+
+    /// Unknown on both sides remains conservative: the destructive apply
+    /// already ran, so recovery is safer than allowing repair evidence to vanish.
+    #[test]
+    fn quarantined_report_pre_and_post_unknown_queues_conservative_repair() {
+        let fs = test_fs("quarantined-pre-post-location-read-failure");
+        let block_id = replication_file(&fs, "/quarantined-pre-post-location-read-failure.log");
+        fs.fs_dir
+            .write()
+            .add_block_location(block_id, BlockLocation::with_id(200))
+            .unwrap();
+        let manager = replication_manager_for(&fs);
+
+        fs.force_block_report_pre_apply_location_read_failures
+            .store(2, Ordering::Release);
+        fs.force_block_report_post_apply_location_read_failures
+            .store(2, Ordering::Release);
+        let result = fs
+            .block_report(
+                BlockReportList {
+                    report_id: 0,
+                    batch_index: None,
+                    cluster_id: "curvine".into(),
+                    worker_id: 200,
+                    full_report: false,
+                    total_len: 0,
+                    blocks: vec![BlockReportInfo::with_quarantined(
+                        block_id,
+                        StorageType::SpdkDisk,
+                        0,
+                    )],
+                },
+                Some(MasterReplicationHandler::new(manager.clone())),
+            )
+            .unwrap();
+
+        assert_eq!(result.quarantined_blocks, vec![block_id]);
+        assert_eq!(location_ids(&fs, block_id), vec![100]);
+        assert!(manager.has_pending_repair(block_id));
+    }
+
+    /// A real `get_locations_many` error falls back to per-block reads; those
+    /// successful reads preserve the report's first-seen candidate order.
+    #[test]
+    fn quarantined_report_batched_read_failure_retries_each_block_in_order() {
+        use crate::master::meta::store::RocksInodeStore;
+
+        let fs = test_fs("quarantined-batch-location-read-failure");
+        let first = replication_file(&fs, "/quarantined-batch-location-read-failure-1.log");
+        let second = replication_file(&fs, "/quarantined-batch-location-read-failure-2.log");
+        for block_id in [first, second] {
+            fs.fs_dir
+                .write()
+                .add_block_location(block_id, BlockLocation::with_id(200))
+                .unwrap();
+        }
+        let manager = replication_manager_for(&fs);
+        let report_order = vec![second, first];
+        RocksInodeStore::fail_next_location_batch_reads(1);
+
+        let result = fs
+            .block_report(
+                BlockReportList {
+                    report_id: 0,
+                    batch_index: None,
+                    cluster_id: "curvine".into(),
+                    worker_id: 200,
+                    full_report: false,
+                    total_len: 0,
+                    blocks: report_order
+                        .iter()
+                        .copied()
+                        .map(|block_id| {
+                            BlockReportInfo::with_quarantined(block_id, StorageType::SpdkDisk, 0)
+                        })
+                        .collect(),
+                },
+                Some(MasterReplicationHandler::new(manager.clone())),
+            )
+            .unwrap();
+
+        assert_eq!(result.quarantined_blocks, report_order);
+        assert_eq!(location_ids(&fs, first), vec![100]);
+        assert_eq!(location_ids(&fs, second), vec![100]);
+        assert!(manager.has_pending_repair(first));
+        assert!(manager.has_pending_repair(second));
+    }
+
+    /// Unknown before apply must not manufacture repair when the delete itself
+    /// failed and the post-read proves the replica is still present.
+    #[test]
+    fn quarantined_report_apply_failure_after_unknown_location_defers_repair() {
+        let fs = test_fs("quarantined-unknown-location-apply-failure");
+        let block_id = replication_file(&fs, "/quarantined-unknown-location-apply-failure.log");
+        fs.fs_dir
+            .write()
+            .add_block_location(block_id, BlockLocation::with_id(200))
+            .unwrap();
+        let manager = replication_manager_for(&fs);
+        let report = || BlockReportList {
+            report_id: 0,
+            batch_index: None,
+            cluster_id: "curvine".into(),
+            worker_id: 200,
+            full_report: false,
+            total_len: 0,
+            blocks: vec![BlockReportInfo::with_quarantined(
+                block_id,
+                StorageType::SpdkDisk,
+                0,
+            )],
+        };
+
+        fs.force_block_report_pre_apply_location_read_failures
+            .store(2, Ordering::Release);
+        fs.force_block_report_apply_failure
+            .store(1, Ordering::Release);
+        assert!(fs
+            .block_report(
+                report(),
+                Some(MasterReplicationHandler::new(manager.clone()))
+            )
+            .is_err());
+
+        assert_eq!(location_ids(&fs, block_id), vec![100, 200]);
+        assert!(
+            !manager.has_pending_repair(block_id),
+            "nothing was removed, so the resend owns the repair"
+        );
+
+        let result = fs
+            .block_report(
+                report(),
+                Some(MasterReplicationHandler::new(manager.clone())),
+            )
+            .unwrap();
+        assert_eq!(result.quarantined_blocks, vec![block_id]);
+        assert!(manager.has_pending_repair(block_id));
+    }
+
+    /// Unknown pre-apply membership must still reach lost-cache invalidation
+    /// when the quarantined worker held the only cached location.
+    #[test]
+    fn quarantined_report_unknown_location_read_invalidates_last_cache_replica() {
+        let fs = test_fs("quarantined-unknown-location-cache");
+        let path = "/quarantined-unknown-location-cache.log";
+        let block_id = cache_file_with_zero_location_block(&fs, path);
+        fs.fs_dir
+            .write()
+            .add_block_location(block_id, BlockLocation::with_id(200))
+            .unwrap();
+        assert!(fs.file_status(path).unwrap().storage_policy.both_exists());
+        let manager = replication_manager_for(&fs);
+
+        fs.force_block_report_pre_apply_location_read_failures
+            .store(2, Ordering::Release);
+        let result = fs
+            .block_report(
+                BlockReportList {
+                    report_id: 0,
+                    batch_index: None,
+                    cluster_id: "curvine".into(),
+                    worker_id: 200,
+                    full_report: false,
+                    total_len: 0,
+                    blocks: vec![BlockReportInfo::with_quarantined(
+                        block_id,
+                        StorageType::SpdkDisk,
+                        0,
+                    )],
+                },
+                Some(MasterReplicationHandler::new(manager.clone())),
+            )
+            .unwrap();
+
+        assert_eq!(result.quarantined_blocks, vec![block_id]);
+        assert!(location_ids(&fs, block_id).is_empty());
+        assert!(
+            !fs.file_status(path).unwrap().storage_policy.both_exists(),
+            "the cache copy with no readable location must be invalidated"
+        );
+        assert!(
+            !manager.has_pending_repair(block_id),
+            "cache invalidation, not source-less replication, owns recovery"
         );
     }
 

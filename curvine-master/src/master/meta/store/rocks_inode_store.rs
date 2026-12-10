@@ -28,6 +28,7 @@ use std::sync::{Arc, RwLock};
 #[cfg(test)]
 thread_local! {
     static LOCATION_FALLBACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LOCATION_BATCH_FAILURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub struct RocksInodeStore {
@@ -110,12 +111,33 @@ impl RocksInodeStore {
         Ok(vec)
     }
 
+    #[cfg(test)]
+    pub(crate) fn fail_next_location_batch_reads(count: usize) {
+        LOCATION_BATCH_FAILURES.with(|remaining| remaining.set(count));
+    }
+
     /// Reuse one iterator only within the caller's namespace guard.
     /// Results are owned; no iterator, pinned value, or cache escapes the call.
     pub fn get_locations_many(
         &self,
         ids: impl IntoIterator<Item = i64>,
     ) -> CommonResult<HashMap<i64, Vec<BlockLocation>>> {
+        #[cfg(test)]
+        {
+            let fail = LOCATION_BATCH_FAILURES.with(|remaining| {
+                let count = remaining.get();
+                if count == 0 {
+                    false
+                } else {
+                    remaining.set(count - 1);
+                    true
+                }
+            });
+            if fail {
+                return err_box!("injected batched location read failure for test");
+            }
+        }
+
         let ids: Vec<i64> = ids.into_iter().collect();
         // Bound the shared iterator to the requested range so seeking past the
         // last requested prefix cannot walk tombstones of neighbouring blocks.
