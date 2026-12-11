@@ -13,9 +13,12 @@
 // limitations under the License.
 
 use super::*;
-use crate::raft::storage::{ApplyMsg, HashAppStorage, MemLogStorage, RocksLogStorage};
+use crate::raft::storage::{
+    ApplyMsg, HashAppStorage, MemLogStorage, RocksAppStorage, RocksLogStorage,
+};
 use curvine_config::RaftPeer;
 use curvine_net::net::{InetAddr, NetUtils};
+use curvine_runtime::common::{FileUtils, Utils};
 use curvine_runtime::sync::StateCtl;
 use mini_moka::sync::CacheBuilder;
 use raft::eraftpb::{
@@ -155,6 +158,10 @@ impl AppStorage for RoleRecordingAppStorage {
 
     fn get_fsm_state(&self) -> FsmState {
         self.inner.get_fsm_state()
+    }
+
+    async fn reset(&self) -> RaftResult<()> {
+        self.inner.reset().await
     }
 
     async fn role_change(&self, role: StateRole) -> RaftResult<()> {
@@ -800,10 +807,11 @@ fn zero_snapshot_entries_disables_follower_snapshots() {
     );
 }
 
-// Drive the real startup path: the counter must come from the restored state
-// through `new_candidate`, not from test scaffolding.
+// Drive the real startup path without a snapshot: the store is rebuilt from
+// the journal and the counter anchors at the rebuilt state, not from test
+// scaffolding.
 #[test]
-fn a_restarting_candidate_anchors_the_snapshot_marker_at_the_restored_state() {
+fn a_restarting_candidate_without_a_snapshot_rebuilds_the_store_and_anchors_the_marker() {
     let mut conf = JournalConf::with_test();
     conf.rpc_retry_max_duration_ms = 0;
     conf.conn_retry_max_duration_ms = 0;
@@ -828,8 +836,10 @@ fn a_restarting_candidate_anchors_the_snapshot_marker_at_the_restored_state() {
     assert_eq!(node_id, 1);
     let journal_dir = conf.journal_dir.clone();
 
-    // A restarted node restores op_id 100 from its journal before it applies
-    // anything new, and no raft snapshot exists yet.
+    // No raft snapshot exists, so the local DB is an untrusted derived cache:
+    // startup discards it (dropping the seeded op_id 100) and replays the
+    // journal, which here carries no metadata ops. The snapshot marker must
+    // anchor at the rebuilt state, not at the discarded seed.
     let log_store = RocksLogStorage::from_conf(&conf, true);
     log_store
         .set_conf_state(&raft::eraftpb::ConfState {
@@ -876,21 +886,27 @@ fn a_restarting_candidate_anchors_the_snapshot_marker_at_the_restored_state() {
         ))
         .unwrap();
 
-    assert_eq!(node.storage.get_fsm_state().op_id(), 100);
     assert_eq!(
-        node.last_snapshot_op_id, 100,
-        "the constructor must count the restored entries as already snapshotted"
+        node.storage.get_fsm_state().op_id(),
+        0,
+        "without a snapshot the seeded store must be discarded and the journal replayed"
+    );
+    assert_eq!(
+        node.last_snapshot_op_id,
+        node.storage.get_fsm_state().op_id(),
+        "the constructor must anchor the marker at the rebuilt state"
     );
 
-    // The restored state is the anchor, not a batch of unsnapshotted entries.
-    // `finish_ready` calls this for a Ready without a role change, so it covers
-    // the first Ready after startup.
+    // The rebuilt state is the anchor, and its replayed entries are not in any
+    // snapshot yet; with no metadata ops in the journal there is no diff, so
+    // the first Ready after startup must not schedule a snapshot job.
+    // `finish_ready` calls this for a Ready without a role change.
     node.snapshot_interval_ms = 0;
     node.snapshot_min_interval_ms = 0;
     node.snapshot_entries = 10;
     let anchored_ms = node.last_snapshot_ms;
     node.apply_create_snapshot().unwrap();
-    assert_eq!(node.last_snapshot_op_id, 100);
+    assert_eq!(node.last_snapshot_op_id, 0);
     assert_eq!(node.last_snapshot_ms, anchored_ms);
     assert!(
         node.storage.can_generate_snapshot(),
@@ -901,10 +917,11 @@ fn a_restarting_candidate_anchors_the_snapshot_marker_at_the_restored_state() {
     let _ = std::fs::remove_dir_all(&journal_dir);
 }
 
-// Stepping down reinstalls the local snapshot; the counters must move with it
-// instead of counting the reinstalled state as new work.
+// Stepping down rebuilds from the log store (no snapshot exists here); the
+// counters must move with it instead of counting the replayed state as new
+// work.
 #[test]
-fn leader_step_down_reinstalls_the_local_snapshot_and_reanchors_the_markers() {
+fn leader_step_down_rebuilds_from_the_log_store_and_reanchors_the_markers() {
     let rt = Arc::new(Runtime::new("test-step-down-anchor", 2, 2));
     let (mut node, conf) = test_rocks_node(rt.clone(), 1);
     let journal_dir = conf.journal_dir.clone();
@@ -942,8 +959,14 @@ fn leader_step_down_reinstalls_the_local_snapshot_and_reanchors_the_markers() {
     );
 
     assert_eq!(
-        node.last_snapshot_op_id, 100,
-        "the local snapshot reinstall must re-anchor the entry counter"
+        node.last_snapshot_op_id,
+        node.storage.get_fsm_state().op_id(),
+        "the rebuild must re-anchor the entry counter at the rebuilt state"
+    );
+    assert_eq!(
+        node.storage.get_fsm_state().op_id(),
+        0,
+        "without a snapshot the seeded store must be discarded on step-down"
     );
     assert!(node.last_snapshot_ms > 0);
 
@@ -1316,6 +1339,183 @@ fn min_commit_with_unreported_voters_trims_nothing() {
     }
 
     assert_eq!(node.min_commit(), Some(0));
+}
+
+/// The leader must not persist a restart dependency on another member's
+/// checkpoint: it takes a private copy first and registers that. The owner's
+/// directory may disappear (checkpoint retention, lost host) without keeping
+/// this member from starting.
+#[test]
+fn reported_peer_snapshot_is_registered_from_a_local_copy() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let app_dir = Utils::test_sub_dir(format!("rocks-app-adopt-{}", Utils::rand_id()));
+    let app: RocksAppStorage<String, String> = RocksAppStorage::new(&app_dir);
+    let node = test_rocks_node_with_app(rt.clone(), 1, &mut conf, app, RoleMonitor::new());
+
+    let entries: Vec<Entry> = (1..=10)
+        .map(|index| Entry {
+            index,
+            term: 1,
+            ..Default::default()
+        })
+        .collect();
+    node.storage.append(&entries).unwrap();
+    node.storage.set_hard_state_commit(10).unwrap();
+
+    // A follower's checkpoint, readable on this host so the adoption path
+    // copies it instead of downloading it.
+    let source = Utils::test_sub_dir(format!("peer-snapshot-{}", Utils::rand_id()));
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(
+        std::path::Path::new(&source).join("data.sst"),
+        b"checkpoint bytes",
+    )
+    .unwrap();
+    let applied = AppliedIndex {
+        term: 1,
+        index: 10,
+        op_id: 0,
+        rpc_id: 0,
+    };
+    let reported = RaftUtils::create_file_snapshot(
+        &source,
+        2,
+        FsmState {
+            applied: applied.clone(),
+            ufs_applied: applied,
+        },
+    )
+    .unwrap();
+
+    assert!(node.storage.register_snapshot(reported, None).unwrap());
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let first_dir = loop {
+        let registered = node
+            .storage
+            .log_store
+            .latest_snapshot()
+            .unwrap()
+            .map(|snapshot| SnapshotData::decode(snapshot.data.as_ref()).unwrap());
+        if let Some(data) = registered {
+            if data.node_id == node.id() && data.data_dir() != source {
+                let files = data.files_data.as_ref().unwrap();
+                for file in &files.files {
+                    let path = std::path::Path::new(&files.dir).join(&file.path);
+                    assert_eq!(
+                        std::fs::metadata(&path).unwrap().len(),
+                        file.len,
+                        "the registered copy must hold every manifest file"
+                    );
+                }
+
+                // The owner purging its checkpoint must not matter any more.
+                std::fs::remove_dir_all(&source).unwrap();
+                assert!(std::path::Path::new(&files.dir).join("data.sst").exists());
+                break files.dir.clone();
+            }
+        }
+
+        assert!(
+            Instant::now() < deadline,
+            "the leader never adopted the reported snapshot"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    // A newer report must re-anchor the registration at its own index (the
+    // compaction ceiling follows it) and reclaim the copy it supersedes.
+    let newer: Vec<Entry> = (11..=20)
+        .map(|index| Entry {
+            index,
+            term: 1,
+            ..Default::default()
+        })
+        .collect();
+    node.storage.append(&newer).unwrap();
+    node.storage.set_hard_state_commit(20).unwrap();
+
+    let source2 = Utils::test_sub_dir(format!("peer-snapshot-2-{}", Utils::rand_id()));
+    std::fs::create_dir_all(&source2).unwrap();
+    std::fs::write(
+        std::path::Path::new(&source2).join("data.sst"),
+        b"second checkpoint",
+    )
+    .unwrap();
+    let applied20 = AppliedIndex {
+        term: 1,
+        index: 20,
+        op_id: 0,
+        rpc_id: 0,
+    };
+    let reported2 = RaftUtils::create_file_snapshot(
+        &source2,
+        2,
+        FsmState {
+            applied: applied20.clone(),
+            ufs_applied: applied20,
+        },
+    )
+    .unwrap();
+    assert!(node.storage.register_snapshot(reported2, None).unwrap());
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(snapshot) = node.storage.log_store.latest_snapshot().unwrap() {
+            if snapshot.get_metadata().index == 20 {
+                let data = SnapshotData::decode(snapshot.data.as_ref()).unwrap();
+                assert_eq!(data.node_id, node.id());
+                break;
+            }
+        }
+
+        assert!(
+            Instant::now() < deadline,
+            "a newer report must advance the registered snapshot index"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // The registration is published before the superseded directory is
+    // reclaimed, so poll for the cleanup instead of racing it.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while std::path::Path::new(&first_dir).exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the superseded local copy must be reclaimed"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Re-reporting an index this member already owns copies is not worth a
+    // transfer and must be answered as not accepted.
+    let source3 = Utils::test_sub_dir(format!("peer-snapshot-3-{}", Utils::rand_id()));
+    std::fs::create_dir_all(&source3).unwrap();
+    std::fs::write(std::path::Path::new(&source3).join("data.sst"), b"stale").unwrap();
+    let stale = RaftUtils::create_file_snapshot(
+        &source3,
+        3,
+        FsmState {
+            applied: AppliedIndex {
+                term: 1,
+                index: 20,
+                ..Default::default()
+            },
+            ufs_applied: AppliedIndex {
+                term: 1,
+                index: 20,
+                ..Default::default()
+            },
+        },
+    )
+    .unwrap();
+    assert!(!node.storage.register_snapshot(stale, None).unwrap());
+
+    let _ = FileUtils::delete_path(&app_dir, true);
+    let _ = FileUtils::delete_path(&source2, true);
+    let _ = FileUtils::delete_path(&source3, true);
 }
 
 #[test]
@@ -1855,6 +2055,66 @@ fn wiped_follower_persists_self_vote_to_rocksdb_before_outbound_replication() {
 
     drop(reopened_log);
     let _ = std::fs::remove_dir_all(&journal_dir);
+}
+
+#[test]
+fn leader_ships_msg_append_while_its_log_write_is_blocked() {
+    let rt = JournalConf::with_test().create_runtime();
+    let (mut node, conf) = test_rocks_node(rt.clone(), 1);
+    let mut promise = HashMap::new();
+    node.raw.raft.become_candidate();
+    node.raw.raft.become_leader();
+    rt.block_on(node.on_ready(&mut promise)).unwrap();
+    assert!(!node.raw.has_ready());
+
+    let peer = conf.journal_addrs.iter().find(|p| p.id == 2).unwrap();
+    let listener = std::net::TcpListener::bind((peer.hostname.as_str(), peer.port)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    node.raw.propose(vec![], b"payload".to_vec()).unwrap();
+    let last_index = node.raw.raft.raft_log.last_index();
+    assert!(node
+        .raw
+        .raft
+        .msgs
+        .iter()
+        .any(|m| m.to == 2 && m.get_msg_type() == MessageType::MsgAppend));
+
+    // Holding the journal read lock keeps the leader's append from finishing,
+    // so a connection to peer 2 can only come from a MsgAppend shipped first.
+    let log_store = node.storage.log_store.clone();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let shipped = std::thread::scope(|s| {
+        let reader = log_store.read();
+        let (node, promise, rt) = (&mut node, &mut promise, &rt);
+        s.spawn(move || {
+            let res = rt.block_on(node.on_ready(promise));
+            let _ = done_tx.send(res.map_err(|e| e.to_string()));
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let shipped = loop {
+            match listener.accept() {
+                Ok((conn, _)) => break Some(conn),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        break None;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("accept on peer 2 failed: {e}"),
+            }
+        };
+        drop(reader);
+        shipped
+    });
+
+    let conn = shipped.expect("the leader must ship MsgAppend before its local log write");
+    done_rx.recv().unwrap().unwrap();
+    assert_eq!(node.raw.raft.raft_log.persisted, last_index);
+
+    drop(conn);
+    drop(node);
+    let _ = std::fs::remove_dir_all(&conf.journal_dir);
 }
 
 #[test]
@@ -2453,6 +2713,8 @@ fn pending_propose_callbacks_are_answered_when_the_leader_steps_down() {
         .req_id(req_id)
         .proto_header(ProposeRequest {
             data: b"payload".to_vec(),
+            proposer_id: None,
+            proposer_epoch: None,
         })
         .build();
     node.handle_propose(Envelope::new(msg, tx), &mut promise)
@@ -2508,6 +2770,7 @@ fn idle_follower_answers_a_callback_left_over_from_an_older_term() {
         PendingPropose {
             sender: tx,
             term: node.raw.raft.term,
+            proposer_epoch: None,
         },
     );
 
@@ -2556,6 +2819,8 @@ fn step_down_does_not_mark_a_parked_propose_committed() {
             // A valid HashAppStorage (String, String) pair so an application
             // failure can never mask the regression under test.
             data: SerdeUtils::serialize(&("k".to_string(), "v".to_string())).unwrap(),
+            proposer_id: None,
+            proposer_epoch: None,
         })
         .build();
     node.handle_propose(Envelope::new(msg, tx), &mut promise)
@@ -2591,6 +2856,8 @@ fn pre_append_rejection_leaves_no_retry_marker() {
         .req_id(req_id)
         .proto_header(ProposeRequest {
             data: SerdeUtils::serialize(&("k".to_string(), "v".to_string())).unwrap(),
+            proposer_id: None,
+            proposer_epoch: None,
         })
         .build();
     node.handle_propose(Envelope::new(msg, tx), &mut promise)
@@ -2633,6 +2900,8 @@ fn applied_propose_marks_the_retry_cache_committed() {
         .req_id(req_id)
         .proto_header(ProposeRequest {
             data: SerdeUtils::serialize(&("k".to_string(), "v".to_string())).unwrap(),
+            proposer_id: None,
+            proposer_epoch: None,
         })
         .build();
     node.handle_propose(Envelope::new(msg, tx), &mut promise)
@@ -2660,6 +2929,160 @@ fn applied_propose_marks_the_retry_cache_committed() {
     assert!(
         committed,
         "the applied proposal must be recorded as committed after the apply ack"
+    );
+    let response = rt.block_on(rx).unwrap().unwrap();
+    assert!(response.is_success());
+}
+
+// Records the `proposer_epoch` every committed propose reaches the app with.
+// The skip decision itself belongs to the master's JournalLoader; raft only
+// has to route the right epoch: the one the proposing master sampled when it
+// pre-applied the mutation, and nothing for proposals it did not pre-apply.
+type SeenProposes = Arc<std::sync::Mutex<Vec<(u64, Option<u64>)>>>;
+
+#[derive(Clone)]
+struct ProposeEpochRecordingAppStorage {
+    inner: HashAppStorage<String, String>,
+    seen: SeenProposes,
+}
+
+impl ProposeEpochRecordingAppStorage {
+    fn new() -> Self {
+        Self {
+            inner: HashAppStorage::new(),
+            seen: Arc::new(std::sync::Mutex::new(vec![])),
+        }
+    }
+
+    fn seen(&self) -> Vec<(u64, Option<u64>)> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+impl AppStorage for ProposeEpochRecordingAppStorage {
+    async fn apply(&self, wait: bool, msg: ApplyMsg) -> RaftResult<()> {
+        if let ApplyMsg::EntryWithAck((entry, _, proposer_epoch)) = &msg {
+            self.seen
+                .lock()
+                .unwrap()
+                .push((entry.index, *proposer_epoch));
+        }
+        self.inner.apply(wait, msg).await
+    }
+
+    fn get_fsm_state(&self) -> FsmState {
+        self.inner.get_fsm_state()
+    }
+
+    async fn role_change(&self, role: StateRole) -> RaftResult<()> {
+        self.inner.role_change(role).await
+    }
+
+    async fn create_snapshot(&self) -> RaftResult<SnapshotData> {
+        self.inner.create_snapshot().await
+    }
+
+    async fn apply_snapshot(&self, snapshot: SnapshotData) -> RaftResult<()> {
+        self.inner.apply_snapshot(snapshot).await
+    }
+
+    fn snapshot_dir(&self, snapshot_id: u64) -> RaftResult<String> {
+        self.inner.snapshot_dir(snapshot_id)
+    }
+}
+
+#[test]
+fn propose_from_another_master_reaches_the_app_without_an_epoch() {
+    let rt = JournalConf::with_test().create_runtime();
+    // A single-voter group lets the entry commit and apply locally.
+    let app = ProposeEpochRecordingAppStorage::new();
+    let mut node = test_node_with_app(rt.clone(), 1, vec![1], app.clone(), RoleMonitor::new());
+    let mut promise: PendingPromises = HashMap::new();
+
+    node.raw.raft.become_candidate();
+    node.raw.raft.become_leader();
+    node.role_monitor.advance_role(&SoftState {
+        leader_id: node.id(),
+        raft_state: raft::StateRole::Leader,
+    });
+
+    let req_id = 4545;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let msg = Builder::new_rpc(RaftCode::Propose)
+        .req_id(req_id)
+        .proto_header(ProposeRequest {
+            data: SerdeUtils::serialize(&("k".to_string(), "v".to_string())).unwrap(),
+            // Proposed by a different master whose handler ran elsewhere.
+            proposer_id: Some(2),
+            proposer_epoch: Some(7),
+        })
+        .build();
+    node.handle_propose(Envelope::new(msg, tx), &mut promise)
+        .unwrap();
+
+    drive_one_driver_round(&rt, &mut node, &mut promise);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.seen().is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let seen = app.seen();
+    assert_eq!(
+        seen.len(),
+        1,
+        "the proposal must reach the app exactly once"
+    );
+    assert_eq!(
+        seen[0].1, None,
+        "a forwarded propose carries no local pre-apply epoch, so the app must replay it"
+    );
+    let response = rt.block_on(rx).unwrap().unwrap();
+    assert!(response.is_success());
+}
+
+#[test]
+fn propose_from_this_master_carries_its_epoch_to_the_app() {
+    let rt = JournalConf::with_test().create_runtime();
+    let app = ProposeEpochRecordingAppStorage::new();
+    let mut node = test_node_with_app(rt.clone(), 1, vec![1], app.clone(), RoleMonitor::new());
+    let mut promise: PendingPromises = HashMap::new();
+
+    node.raw.raft.become_candidate();
+    node.raw.raft.become_leader();
+    node.role_monitor.advance_role(&SoftState {
+        leader_id: node.id(),
+        raft_state: raft::StateRole::Leader,
+    });
+
+    let req_id = 4546;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let msg = Builder::new_rpc(RaftCode::Propose)
+        .req_id(req_id)
+        .proto_header(ProposeRequest {
+            data: SerdeUtils::serialize(&("k".to_string(), "v".to_string())).unwrap(),
+            proposer_id: Some(node.id()),
+            proposer_epoch: Some(3),
+        })
+        .build();
+    node.handle_propose(Envelope::new(msg, tx), &mut promise)
+        .unwrap();
+
+    drive_one_driver_round(&rt, &mut node, &mut promise);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.seen().is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let seen = app.seen();
+    assert_eq!(
+        seen.len(),
+        1,
+        "the proposal must reach the app exactly once"
+    );
+    assert_eq!(
+        seen[0].1,
+        Some(3),
+        "a local propose must hand its pre-apply epoch to the app verbatim"
     );
     let response = rt.block_on(rx).unwrap().unwrap();
     assert!(response.is_success());
@@ -2730,7 +3153,11 @@ fn retry_after_leadership_change_is_proposed_and_succeeds() {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let msg = Builder::new_rpc(RaftCode::Propose)
         .req_id(req_id)
-        .proto_header(ProposeRequest { data: data.clone() })
+        .proto_header(ProposeRequest {
+            data: data.clone(),
+            proposer_id: None,
+            proposer_epoch: None,
+        })
         .build();
     node.handle_propose(Envelope::new(msg, tx), &mut promise)
         .unwrap();
@@ -2753,7 +3180,11 @@ fn retry_after_leadership_change_is_proposed_and_succeeds() {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let msg = Builder::new_rpc(RaftCode::Propose)
         .req_id(req_id)
-        .proto_header(ProposeRequest { data })
+        .proto_header(ProposeRequest {
+            data,
+            proposer_id: None,
+            proposer_epoch: None,
+        })
         .build();
     node.handle_propose(Envelope::new(msg, tx), &mut promise)
         .unwrap();
@@ -2796,7 +3227,11 @@ fn duplicate_req_id_while_in_flight_is_rejected_not_double_appended() {
     let (tx, _rx) = tokio::sync::oneshot::channel();
     let msg = Builder::new_rpc(RaftCode::Propose)
         .req_id(req_id)
-        .proto_header(ProposeRequest { data })
+        .proto_header(ProposeRequest {
+            data,
+            proposer_id: None,
+            proposer_epoch: None,
+        })
         .build();
     node.handle_propose(Envelope::new(msg, tx), &mut promise)
         .unwrap();
@@ -2810,6 +3245,8 @@ fn duplicate_req_id_while_in_flight_is_rejected_not_double_appended() {
         .req_id(req_id)
         .proto_header(ProposeRequest {
             data: SerdeUtils::serialize(&("k".to_string(), "v2".to_string())).unwrap(),
+            proposer_id: None,
+            proposer_epoch: None,
         })
         .build();
     node.handle_propose(Envelope::new(dup, tx), &mut promise)
@@ -2840,6 +3277,8 @@ fn duplicate_req_id_while_in_flight_is_rejected_not_double_appended() {
         .req_id(req_id)
         .proto_header(ProposeRequest {
             data: SerdeUtils::serialize(&("k".to_string(), "v3".to_string())).unwrap(),
+            proposer_id: None,
+            proposer_epoch: None,
         })
         .build();
     node.handle_propose(Envelope::new(dup, tx), &mut promise)
@@ -2934,6 +3373,8 @@ fn committed_propose_is_answered_even_when_the_same_round_steps_down() {
         .req_id(req_id)
         .proto_header(ProposeRequest {
             data: SerdeUtils::serialize(&("k".to_string(), "v".to_string())).unwrap(),
+            proposer_id: None,
+            proposer_epoch: None,
         })
         .build();
     node.handle_propose(Envelope::new(msg, tx), &mut promise)
@@ -2994,6 +3435,8 @@ fn uncommitted_propose_in_a_dead_term_still_gets_a_retryable_error() {
         .req_id(req_id)
         .proto_header(ProposeRequest {
             data: SerdeUtils::serialize(&("k".to_string(), "v".to_string())).unwrap(),
+            proposer_id: None,
+            proposer_epoch: None,
         })
         .build();
     node.handle_propose(Envelope::new(msg, tx), &mut promise)

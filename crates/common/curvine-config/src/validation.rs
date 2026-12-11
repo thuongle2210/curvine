@@ -353,6 +353,31 @@ mod tests {
         warn_unknown_keys("this is not = = valid toml");
     }
 
+    // `[s3_gateway.log]` reuses `LogConf`, so its leaves must audit clean, and a
+    // typo inside the new section must still be reported.
+    #[test]
+    fn s3_gateway_log_section_is_audited() {
+        let clean = r#"
+            [s3_gateway]
+            listen = "0.0.0.0:9900"
+
+            [s3_gateway.log]
+            level = "debug"
+            log_dir = "stdout"
+            time_rotation = "daily"
+        "#;
+        assert!(audit_unknown_keys(clean).unwrap().is_empty());
+
+        let typoed = r#"
+            [s3_gateway.log]
+            levell = "debug"
+        "#;
+        assert_eq!(
+            audit_unknown_keys(typoed).unwrap(),
+            vec!["s3_gateway.log.levell"]
+        );
+    }
+
     #[test]
     fn fuse_section_audit_matches_legacy_helper() {
         let raw = r#"
@@ -392,9 +417,9 @@ mod tests {
         conf.master.follower_reads_enabled = true;
         assert_eq!(
             conf.journal.follower_read_contact_timeout_ms().unwrap(),
-            6_000
+            1_800
         );
-        assert_eq!(conf.journal.minimum_election_timeout_ms().unwrap(), 10_000);
+        assert_eq!(conf.journal.minimum_election_timeout_ms().unwrap(), 3_000);
         conf.validate().unwrap();
     }
 
@@ -436,13 +461,41 @@ mod tests {
     }
 
     #[test]
+    fn transfer_mode_validation_is_wired_into_the_cluster_pipeline() {
+        let mut embedded = ClusterConf::default();
+        embedded.transfer.mode = Some(crate::TransferMode::Embedded);
+        embedded.transfer.endpoints = vec!["transfer-01:9010".to_string()];
+        assert!(embedded
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("transfer.mode=embedded cannot be combined with transfer.endpoints"));
+
+        let mut standalone = ClusterConf::default();
+        standalone.transfer.mode = Some(crate::TransferMode::Standalone);
+        assert!(standalone
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("transfer.mode=standalone requires at least one transfer.endpoints"));
+    }
+
+    #[test]
+    fn default_cluster_uses_embedded_transfer() {
+        let mut conf = ClusterConf::default();
+        conf.validate().unwrap();
+        assert!(conf.transfer.is_embedded());
+        assert!(conf.transfer.endpoints.is_empty());
+    }
+
+    #[test]
     fn zero_minimum_election_ticks_use_the_raft_election_tick_fallback() {
         let mut conf = ClusterConf::default();
         conf.master.follower_reads_enabled = true;
         conf.journal.raft_min_election_ticks = 0;
         conf.journal.raft_election_tick = 7;
 
-        assert_eq!(conf.journal.minimum_election_timeout_ms().unwrap(), 7_000);
+        assert_eq!(conf.journal.minimum_election_timeout_ms().unwrap(), 2_100);
         conf.validate().unwrap();
 
         let mut too_short_fallback = ClusterConf::default();

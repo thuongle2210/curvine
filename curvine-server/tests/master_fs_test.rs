@@ -14,18 +14,18 @@
 
 use curvine_config::{ClusterConf, MasterConf};
 use curvine_core_error::CommonResult;
-use curvine_error::FsError;
+use curvine_error::{FsError, MAX_FILE_BLOCKS, MAX_FILE_SIZE};
 use curvine_fs_api::RpcCode;
 use curvine_fs_api::{CurvineURI, Path};
 use curvine_model::MountOptions;
 use curvine_model::ProtoUtils;
 use curvine_model::{
     BlockLocation, BlockReportInfo, BlockReportList, BlockReportStatus, ClientAddress, CommitBlock,
-    CreateFileOpts, CreateFileOptsBuilder, DeleteResult, FileAllocOpts, HeartbeatStatus,
-    LocatedBlock, MkdirOptsBuilder, StorageType, TtlAction, WorkerAddress, WorkerCommand,
-    WorkerInfo, WorkerStatus, WriteType,
+    CreateFileOpts, CreateFileOptsBuilder, DeleteResult, ExtendedBlock, FileAllocOpts, FileType,
+    HeartbeatStatus, LocatedBlock, MkdirOptsBuilder, StorageType, TtlAction, WorkerAddress,
+    WorkerCommand, WorkerInfo, WorkerStatus, WriteType,
 };
-use curvine_model::{ListOptions, OpenFlags, RenameFlags, SetAttrOptsBuilder};
+use curvine_model::{OpenFlags, RenameFlags, SetAttrOptsBuilder};
 use curvine_proto::{
     BlockReportInfoProto, BlockReportListRequest, ClientAddressProto, ClientHeartbeatRequest,
     ClientHeartbeatResponse, CompleteFileRequest, CompleteFileResponse, CreateFileRequest,
@@ -43,10 +43,8 @@ use curvine_rpc::handler::MessageHandler;
 use curvine_rpc::message::ResponseStatus;
 use curvine_rpc::message::{Builder, Message, MAX_DATE_SIZE};
 use curvine_runtime::common::LocalTime;
-use curvine_runtime::common::SerdeUtils;
 use curvine_runtime::common::Utils;
 use curvine_runtime::runtime::{AsyncRuntime, GroupExecutor, RpcRuntime};
-use curvine_runtime::sync::StateCtl;
 use curvine_server::master::fs::state::SessionHeartbeat;
 use curvine_server::master::fs::{
     CompleteFileOptions, DeleteMode, FsRetryCache, MasterFilesystem, OperationStatus,
@@ -56,9 +54,7 @@ use curvine_server::master::meta::inode::ttl::InodeTtlExecutor;
 use curvine_server::master::meta::trash;
 use curvine_server::master::meta::InodeId;
 use curvine_server::master::replication::master_replication_manager::MasterReplicationManager;
-use curvine_server::master::{
-    JobHandler, JobManager, Master, MasterHandler, MasterMonitor, RpcContext,
-};
+use curvine_server::master::{Master, MasterHandler, RpcContext};
 use prost::Message as ProtoMessage;
 use raft::eraftpb::Entry;
 use std::collections::HashSet;
@@ -133,6 +129,9 @@ fn new_fs_with_journal(
 
     let journal_system = JournalSystem::from_conf(&conf)?;
     let fs = MasterFilesystem::with_js(&conf, &journal_system);
+    // Namespace mutations are gated on serving readiness (#2297); stand in for
+    // raft leader election like `JournalSystem::fs_only_for_test` does.
+    fs.master_monitor.set_role_for_test(RoleState::Leader);
     fs.add_test_worker(WorkerInfo::default());
     Ok((fs, journal_system))
 }
@@ -226,11 +225,19 @@ fn new_handler_for_test(test_name: &str) -> MasterHandler {
     new_handler_with_conf(test_name, |_| {})
 }
 
+// Namespace mutations are gated on serving readiness (#2297), so handlers that
+// write through the filesystem must be built on the leader.
 fn new_handler_with_conf(
     test_name: &str,
     configure: impl FnOnce(&mut ClusterConf),
 ) -> MasterHandler {
-    new_handler_with_role(test_name, configure, false)
+    new_handler_with_role(test_name, configure, true)
+}
+
+// A handler that was never elected: MasterHandler::handle refuses to dispatch
+// and namespace mutations fail the serving gate.
+fn new_standby_handler(test_name: &str) -> MasterHandler {
+    new_handler_with_role(test_name, |_| {}, false)
 }
 
 // MasterHandler::handle refuses to dispatch on a standby master, so tests that
@@ -260,10 +267,11 @@ fn new_handler_with_role(
         Utils::test_sub_dir(format!("master-fs-test/journal-{test_name}-{test_id}"));
 
     let journal_system = JournalSystem::from_conf(&conf).unwrap();
-    let mut fs = MasterFilesystem::with_js(&conf, &journal_system);
+    let fs = MasterFilesystem::with_js(&conf, &journal_system);
     if active {
-        fs.master_monitor =
-            MasterMonitor::new(StateCtl::new(RoleState::Leader.into()), StateCtl::new(0));
+        // The role is shared with every handle of this journal system (e.g. the
+        // mount manager's filesystem), so the whole master becomes the leader.
+        fs.master_monitor.set_role_for_test(RoleState::Leader);
     }
     fs.add_test_worker(WorkerInfo::default());
     let retry_cache = FsRetryCache::with_conf(&conf.master)
@@ -274,12 +282,6 @@ fn new_handler_with_role(
     let replication_manager =
         MasterReplicationManager::new(&fs, &conf, &rt, &journal_system.worker_manager())
             .expect("test master replication manager should initialize");
-    let job_manager = Arc::new(JobManager::from_cluster_conf(
-        fs.clone(),
-        mount_manager.clone(),
-        rt.clone(),
-        &conf,
-    ));
     let control_rpc_executor = Arc::new(GroupExecutor::new("master-handler-test", 1, 16));
     MasterHandler::new(
         &conf,
@@ -287,7 +289,6 @@ fn new_handler_with_role(
         retry_cache,
         None,
         mount_manager,
-        JobHandler::new(job_manager),
         control_rpc_executor,
         replication_manager,
         rt,
@@ -310,7 +311,7 @@ fn test_master_sync_and_async_rpc_points_follow_dispatch_paths() -> CommonResult
         (
             "async-dispatch",
             "master.rpc.before_async_dispatch",
-            RpcCode::SubmitJob,
+            RpcCode::GetCvMetadataSnapshotPage,
         ),
     ] {
         let rule = FaultRuleBuilder::named(point)
@@ -324,7 +325,7 @@ fn test_master_sync_and_async_rpc_points_follow_dispatch_paths() -> CommonResult
     let sync_request = Builder::new_rpc(RpcCode::Mkdir).build();
     let sync_response = handler.handle(&sync_request)?;
 
-    let async_request = Builder::new_rpc(RpcCode::SubmitJob).build();
+    let async_request = Builder::new_rpc(RpcCode::GetCvMetadataSnapshotPage).build();
     let rt = AsyncRuntime::single();
     let async_response = rt.block_on(handler.async_handle(async_request))?;
     for response in [sync_response, async_response] {
@@ -346,19 +347,12 @@ fn control_plane_requests_use_the_async_handler() {
     let _serial = master_fs_test_serial();
     let handler = new_handler();
 
-    for code in [
-        RpcCode::SubmitJob,
-        RpcCode::GetJobStatus,
-        RpcCode::CancelJob,
-        RpcCode::ReportTask,
-        RpcCode::GetCvMetadataSnapshotPage,
-    ] {
-        let msg = Builder::new_rpc(code).build();
-        assert!(
-            !handler.is_sync(&msg),
-            "{code:?} must use the async handler"
-        );
-    }
+    let code = RpcCode::GetCvMetadataSnapshotPage;
+    let msg = Builder::new_rpc(code).build();
+    assert!(
+        !handler.is_sync(&msg),
+        "{code:?} must use the async handler"
+    );
 
     for code in [
         RpcCode::GetBlockLocations,
@@ -399,7 +393,7 @@ fn control_plane_requests_use_the_async_handler() {
 #[test]
 fn sync_rpc_to_standby_returns_rpc_error_response() -> CommonResult<()> {
     let _serial = master_fs_test_serial();
-    let handler = new_handler();
+    let handler = new_standby_handler("rpc-standby");
     let msg = Builder::new_rpc(RpcCode::GetFilesystemInfo)
         .proto_header(GetFilesystemInfoRequest::default())
         .build();
@@ -499,7 +493,7 @@ fn with_js_handles_share_one_session_map() -> CommonResult<()> {
 #[test]
 fn client_heartbeat_rpc_to_standby_is_rejected() -> CommonResult<()> {
     let _serial = master_fs_test_serial();
-    let handler = new_handler();
+    let handler = new_standby_handler("client-heartbeat-standby");
 
     let response = handler.handle(&client_heartbeat_msg("client-heartbeat-standby"))?;
 
@@ -2060,10 +2054,10 @@ fn get_file_info(fs: &MasterFilesystem) -> CommonResult<()> {
     Ok(())
 }
 
-fn list_status_with_glob(fs: &MasterFilesystem) -> CommonResult<()> {
+fn glob_status_with_glob(fs: &MasterFilesystem) -> CommonResult<()> {
     // test 1
     let list_1 = fs
-        .list_status("/*/*.log")
+        .glob_status("/*/*.log")
         .expect("list_1 failed to get status");
     assert_eq!(list_1.len(), 2, "Should find exactly 2 log files");
 
@@ -2081,7 +2075,7 @@ fn list_status_with_glob(fs: &MasterFilesystem) -> CommonResult<()> {
 
     // test 2
     let list_2 = fs
-        .list_status("/a/[ac]2.*")
+        .glob_status("/a/[ac]2.*")
         .expect("list_2 failed to get status");
     assert_eq!(list_2.len(), 1, "Should find exactly 1 log files");
 
@@ -2093,8 +2087,8 @@ fn list_status_with_glob(fs: &MasterFilesystem) -> CommonResult<()> {
     assert_eq!(sorted_list_2[0].path, "/a/c2.txt", "file path mismatch");
     assert_eq!(sorted_list_2[0].name, "c2.txt", "file name mismatch");
 
-    // test 3: /a/* matches direct children; list_status expands matched dirs (e.g. /a/b -> xx.log).
-    let list_3 = fs.list_status("/a/*").expect("list_3 failed to get status");
+    // test 3: /a/* matches direct children; glob_status expands matched dirs (e.g. /a/b -> xx.log).
+    let list_3 = fs.glob_status("/a/*").expect("list_3 failed to get status");
     assert_eq!(
         list_3.len(),
         5,
@@ -2119,10 +2113,17 @@ fn list_status_with_glob(fs: &MasterFilesystem) -> CommonResult<()> {
     assert_eq!(sorted_list_3[4].path, "/a/b/xx.log", "file path mismatch");
     assert_eq!(sorted_list_3[4].name, "xx.log", "file name mismatch");
 
-    // test 4
-    assert!(fs.list_status("/a/[a").is_err());
+    // test 4: an unmatched `[` is not a valid pattern and is not a real name
+    // either, so the glob endpoint reports it as missing.
+    assert!(fs.glob_status("/a/[a").is_err());
 
-    let list_5 = fs.list_status("/*").expect("list_5 failed to get status");
+    // `list_status` is literal: a pattern is just a (missing) file name.
+    assert!(
+        fs.list_status("/a/[ac]2.*").is_err(),
+        "list_status must not expand patterns"
+    );
+
+    let list_5 = fs.glob_status("/*").expect("list_5 failed to get status");
     assert_eq!(list_5.len(), 11, "should find exactly 11 log files");
 
     Ok(())
@@ -2160,7 +2161,7 @@ fn list_status(fs: &MasterFilesystem) -> CommonResult<()> {
 
     fs.print_tree();
 
-    let _ = list_status_with_glob(fs);
+    let _ = glob_status_with_glob(fs);
     let _ = list_status_without_glob(fs);
     Ok(())
 }
@@ -2242,9 +2243,48 @@ fn test_hardlink_creation_and_nlink_counting() -> CommonResult<()> {
     assert!(fs.exists("/a/b/file3.log")?);
     fs.print_tree();
 
-    //let nlink_t = fs.file_status("/a/b/file3.log")?.nlink;
-    //assert_eq!(nlink_t, 2);
+    Ok(())
+}
 
+/// Special inodes (fifo/socket/device) are hard-linkable like regular files.
+/// The second link goes through a hard-link name (FileEntry source), and the
+/// leader must agree with a journal replay on nlink and file type.
+#[test]
+fn test_hardlink_special_file_types_and_replay() -> CommonResult<()> {
+    let _serial = master_fs_test_serial();
+    let (fs, js, loader, _js2, fs2) = setup_pair("link_special");
+
+    for (path, file_type) in [
+        ("/fifo", curvine_model::FileType::Fifo),
+        ("/socket", curvine_model::FileType::Socket),
+    ] {
+        let opts = CreateFileOptsBuilder::new().file_type(file_type).build();
+        fs.create_with_opts(path, opts, OpenFlags::new_create())?;
+    }
+
+    fs.link("/fifo", "/fifo2")?;
+    fs.link("/fifo2", "/fifo3")?;
+    fs.link("/socket", "/socket2")?;
+    replay_all_then_duplicate_last(&js, &loader)?;
+
+    for (f, tag) in [(&fs, "leader"), (&fs2, "replay")] {
+        for path in ["/fifo", "/fifo2", "/fifo3"] {
+            let st = f.file_status(path)?;
+            assert_eq!(st.nlink, 3, "{tag} {path} nlink");
+            assert_eq!(
+                st.file_type,
+                curvine_model::FileType::Fifo,
+                "{tag} {path} type"
+            );
+        }
+        let socket = f.file_status("/socket2")?;
+        assert_eq!(socket.nlink, 2, "{tag} socket nlink");
+        assert_eq!(socket.file_type, curvine_model::FileType::Socket);
+    }
+
+    fs.delete("/fifo", false)?;
+    assert!(!fs.exists("/fifo")?);
+    assert_eq!(fs.file_status("/fifo2")?.nlink, 2);
     Ok(())
 }
 
@@ -2442,7 +2482,7 @@ fn delete_request_skip_trash_controls_recycle_bin() -> CommonResult<()> {
     )?;
     assert!(res.trashed);
     assert!(fs.get_block_locations("/soft.log").is_err());
-    assert_eq!(fs.list_options("/.Trash", Default::default())?.len(), 1);
+    assert_eq!(fs.list_trash()?.len(), 1);
 
     Ok(())
 }
@@ -2743,7 +2783,7 @@ fn create_leader_snapshot_rpc_returns_the_checkpoint_metadata() -> CommonResult<
 #[test]
 fn create_leader_snapshot_rpc_is_rejected_on_a_standby_master() -> CommonResult<()> {
     let _serial = master_fs_test_serial();
-    let handler = new_handler_for_test("leader-snapshot-standby");
+    let handler = new_standby_handler("leader-snapshot-standby");
 
     let msg = Builder::new_rpc(RpcCode::CreateLeaderSnapshot)
         .proto_header(CreateLeaderSnapshotRequest { force: false })
@@ -3083,6 +3123,8 @@ fn setup_pair_with_conf(
     conf.change_test_meta_dir(format!("idem-{}-leader", name));
     let js1 = JournalSystem::from_conf(&conf).unwrap();
     let fs1 = MasterFilesystem::with_js(&conf, &js1);
+    // Only the leader side writes; the follower replays through the loader.
+    fs1.master_monitor.set_role_for_test(RoleState::Leader);
     fs1.add_test_worker(worker.clone());
 
     conf.change_test_meta_dir(format!("idem-{}-follower", name));
@@ -3108,7 +3150,7 @@ fn apply_entries(
             let entry = Entry {
                 term: 1,
                 index,
-                data: SerdeUtils::serialize(&batch)?,
+                data: batch.encode()?,
                 ..Default::default()
             };
             loader.apply(true, ApplyMsg::new_entry(entry)).await?;
@@ -4015,6 +4057,56 @@ fn resize_rejects_extreme_file_size() {
 }
 
 #[test]
+fn append_past_block_cap_is_rejected() {
+    let _serial = master_fs_test_serial();
+    let fs = new_fs(true, "block-cap-append");
+    let block_size = 1 << 20; // 1 MiB keeps the 262144-block cap at 256 GiB
+    let opts = CreateFileOptsBuilder::new().block_size(block_size).build();
+    fs.create_with_opts(
+        "/cap.log",
+        opts,
+        OpenFlags::new_create().set_overwrite(true),
+    )
+    .unwrap();
+
+    let cap_len = MAX_FILE_BLOCKS * block_size;
+    let file_id = fs.file_status("/cap.log").unwrap().id;
+    fs.resize("/cap.log", FileAllocOpts::with_truncate(cap_len))
+        .unwrap();
+
+    // One append would need block 262145; the resize guard must not be the only
+    // enforcement point for ordinary writes.
+    let last_id = InodeId::create_block_id(file_id, MAX_FILE_BLOCKS - 1).unwrap();
+    let last = ExtendedBlock::new(last_id, block_size, StorageType::Disk, FileType::File);
+    let err = fs
+        .add_block(
+            "/cap.log",
+            None,
+            ClientAddress::default(),
+            vec![],
+            vec![],
+            cap_len,
+            Some(last),
+        )
+        .unwrap_err();
+    assert!(matches!(err, FsError::InvalidFileSize(_)));
+
+    // A client length beyond the cap must be rejected before commit mutations.
+    let err = fs
+        .complete_file(
+            "/cap.log",
+            None,
+            MAX_FILE_SIZE + block_size,
+            vec![],
+            "",
+            false,
+            None,
+        )
+        .unwrap_err();
+    assert!(matches!(err, FsError::InvalidFileSize(_)));
+}
+
+#[test]
 fn only_flush_persists_block_without_returning_file_snapshot() -> CommonResult<()> {
     let _serial = master_fs_test_serial();
     let fs = new_fs(true, "only-flush-no-snapshot");
@@ -4804,7 +4896,7 @@ fn mounted_deletes_bypass_recycle_bin() -> CommonResult<()> {
     )?;
     assert!(!fs.exists("/plain.log")?);
     assert_eq!(
-        fs.list_status("/.Trash")?.len(),
+        fs.list_trash()?.len(),
         1,
         "unmounted deletes must land in the recycle bin"
     );
@@ -4812,9 +4904,10 @@ fn mounted_deletes_bypass_recycle_bin() -> CommonResult<()> {
     Ok(())
 }
 
-// A soft delete must cost one journaled mutation, not SetAttr + Rename, and the
-// markers must exist on the follower after replay (they are written by the
-// rename itself, using the journaled timestamp).
+// A soft delete must cost one journaled rename (plus the Mkdir that opens a
+// new checkpoint directory), not SetAttr + Rename, and the markers must exist
+// on the follower after replay (they are written by the rename itself, using
+// the journaled timestamp).
 #[test]
 fn trash_move_journals_a_single_rename_and_replays_markers() -> CommonResult<()> {
     let _serial = master_fs_test_serial();
@@ -4848,19 +4941,16 @@ fn trash_move_journals_a_single_rename_and_replays_markers() -> CommonResult<()>
     // hash may differ from the leader even when the namespace agrees. The
     // replayed entry is compared field by field below instead.
 
-    let mut follower_entries = follower.list_options("/.Trash", ListOptions::default())?;
+    let mut follower_entries = follower.list_trash()?;
     assert_eq!(follower_entries.len(), 1, "replay must recreate the entry");
     let entry = follower_entries.remove(0);
     assert_eq!(
-        entry
-            .x_attr
-            .get(trash::TRASH_XATTR_ORIGIN)
-            .map(Vec::as_slice),
-        Some(b"/data/a.log".as_slice()),
+        entry.origin, "/data/a.log",
         "replay must restore the recorded origin"
     );
     let delete_ms = i64::from_le_bytes(
         entry
+            .status
             .x_attr
             .get(trash::TRASH_XATTR_DELETE_MS)
             .expect("delete_ms marker must be replayed")
@@ -4868,9 +4958,20 @@ fn trash_move_journals_a_single_rename_and_replays_markers() -> CommonResult<()>
             .try_into()
             .unwrap(),
     );
+    assert_eq!(entry.delete_ms, delete_ms);
     assert!(
-        entry.name.starts_with(&format!("{}-", delete_ms)),
+        entry.status.name.starts_with(&format!("{}-", delete_ms)),
         "the entry name and the journaled delete_ms must come from the same timestamp"
+    );
+    let (checkpoint, name) = entry
+        .path
+        .strip_prefix("/.Trash/")
+        .and_then(|rel| rel.split_once('/'))
+        .expect("a replayed entry must live in a checkpoint directory");
+    assert_eq!(name, entry.status.name);
+    assert!(
+        checkpoint.bytes().all(|b| b.is_ascii_digit()),
+        "the checkpoint directory must be named after its delete-time window, got {checkpoint}"
     );
 
     Ok(())
@@ -5191,5 +5292,193 @@ fn released_first_block_replays_to_the_same_tree() -> CommonResult<()> {
     replay_all_then_duplicate_last(&js, &loader)?;
     assert_eq!(fs.sum_hash()?, fs2.sum_hash()?);
     assert!(fs2.get_block_locations(path)?.block_locs.is_empty());
+    Ok(())
+}
+
+// Two names of one inode (hard links): renaming one onto the other is a POSIX
+// no-op. The rename used to unlink the destination and then write back a
+// stale clone of the source inode, persisting nlink = 2 for a single edge.
+#[derive(Debug, PartialEq, Eq)]
+struct HardLinkState {
+    a: Option<(i64, u32)>,
+    b: Option<(i64, u32)>,
+    persisted_nlink: Option<u32>,
+    edges_to_inode: usize,
+    file_counts: (i64, i64),
+    sum_hash: u128,
+}
+
+fn hard_link_state(fs: &MasterFilesystem, ino: i64) -> HardLinkState {
+    // Resolve paths before taking the namespace read guard: the lock is not
+    // reentrant.
+    let status = |path: &str| fs.file_status(path).ok().map(|s| (s.id, s.nlink));
+    let (a, b) = (status("/a"), status("/b"));
+    let file_counts = fs.get_file_counts();
+    let sum_hash = fs.sum_hash().unwrap();
+    let guard = fs.fs_dir.read();
+    let rocks = guard.get_rocks_store();
+    let persisted_nlink = rocks.get_inode(ino).unwrap().map(|v| v.nlink().unwrap());
+    let mut edges_to_inode = 0;
+    for kv in rocks.iter_cf("edges").unwrap() {
+        let (_key, value) = kv.unwrap();
+        if i64::from_be_bytes(value[..8].try_into().unwrap()) == ino {
+            edges_to_inode += 1;
+        }
+    }
+    HardLinkState {
+        a,
+        b,
+        persisted_nlink,
+        edges_to_inode,
+        file_counts,
+        sum_hash,
+    }
+}
+
+fn create_file_with_block_on_worker(
+    fs: &MasterFilesystem,
+    path: &str,
+) -> CommonResult<(i64, i64, WorkerAddress)> {
+    let client = ClientAddress::default();
+    let status = fs.create(path, true)?;
+    let block = fs.add_block(path, None, client.clone(), vec![], vec![], 0, None)?;
+    let worker_address = block.locs[0].clone();
+    fs.fs_dir.write().add_block_location(
+        block.block.id,
+        BlockLocation::with_id(worker_address.worker_id),
+    )?;
+    fs.complete_file(
+        path,
+        None,
+        status.block_size,
+        vec![full_commit(&block, status.block_size)],
+        &client.client_name,
+        false,
+        None,
+    )?;
+    Ok((status.id, block.block.id, worker_address))
+}
+
+// Block deletes the master queued for a worker, as the worker sees them in its
+// next heartbeat reply.
+fn queued_block_deletes(
+    handler: &MasterHandler,
+    worker_address: &WorkerAddress,
+) -> CommonResult<HashSet<i64>> {
+    let heartbeat = Builder::new_rpc(RpcCode::WorkerHeartbeat)
+        .proto_header(WorkerHeartbeatRequest {
+            cluster_id: ClusterConf::format().cluster_id,
+            worker_id: worker_address.worker_id,
+            fs_ctime: 0,
+            address: ProtoUtils::worker_address_to_pb(worker_address),
+            failed_dirs: 0,
+            status: HeartbeatStatus::Running.into(),
+            software_version: String::new(),
+            ..Default::default()
+        })
+        .build();
+    let mut ctx = RpcContext::new(&heartbeat);
+    let rep: WorkerHeartbeatResponse = handler.worker_heartbeat(&mut ctx)?.parse_header()?;
+    Ok(ProtoUtils::worker_cmd_from_pb(rep.cmds)
+        .into_iter()
+        .flat_map(|cmd| match cmd {
+            WorkerCommand::DeleteBlock(cmd) => cmd.blocks,
+        })
+        .collect())
+}
+
+fn create_file_with_block(fs: &MasterFilesystem, path: &str) -> CommonResult<(i64, i64)> {
+    let client = ClientAddress::default();
+    let status = fs.create(path, true)?;
+    let block = fs.add_block(path, None, client.clone(), vec![], vec![], 0, None)?;
+    fs.complete_file(
+        path,
+        None,
+        status.block_size,
+        vec![full_commit(&block, status.block_size)],
+        &client.client_name,
+        false,
+        None,
+    )?;
+    Ok((status.id, block.id))
+}
+
+#[test]
+fn test_rename_onto_own_hard_link_is_noop() -> CommonResult<()> {
+    let _serial = master_fs_test_serial();
+    let handler = new_handler_with_conf("rename-own-hard-link", |_| {});
+    let fs = handler.clone_fs();
+    let (ino, block_id, worker_address) = create_file_with_block_on_worker(&fs, "/a")?;
+    fs.link("/a", "/b")?;
+    let linked = hard_link_state(&fs, ino);
+    assert_eq!(linked.a, Some((ino, 2)));
+    assert_eq!(linked.b, Some((ino, 2)));
+    assert_eq!(linked.persisted_nlink, Some(2));
+    assert_eq!(linked.edges_to_inode, 2);
+
+    // RENAME_NOREPLACE still reports the existing destination.
+    let err = fs
+        .rename("/a", "/b", RenameFlags::new(1))
+        .expect_err("NOREPLACE onto an existing name must fail");
+    assert!(err.to_string().contains("already exists"), "got: {err}");
+    assert_eq!(hard_link_state(&fs, ino), linked);
+
+    // RENAME_EXCHANGE of two names of one inode stays a no-op.
+    fs.rename("/a", "/b", RenameFlags::new(2))?;
+    assert_eq!(hard_link_state(&fs, ino), linked);
+
+    // A plain rename keeps both names and the link count.
+    fs.rename("/a", "/b", RenameFlags::empty())?;
+    let renamed = hard_link_state(&fs, ino);
+    assert_eq!(renamed.a, Some((ino, 2)), "/a must survive: {renamed:?}");
+    assert_eq!(renamed.b, Some((ino, 2)), "/b must survive: {renamed:?}");
+    assert_eq!(renamed.persisted_nlink, Some(2), "{renamed:?}");
+    assert_eq!(renamed.edges_to_inode, 2, "{renamed:?}");
+    assert_eq!(renamed.file_counts, linked.file_counts);
+
+    // Dropping the first name keeps the file; dropping the last reclaims the
+    // inode and its blocks.
+    let first = fs.delete("/a", false)?;
+    assert_eq!(first.inodes, 0, "inode freed with a name left");
+    assert!(
+        !queued_block_deletes(&handler, &worker_address)?.contains(&block_id),
+        "block queued for removal while a name remains"
+    );
+    let kept = hard_link_state(&fs, ino);
+    assert_eq!(kept.b, Some((ino, 1)), "{kept:?}");
+    assert_eq!(kept.persisted_nlink, Some(1), "{kept:?}");
+    assert_eq!(kept.edges_to_inode, 1, "{kept:?}");
+
+    let last = fs.delete("/b", false)?;
+    assert_eq!(last.inodes, 1, "last unlink must free the inode");
+    let queued = queued_block_deletes(&handler, &worker_address)?;
+    assert!(
+        queued.contains(&block_id),
+        "block {block_id} was not queued for removal: {queued:?}"
+    );
+    let gone = hard_link_state(&fs, ino);
+    assert_eq!(gone.persisted_nlink, None, "inode leaked: {gone:?}");
+    assert_eq!(gone.edges_to_inode, 0, "{gone:?}");
+    Ok(())
+}
+
+#[test]
+fn test_idempotent_rename_onto_own_hard_link() -> CommonResult<()> {
+    let _serial = master_fs_test_serial();
+    let (fs, js, loader, _js2, fs2) = setup_pair("rename-own-hard-link");
+    let (ino, _block_id) = create_file_with_block(&fs, "/a")?;
+    fs.link("/a", "/b")?;
+    fs.rename("/a", "/b", RenameFlags::empty())?;
+
+    let entries = js.fs().fs_dir.read().take_entries();
+    apply_entries(&loader, &entries, 1)?;
+
+    let live = hard_link_state(&fs, ino);
+    let replayed = hard_link_state(&fs2, ino);
+    assert_eq!(live, replayed, "replay must match the live namespace");
+    assert_eq!(replayed.a, Some((ino, 2)), "{replayed:?}");
+    assert_eq!(replayed.b, Some((ino, 2)), "{replayed:?}");
+    assert_eq!(replayed.persisted_nlink, Some(2), "{replayed:?}");
+    assert_eq!(replayed.edges_to_inode, 2, "{replayed:?}");
     Ok(())
 }

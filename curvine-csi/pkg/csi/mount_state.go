@@ -186,6 +186,51 @@ func (ms *MountState) GetAllMounts() []*MountInfo {
 	return mounts
 }
 
+// InvalidateFusePIDs forgets the FUSE PIDs loaded from the Secret. Embedded
+// mode runs the daemon as this container's child, so a persisted PID cannot
+// name anything in the new container; a zero PID routes NodePublishVolume
+// through NodeStageVolume, whose staging path restages a stale mount.
+func (ms *MountState) InvalidateFusePIDs() error {
+	ms.mutex.Lock()
+	invalidated := 0
+	for _, mount := range ms.mounts {
+		if mount.FusePID != 0 {
+			mount.FusePID = 0
+			invalidated++
+		}
+	}
+	ms.mutex.Unlock()
+
+	if invalidated == 0 {
+		return nil
+	}
+	klog.Infof("Invalidated %d persisted FUSE PID(s): they belong to a previous container", invalidated)
+	return ms.saveToSecret()
+}
+
+// UpsertMountRuntime records the FUSE process serving a mount. An existing
+// entry keeps its volumes and reference count: replacing them with an empty
+// list would let a later unstage stop this daemon while another volume still
+// uses it.
+func (ms *MountState) UpsertMountRuntime(info *MountInfo) error {
+	ms.mutex.Lock()
+	key := getMountKey(info.MntPath, info.ClusterID)
+	if mount, exists := ms.mounts[key]; exists {
+		mount.FusePID = info.FusePID
+		if mount.FSPath == "" {
+			mount.FSPath = info.FSPath
+		}
+		if mount.MasterAddrs == "" {
+			mount.MasterAddrs = info.MasterAddrs
+		}
+	} else {
+		ms.mounts[key] = info
+	}
+	ms.mutex.Unlock()
+
+	return ms.saveToSecret()
+}
+
 // AddMount adds or updates a mount point
 func (ms *MountState) AddMount(mount *MountInfo) error {
 	ms.mutex.Lock()
@@ -228,17 +273,21 @@ func (ms *MountState) IncrementRefCount(mntPath, clusterID string) error {
 // DecrementRefCount decrements reference count for a mount
 func (ms *MountState) DecrementRefCount(mntPath, clusterID string) error {
 	ms.mutex.Lock()
-	defer ms.mutex.Unlock()
 
 	key := getMountKey(mntPath, clusterID)
 	mount, exists := ms.mounts[key]
 	if !exists {
+		ms.mutex.Unlock()
 		return fmt.Errorf("mount not found: %s", key)
 	}
 
 	if mount.RefCount > 0 {
 		mount.RefCount--
 	}
+	// Release the lock before persisting: saveToSecret acquires the same
+	// mutex, so calling it while holding the lock deadlocks the node plugin.
+	ms.mutex.Unlock()
+
 	return ms.saveToSecret()
 }
 
@@ -278,18 +327,26 @@ func (ms *MountState) RemoveVolume(mntPath, clusterID, volumeID string) error {
 		return fmt.Errorf("mount not found: %s", key)
 	}
 
-	// Remove volume from list
+	// Remove volume from list. Only adjust the reference count when the
+	// volume was actually present, otherwise a repeated (idempotent)
+	// NodeUnpublish/NodeUnstage call would keep decrementing the shared
+	// mount's refcount and could stop a FUSE mount still in use.
 	newVolumes := make([]string, 0, len(mount.Volumes))
+	removed := false
 	for _, v := range mount.Volumes {
-		if v != volumeID {
-			newVolumes = append(newVolumes, v)
+		if v == volumeID {
+			removed = true
+			continue
 		}
+		newVolumes = append(newVolumes, v)
 	}
-	mount.Volumes = newVolumes
+	if !removed {
+		ms.mutex.Unlock()
+		return nil
+	}
 
-	if mount.RefCount > 0 {
-		mount.RefCount--
-	}
+	mount.Volumes = newVolumes
+	mount.RefCount = len(newVolumes)
 	ms.mutex.Unlock()
 
 	// Save to secret without holding the lock to avoid blocking
@@ -299,14 +356,18 @@ func (ms *MountState) RemoveVolume(mntPath, clusterID, volumeID string) error {
 // UpdateFusePID updates FUSE process ID for a mount
 func (ms *MountState) UpdateFusePID(mntPath, clusterID string, pid int) error {
 	ms.mutex.Lock()
-	defer ms.mutex.Unlock()
 
 	key := getMountKey(mntPath, clusterID)
 	mount, exists := ms.mounts[key]
 	if !exists {
+		ms.mutex.Unlock()
 		return fmt.Errorf("mount not found: %s", key)
 	}
 
 	mount.FusePID = pid
+	// Release the lock before persisting: saveToSecret acquires the same
+	// mutex, so calling it while holding the lock deadlocks the node plugin.
+	ms.mutex.Unlock()
+
 	return ms.saveToSecret()
 }

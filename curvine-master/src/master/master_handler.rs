@@ -17,7 +17,6 @@ use crate::master::fs::{
     BlockReportResult, CompleteFileOptions, DeleteMode, FsRetryCache, MasterFilesystem,
     OperationStatus,
 };
-use crate::master::job::JobHandler;
 use crate::master::meta::trash::TrashCursor;
 use crate::master::meta::TrashListing;
 use crate::master::replication::master_replication_handler::MasterReplicationHandler;
@@ -26,6 +25,7 @@ use crate::master::MountManager;
 use crate::master::{Master, MasterMetrics, RpcContext};
 use curvine_config::ClusterConf;
 use curvine_core_error::{err_box, err_ext};
+use curvine_data_transfer::transfer::EmbeddedTransfer;
 use curvine_error::{ErrorKind, FsError, FsResult};
 use curvine_fs_api::Path;
 use curvine_fs_api::RpcCode;
@@ -33,8 +33,7 @@ use curvine_model::ProtoUtils;
 use curvine_model::{
     CompatibilityMode, CompatibilityPolicy, CompatibilityVerdict, CreateFileOpts, DeleteBlockCmd,
     DeleteResult, FileBlockDetails, FileBlocks, FileStatus, FilesystemInfo, FreeResult,
-    HeartbeatStatus, ListOptions, OpenFlags, RenameFlags, RestoreTrashResult, WorkerCommand,
-    WorkerInfo,
+    HeartbeatStatus, OpenFlags, RenameFlags, RestoreTrashResult, WorkerCommand, WorkerInfo,
 };
 use curvine_net::net::ConnState;
 use curvine_proto::*;
@@ -54,11 +53,13 @@ pub struct MasterHandler {
     pub(crate) metrics: &'static MasterMetrics,
     pub(crate) audit_logging_enabled: bool,
     pub(crate) conn_state: Option<ConnState>,
-    pub(crate) job_handler: JobHandler,
     pub(crate) mount_manager: Arc<MountManager>,
     pub(crate) control_rpc_executor: Arc<GroupExecutor>,
     pub(crate) replication_handler: Option<MasterReplicationHandler>,
     pub(crate) actor_rt: Arc<Runtime>,
+    // In-process transfer service. `Some` when `transfer.mode=embedded`; the
+    // master routes transfer RPC codes here instead of running a second server.
+    embedded_transfer: Option<Arc<EmbeddedTransfer>>,
     // Master's own version + compatibility contract, built once at startup.
     // GetFilesystemInfo backs statfs and is called frequently, so we reuse
     // this instead of recomputing component_version() on every call.
@@ -97,6 +98,7 @@ impl MasterHandler {
             code,
             RpcCode::FileStatus
                 | RpcCode::ListStatus
+                | RpcCode::GlobStatus
                 | RpcCode::Exists
                 | RpcCode::GetBlockLocations
                 | RpcCode::ListOptions
@@ -171,6 +173,7 @@ impl MasterHandler {
             RpcCode::OpenFile => self.retry_check_open_file(ctx),
             RpcCode::FileStatus => self.file_status(ctx),
             RpcCode::ListStatus => self.list_status(ctx),
+            RpcCode::GlobStatus => self.glob_status(ctx),
             RpcCode::Exists => self.exists(ctx),
             RpcCode::GetBlockLocations => self.get_block_locations(ctx),
             RpcCode::ListOptions => self.list_options(ctx),
@@ -209,6 +212,7 @@ impl MasterHandler {
             | RpcCode::AssignWorker
             | RpcCode::SetLock
             | RpcCode::Mount
+            | RpcCode::BindMount
             | RpcCode::UnMount
             | RpcCode::RestoreTrash
             | RpcCode::EmptyTrash
@@ -239,7 +243,6 @@ impl MasterHandler {
         retry_cache: Option<FsRetryCache>,
         conn_state: Option<ConnState>,
         mount_manager: Arc<MountManager>,
-        job_handler: JobHandler,
         control_rpc_executor: Arc<GroupExecutor>,
         replication_manager: Arc<MasterReplicationManager>,
         actor_rt: Arc<Runtime>,
@@ -262,13 +265,60 @@ impl MasterHandler {
             audit_logging_enabled: conf.master.audit_logging_enabled,
             conn_state,
             mount_manager,
-            job_handler,
             control_rpc_executor,
             replication_handler: Some(MasterReplicationHandler::new(replication_manager)),
             actor_rt,
+            embedded_transfer: None,
             master_compatibility,
             compatibility_policy,
             compat_warned: DashMap::new(),
+        }
+    }
+
+    /// Attaches the embedded transfer service so transfer RPCs are served by
+    /// this master. Kept as a builder to avoid changing the existing
+    /// `MasterHandler::new` signature used by tests and other callers.
+    pub fn with_embedded_transfer(mut self, transfer: Option<Arc<EmbeddedTransfer>>) -> Self {
+        self.embedded_transfer = transfer;
+        self
+    }
+
+    fn is_transfer_rpc(code: RpcCode) -> bool {
+        matches!(
+            code,
+            RpcCode::SubmitTransfer
+                | RpcCode::GetTransferStatus
+                | RpcCode::CancelTransfer
+                | RpcCode::ReportTransferTask
+                | RpcCode::WatchTransfer
+                | RpcCode::ListTransfers
+                | RpcCode::ListTransferTenants
+                | RpcCode::RetryTransfer
+        )
+    }
+
+    fn handle_transfer(&self, msg: &Message) -> FsResult<Message> {
+        match &self.embedded_transfer {
+            Some(transfer) => {
+                // Same write gate as metadata mutations: a leader that has not
+                // applied an entry of its own term is still replaying the
+                // inherited journal tail, so a job admitted (and later planned)
+                // here would be planned against a partial namespace. The gate
+                // is checked for every transfer RPC, not just SubmitTransfer,
+                // because the in-memory store belongs to this process's
+                // rollout of the transfer service only.
+                if !self.fs.master_monitor.is_serving() {
+                    return Err(FsError::not_leader(format!(
+                        "master is not serving transfer RPCs: term={}, applied_term={} (not the leader, or still replaying the inherited journal tail)",
+                        self.fs.master_monitor.term(),
+                        self.fs.master_monitor.applied_term()
+                    )));
+                }
+                transfer.handler().handle(msg)
+            }
+            None => Err(FsError::common(
+                "transfer RPC is not served by this master; configure transfer.endpoints for a standalone transfer service",
+            )),
         }
     }
 
@@ -665,6 +715,24 @@ impl MasterHandler {
         fs.list_status(&path)
     }
 
+    pub fn glob_status(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
+        let header: GlobStatusRequest = ctx.parse_header()?;
+        ctx.set_audit(Some(header.path.to_string()), None);
+
+        let list = if header.entries_only.unwrap_or(false) {
+            self.fs.glob_entries(&header.path)?
+        } else {
+            self.fs.glob_status(&header.path)?
+        };
+        let res = list
+            .into_iter()
+            .map(ProtoUtils::file_status_to_pb)
+            .collect();
+
+        let rep_header = ListStatusResponse { statuses: res };
+        ctx.response(rep_header)
+    }
+
     // The add block internally determines whether it is a retry request.
     pub fn add_block(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
         let req: AddBlockRequest = ctx.parse_header()?;
@@ -988,17 +1056,11 @@ impl MasterHandler {
         let address = ProtoUtils::worker_address_from_pb(&header.address);
         let worker_id = address.worker_id;
         let weight = header.weight.unwrap_or_else(WorkerInfo::default_weight);
+        let transfer_capabilities = ProtoUtils::transfer_capabilities_from_heartbeat(&header);
         let worker_session_id = header.worker_session_id.unwrap_or_default();
         let cluster_id = header.cluster_id;
         let validate_cluster_id = cluster_id.clone();
         let validate_address = address.clone();
-        let transfer_capabilities = curvine_model::TransferWorkerCapabilities {
-            task_submit: header.transfer_task_submit.unwrap_or(false),
-            report_target: header.transfer_report_target.unwrap_or(false),
-            query_task: header.transfer_query_task.unwrap_or(false),
-            attempt_safe_output: header.transfer_attempt_safe_output.unwrap_or(false),
-            source_read_plan: header.transfer_source_read_plan.unwrap_or(false),
-        };
         let software_version = header.software_version;
         let startup_time_ms = u64::try_from(header.fs_ctime).unwrap_or_default();
         let mut storages = ProtoUtils::storage_info_list_from_pb(header.storages);
@@ -1180,6 +1242,7 @@ impl MasterHandler {
                 .leadership_epoch,
         );
         let worker_id = address.worker_id;
+        let transfer_capabilities = ProtoUtils::transfer_capabilities_from_heartbeat(&header);
         let worker_session_id = header.worker_session_id.unwrap_or_default();
         let mut storages = ProtoUtils::storage_info_list_from_pb(header.storages);
         #[cfg(test)]
@@ -1229,13 +1292,7 @@ impl MasterHandler {
             address,
             weight,
             worker_session_id,
-            curvine_model::TransferWorkerCapabilities {
-                task_submit: header.transfer_task_submit.unwrap_or(false),
-                report_target: header.transfer_report_target.unwrap_or(false),
-                query_task: header.transfer_query_task.unwrap_or(false),
-                attempt_safe_output: header.transfer_attempt_safe_output.unwrap_or(false),
-                source_read_plan: header.transfer_source_read_plan.unwrap_or(false),
-            },
+            transfer_capabilities,
             header.software_version,
             u64::try_from(header.fs_ctime).unwrap_or_default(),
             storages,
@@ -1357,6 +1414,20 @@ impl MasterHandler {
             .mount(None, &request.cv_path, &request.ufs_path, &mnt_opt)?;
         let rep_header = MountResponse::default();
         ctx.response(rep_header)
+    }
+
+    fn bind_mount(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
+        let request: BindMountRequest = ctx.parse_header()?;
+        let mnt_opt = ProtoUtils::mount_options_from_pb(request.mount_options);
+        ctx.set_audit(Some(request.cv_path.to_string()), None);
+
+        self.mount_manager.bind_mount(
+            &request.cv_path,
+            request.source_mount_id,
+            request.bind_sub_path.as_deref().unwrap_or_default(),
+            &mnt_opt,
+        )?;
+        ctx.response(BindMountResponse::default())
     }
 
     fn umount(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
@@ -1508,11 +1579,10 @@ impl MasterHandler {
     }
 
     fn metrics_report(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
-        let header: MetricsReportRequest = ctx.parse_header()?;
-
-        let metrics = ProtoUtils::metrics_report_from_pb(header.metrics);
-        Master::get_metrics()?.metrics_report(&header.instance, metrics)?;
-
+        // Client metric ingestion is disabled: per-client gauge series made the
+        // master's metric set grow with the number of clients. Accept the report
+        // so older clients keep advancing their watermarks instead of logging an
+        // error on every interval, but do not decode or register anything.
         ctx.response(MetricsReportResponse {})
     }
 
@@ -1620,21 +1690,17 @@ impl MasterHandler {
         let audit_path = format!("{}[{}]", header.path, opts);
         ctx.set_audit(Some(audit_path), None);
 
-        let list = Self::process_list_options(self.fs.clone(), header.path, opts)?;
-        let res = list
+        let mut page = self.fs.list_options(header.path, opts)?;
+        let res = page
+            .take()
             .into_iter()
             .map(ProtoUtils::file_status_to_pb)
             .collect();
-        let rep_header = ListOptionsResponse { statuses: res };
+        let rep_header = ListOptionsResponse {
+            statuses: res,
+            has_more: Some(page.has_more),
+        };
         ctx.response(rep_header)
-    }
-
-    fn process_list_options(
-        fs: MasterFilesystem,
-        path: String,
-        opts: ListOptions,
-    ) -> FsResult<Vec<FileStatus>> {
-        fs.list_options(&path, opts)
     }
 
     fn uses_actor_rt(code: RpcCode) -> bool {
@@ -1682,19 +1748,20 @@ const LIST_TRASH_MIN_PAGE_SIZE: u32 = 100;
 const LIST_TRASH_MAX_PAGE_SIZE: u32 = 10_000;
 
 fn trash_page_token(entry: &TrashEntryProto) -> String {
-    format!("{}:{}", entry.delete_ms, entry.path)
+    entry.path.clone()
 }
 
 fn parse_trash_page_token(token: &str) -> FsResult<TrashCursor> {
-    let invalid = || FsError::invalid_argument(format!("invalid trash page token: {}", token));
-    let (delete_ms, path) = token.split_once(':').ok_or_else(invalid)?;
-    let delete_ms = delete_ms.parse::<i64>().map_err(|_| invalid())?;
-    if !path.starts_with('/') {
-        return Err(invalid());
+    // The token is an absolute trash path; whether it names a real entry is
+    // checked by the listing when it resumes.
+    if !token.starts_with('/') {
+        return Err(FsError::invalid_argument(format!(
+            "invalid trash page token: {}",
+            token
+        )));
     }
     Ok(TrashCursor {
-        delete_ms,
-        path: path.to_string(),
+        path: token.to_string(),
     })
 }
 
@@ -1736,9 +1803,7 @@ fn encode_trash_page(
         protos.push(proto);
     }
 
-    let next = listing
-        .next
-        .map(|cursor| format!("{}:{}", cursor.delete_ms, cursor.path));
+    let next = listing.next.map(|cursor| cursor.path);
     (protos, next)
 }
 
@@ -1753,14 +1818,7 @@ impl MessageHandler for MasterHandler {
 
     fn is_sync(&self, msg: &Message) -> bool {
         let code = RpcCode::from(msg.code());
-        !matches!(
-            code,
-            RpcCode::SubmitJob
-                | RpcCode::GetJobStatus
-                | RpcCode::CancelJob
-                | RpcCode::ReportTask
-                | RpcCode::GetCvMetadataSnapshotPage
-        )
+        !matches!(code, RpcCode::GetCvMetadataSnapshotPage)
     }
 
     fn handle(&self, msg: &Message) -> FsResult<Message> {
@@ -1866,6 +1924,7 @@ impl MessageHandler for MasterHandler {
                 RpcCode::Free => self.retry_check_free(ctx),
                 RpcCode::Rename => self.retry_check_rename(ctx),
                 RpcCode::ListStatus => self.list_status(ctx),
+                RpcCode::GlobStatus => self.glob_status(ctx),
                 RpcCode::ListOptions => self.list_options(ctx),
                 RpcCode::GetBlockLocations => self.get_block_locations(ctx),
                 RpcCode::GetFileBlockDetails => self.get_file_block_details(ctx),
@@ -1879,6 +1938,7 @@ impl MessageHandler for MasterHandler {
                 RpcCode::SetLock => self.set_lock(ctx),
 
                 RpcCode::Mount => self.mount(ctx),
+                RpcCode::BindMount => self.bind_mount(ctx),
                 RpcCode::UnMount => self.umount(ctx),
                 RpcCode::GetMountTable => self.get_mount_table(ctx),
                 RpcCode::GetMountInfo => self.get_mount_info(ctx),
@@ -1898,6 +1958,8 @@ impl MessageHandler for MasterHandler {
                         return Err(FsError::common("Replication service not initialized"));
                     }
                 }
+
+                code if Self::is_transfer_rpc(code) => self.handle_transfer(msg),
 
                 // Unsupported request
                 _ => err_box!("Unsupported operation"),
@@ -1962,13 +2024,11 @@ impl MessageHandler for MasterHandler {
             Err(FsError::not_leader_master(ctx.code, self.client_ip()))
         } else {
             match code {
-                RpcCode::SubmitJob => self.job_handler.submit_job(ctx).await,
-                RpcCode::GetJobStatus => self.job_handler.get_load_status(ctx),
-                RpcCode::CancelJob => self.job_handler.cancel_job(ctx).await,
-                RpcCode::ReportTask => self.job_handler.task_report(ctx),
                 RpcCode::GetCvMetadataSnapshotPage => {
                     self.async_get_cv_metadata_snapshot_page(ctx).await
                 }
+
+                code if Self::is_transfer_rpc(code) => self.handle_transfer(&msg),
 
                 v => err_box!("unsupported operation {:?}", v),
             }
@@ -1988,10 +2048,22 @@ impl MessageHandler for MasterHandler {
     // Client heartbeats belong there for the same reason: a main-pool burst longer
     // than `master.client_session_timeout` would expire every client session, and
     // once lock validity is session-aware that becomes a mass lock release.
+    //
+    // Transfer RPCs run on the embedded transfer runtime: SubmitTransfer may
+    // issue loopback metadata RPCs (GetMountTable / GetFilesystemInfo /
+    // GetFileStatus) to this same master while it holds a blocking thread. On the
+    // master pool a cold-snapshot submit burst would occupy every blocking
+    // thread with requests waiting for a thread of that same pool, stalling all
+    // metadata RPCs until the loopback timed out. Two disjoint pools remove that
+    // cycle: the transfer pool waits, the master pool serves the loopback.
     fn get_rt(&self, msg: &Message) -> Option<&Runtime> {
         let code = RpcCode::from(msg.code());
         if Self::uses_actor_rt(code) {
             Some(&self.actor_rt)
+        } else if Self::is_transfer_rpc(code) {
+            self.embedded_transfer
+                .as_ref()
+                .map(|transfer| transfer.runtime())
         } else {
             None
         }
@@ -2002,9 +2074,12 @@ impl MessageHandler for MasterHandler {
 mod tests {
     use super::*;
     use crate::master::journal::JournalSystem;
-    use curvine_model::{TrashEntry, WorkerAddress};
+    use bytes::BytesMut;
+    use curvine_metrics::Metrics;
+    use curvine_model::{MetricType, MetricValue, TrashEntry, WorkerAddress};
     use curvine_rpc::message::{Builder, WORKER_MIRROR_SEQ_ID};
     use curvine_runtime::common::Utils;
+    use std::collections::HashMap;
 
     #[test]
     fn passive_worker_rpc_gate_requires_explicit_marker_and_allowlists_codes() {
@@ -2058,6 +2133,60 @@ mod tests {
             true,
             RpcCode::WorkerBlockReport
         ));
+    }
+
+    #[test]
+    fn transfer_rpcs_are_gated_while_the_master_replays_its_term() {
+        use crate::master::Master;
+        use curvine_config::JournalConf;
+        use curvine_raft::raft::RoleState;
+        use curvine_rpc::handler::HandlerService;
+
+        Master::init_test_metrics();
+        let mut conf = ClusterConf {
+            testing: true,
+            format_master: true,
+            ..Default::default()
+        };
+        conf.master.meta_dir =
+            Utils::test_sub_dir(format!("transfer-gate/meta-{}", Utils::rand_str(6)));
+        conf.journal = JournalConf::with_test();
+        conf.journal.journal_dir =
+            Utils::test_sub_dir(format!("transfer-gate/journal-{}", Utils::rand_str(6)));
+        let master = Master::with_conf(conf).expect("test master must build");
+        let handler = master.service().get_message_handler(None);
+        let monitor = master.service().master_monitor();
+
+        // A freshly elected leader that has not applied an entry of its own term
+        // still holds a partially replayed namespace: it must not admit
+        // transfer work (the embedded scheduler is gated the same way).
+        monitor.set_role_for_test(RoleState::Leader);
+        monitor.set_term_for_test(5);
+        monitor.set_applied_term_for_test(4);
+        assert!(!monitor.is_serving());
+
+        let msg = Builder::new_rpc(RpcCode::ListTransfers as i8).build();
+        let err = handler
+            .handle_transfer(&msg)
+            .expect_err("transfer RPCs must be refused before the term is applied");
+        assert!(
+            err.to_string().contains("not serving transfer RPCs"),
+            "unexpected error: {err}"
+        );
+
+        // Once the term is applied the same RPC reaches the transfer handler
+        // instead of the write gate.
+        monitor.set_applied_term_for_test(5);
+        let after = handler
+            .handle_transfer(&msg)
+            .err()
+            .map(|err| err.to_string());
+        assert!(
+            !after
+                .as_deref()
+                .is_some_and(|err| err.contains("not serving transfer RPCs")),
+            "the write gate must be open: {after:?}"
+        );
     }
 
     #[test]
@@ -2279,6 +2408,11 @@ mod tests {
             address: ProtoUtils::worker_address_to_pb(&address),
             software_version: "0.1.0-test".to_string(),
             fs_ctime: 123_456,
+            transfer_task_submit: Some(true),
+            transfer_task_types: vec![
+                curvine_model::TransferKind::Load as i32,
+                curvine_model::TransferKind::Export as i32,
+            ],
             component_info: Some(component_info.clone()),
             ..Default::default()
         };
@@ -2296,6 +2430,13 @@ mod tests {
         // Structured version metadata survives heartbeat -> WorkerInfo ->
         // WorkerInfoProto (filesystem_info) -> WorkerInfo round trip.
         assert_eq!(worker.component_info, Some(component_info));
+        assert_eq!(
+            worker.transfer_capabilities.task_types,
+            vec![
+                curvine_model::TransferKind::Load,
+                curvine_model::TransferKind::Export,
+            ]
+        );
     }
 
     fn client_heartbeat_req(client_name: &str) -> ClientHeartbeatRequest {
@@ -2762,7 +2903,7 @@ mod tests {
         // Client verdicts are aggregated by `record_client_compat`, not here.
         MasterHandler::check_peer_compatibility(
             "client",
-            "client:10.0.0.1",
+            "client:192.0.2.1",
             &warned,
             CompatibilityMode::Diagnose,
             CompatibilityVerdict::MissingInfo,
@@ -2808,6 +2949,92 @@ mod tests {
         Master::get_metrics().unwrap()
     }
 
+    /// A handler backed by a real master service so RPC handlers can be
+    /// exercised through `RpcContext` without the network layer.
+    fn test_rpc_handler(name: &str) -> (Master, MasterHandler) {
+        use curvine_config::JournalConf;
+        use curvine_rpc::handler::HandlerService;
+
+        Master::init_test_metrics();
+        let mut conf = ClusterConf {
+            testing: true,
+            format_master: true,
+            ..Default::default()
+        };
+        conf.master.meta_dir = Utils::test_sub_dir(format!("rpc-handler/meta-{name}"));
+        conf.journal = JournalConf::with_test();
+        conf.journal.journal_dir = Utils::test_sub_dir(format!("rpc-handler/journal-{name}"));
+        let master = Master::with_conf(conf).expect("test master must build");
+        let handler = master.service().get_message_handler(None);
+        (master, handler)
+    }
+
+    #[test]
+    fn metrics_report_acknowledges_a_header_it_cannot_decode() {
+        let (_master, handler) = test_rpc_handler(&Utils::rand_str(6));
+
+        // Garbage header: the handler must not decode reports any more, so an
+        // older client keeps advancing its watermarks instead of failing every
+        // interval. The old body returned a parse error here.
+        let msg = Builder::new_rpc(RpcCode::MetricsReport as i8)
+            .header(BytesMut::from(&b"not-protobuf"[..]))
+            .build();
+        let mut ctx = RpcContext::new(&msg);
+        let response = handler
+            .metrics_report(&mut ctx)
+            .expect("a garbage report header must still be acknowledged");
+
+        let decoded: MetricsReportResponse = response
+            .parse_header()
+            .expect("the acknowledgement must decode as MetricsReportResponse");
+        assert_eq!(decoded, MetricsReportResponse {});
+    }
+
+    #[test]
+    fn metrics_report_registers_no_per_instance_series() {
+        // The registry is process-global; serialize against the tests that
+        // assert exact gauge state.
+        let _metric_serial = Master::metric_test_serial();
+        let (_master, handler) = test_rpc_handler(&Utils::rand_str(6));
+
+        let gauge = "test_handler_reported_client_gauge";
+        for instance in ["handler-report-a", "handler-report-b"] {
+            let req = MetricsReportRequest {
+                instance: instance.to_string(),
+                source: String::new(),
+                metrics: ProtoUtils::metrics_report_to_pb(vec![MetricValue {
+                    metric_type: MetricType::Gauge,
+                    name: gauge.to_string(),
+                    value: 1.0,
+                    tags: HashMap::new(),
+                }]),
+            };
+            let msg = Builder::new_rpc(RpcCode::MetricsReport as i8)
+                .proto_header(req)
+                .build();
+            let mut ctx = RpcContext::new(&msg);
+            handler
+                .metrics_report(&mut ctx)
+                .expect("a valid report must still be acknowledged");
+        }
+
+        // This is the cardinality fix itself: restoring ingestion for any
+        // instance must fail here.
+        let leaked = Metrics::registry().gather().iter().any(|family| {
+            family.get_metric().iter().any(|metric| {
+                metric.get_label().iter().any(|label| {
+                    label.get_name() == MasterMetrics::INSTANCE_LABEL
+                        && matches!(label.get_value(), "handler-report-a" | "handler-report-b")
+                })
+            })
+        });
+        assert!(!leaked, "reports must not register per-instance series");
+        assert!(
+            Metrics::get(gauge).is_none(),
+            "the reported gauge family must not be registered"
+        );
+    }
+
     fn trash_entry(path: &str, delete_ms: i64) -> TrashEntry {
         TrashEntry {
             path: path.to_string(),
@@ -2829,14 +3056,13 @@ mod tests {
                 trash_entry("/.Trash/2-a", 20),
             ],
             next: Some(TrashCursor {
-                delete_ms: 20,
                 path: "/.Trash/2-a".to_string(),
             }),
         };
 
         let (page, token) = encode_trash_page(listing, usize::MAX);
         assert_eq!(trash_paths(&page), vec!["/.Trash/1-a", "/.Trash/2-a"]);
-        assert_eq!(token.as_deref(), Some("20:/.Trash/2-a"));
+        assert_eq!(token.as_deref(), Some("/.Trash/2-a"));
 
         let listing = TrashListing {
             entries: vec![trash_entry("/.Trash/3-a", 30)],
@@ -2858,13 +3084,12 @@ mod tests {
         let listing = TrashListing {
             entries,
             next: Some(TrashCursor {
-                delete_ms: 20,
                 path: "/.Trash/2-a".to_string(),
             }),
         };
         let (page, token) = encode_trash_page(listing, first_size);
         assert_eq!(trash_paths(&page), vec!["/.Trash/1-a"]);
-        assert_eq!(token.as_deref(), Some("10:/.Trash/1-a"));
+        assert_eq!(token.as_deref(), Some("/.Trash/1-a"));
     }
 
     #[test]
@@ -2889,26 +3114,24 @@ mod tests {
         let listing = TrashListing {
             entries: vec![oversized],
             next: Some(TrashCursor {
-                delete_ms: 10,
                 path: "/.Trash/1-a".to_string(),
             }),
         };
         let (page, token) = encode_trash_page(listing, normal_size);
         assert!(page.is_empty());
-        assert_eq!(token.as_deref(), Some("10:/.Trash/1-a"));
+        assert_eq!(token.as_deref(), Some("/.Trash/1-a"));
     }
 
     #[test]
     fn parse_trash_page_token_rejects_invalid_tokens() {
-        for token in ["invalid", "10:no-leading-slash", "abc:/.Trash/1-a"] {
+        for token in ["", "invalid", "no-leading-slash", "10:/.Trash/1-a"] {
             assert!(
                 parse_trash_page_token(token).is_err(),
                 "token {token} should be rejected"
             );
         }
 
-        let cursor = parse_trash_page_token("10:/.Trash/1-a").unwrap();
-        assert_eq!(cursor.delete_ms, 10);
+        let cursor = parse_trash_page_token("/.Trash/1-a").unwrap();
         assert_eq!(cursor.path, "/.Trash/1-a");
     }
 }

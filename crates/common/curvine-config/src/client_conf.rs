@@ -54,6 +54,10 @@ pub struct ClientConf {
     pub write_chunk_size_str: String,
     #[client_cli]
     pub write_chunk_num: usize,
+    /// Maximum ready chunks per remote write RPC when short_circuit is disabled (1–4).
+    /// A batch must fit one block, one replica writer and at most 4 MiB.
+    #[client_cli]
+    pub write_batch_chunks: usize,
 
     #[serde(skip)]
     pub read_chunk_size: usize,
@@ -123,6 +127,17 @@ pub struct ClientConf {
     // small file needs one RPC fewer. Masters without support ignore it.
     #[client_cli]
     pub alloc_first_block_on_create: bool,
+
+    // Delete permanently instead of moving the entry into the master's
+    // recycle bin. Default false: deletes follow `master.trash_enabled` and any
+    // entry moved there stays restorable until `master.trash_retention`
+    // elapses. Applied by the unified client used by FUSE and the SDKs;
+    // low-level `CurvineFileSystem`/`FsClient` deletes and the CLI `rm`
+    // command are flag-driven (`--skip-trash`) and ignore this value.
+    // Async and large recursive deletes may still stage internally under
+    // /.Trash/.pending or /.Trash/.purging before the purge completes.
+    #[client_cli]
+    pub skip_trash: bool,
 
     #[serde(skip)]
     pub storage_type: StorageType,
@@ -239,9 +254,6 @@ pub struct ClientConf {
     #[client_cli(octal)]
     pub umask: u32,
 
-    #[client_cli]
-    pub metric_report_enable: bool,
-
     // Cleanup task interval, in milliseconds.
     #[serde(alias = "clean_task_interval")]
     #[client_cli]
@@ -260,9 +272,6 @@ pub struct ClientConf {
     #[serde(alias = "heartbeat_interval")]
     #[client_cli]
     pub heartbeat_interval_ms: u64,
-
-    #[client_cli]
-    pub close_timeout_secs: u64,
 
     #[client_cli(skip)]
     pub metadata_operation_buckets: Vec<f64>,
@@ -353,8 +362,6 @@ impl ClientConf {
     /// Lowest accepted heartbeat cadence; 0 means "disabled" rather than "as fast
     /// as possible".
     pub const MIN_HEARTBEAT_INTERVAL_MS: u64 = 100;
-
-    pub const DEFAULT_CLOSE_TIMEOUT_SECS: u64 = 5;
 
     /// 5 minutes: the data path uses one fixed deadline everywhere (worker data
     /// RPC and client buffer handshake), so the value must be large enough for
@@ -517,6 +524,7 @@ impl Default for ClientConf {
             write_chunk_size: 0,
             write_chunk_size_str: "128KB".to_owned(),
             write_chunk_num: 8,
+            write_batch_chunks: 1,
 
             read_chunk_size: 0,
             read_chunk_size_str: "128KB".to_owned(),
@@ -534,6 +542,7 @@ impl Default for ClientConf {
             follower_reads_enabled: false,
             follower_write_sticky_ms: 5_000,
             alloc_first_block_on_create: true,
+            skip_trash: false,
 
             storage_type: StorageType::Disk,
             storage_type_str: "disk".to_string(),
@@ -583,13 +592,9 @@ impl Default for ClientConf {
 
             umask: Self::DEFAULT_FILE_SYSTEM_UMASK,
 
-            metric_report_enable: true,
-
             clean_task_interval_ms: Self::DEFAULT_CLEAN_TASK_INTERVAL_MS,
 
             heartbeat_interval_ms: Self::DEFAULT_HEARTBEAT_INTERVAL_MS,
-
-            close_timeout_secs: Self::DEFAULT_CLOSE_TIMEOUT_SECS,
 
             metadata_operation_buckets: vec![
                 10.0, 50.0, 100.0, 500.0, 1000.0, 5000.0, 10000.0, 50000.0, 100000.0,
@@ -676,6 +681,17 @@ mod tests {
     fn test_seek_absorb_window_default_off() {
         let conf = ClientConf::default();
         assert_eq!(conf.seek_absorb_window, 0);
+    }
+
+    #[test]
+    fn deletes_honour_the_trash_by_default() {
+        assert!(!ClientConf::default().skip_trash);
+    }
+
+    #[test]
+    fn skip_trash_can_be_enabled_from_config() {
+        let conf: ClientConf = toml::from_str("skip_trash = true").unwrap();
+        assert!(conf.skip_trash);
     }
 
     #[test]

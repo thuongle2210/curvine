@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-pub use curvine_error::{FsError, FsResult, MAX_FILE_SIZE};
+pub use curvine_error::{FsError, FsResult, MAX_FILE_BLOCKS, MAX_FILE_SIZE};
 
 pub const UFS_INODE_ID: i64 = 0;
 pub const DEFAULT_FILE_SYSTEM_MODE: u32 = 0o777;
@@ -86,6 +86,9 @@ pub use self::worker_status::WorkerStatus;
 mod mount;
 pub use self::mount::*;
 
+mod mount_resync;
+pub use self::mount_resync::*;
+
 mod posix_permission;
 pub use self::posix_permission::*;
 
@@ -94,6 +97,11 @@ pub use self::opts::*;
 
 mod job;
 pub use self::job::*;
+
+mod task_envelope_codec;
+pub use self::task_envelope_codec::{
+    decode_task_envelope, decode_task_envelope_for_kind, encode_task_envelope,
+};
 
 mod transfer;
 pub use self::transfer::*;

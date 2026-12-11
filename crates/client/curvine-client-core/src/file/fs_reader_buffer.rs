@@ -97,8 +97,13 @@ impl BufferChannel {
         let parallel_id = args.reader.parallel_id();
 
         args.rt.spawn(async move {
+            // Keep the data channel open until a failure is recorded: a reader
+            // waiting for a chunk wakes as soon as the channel closes, and must
+            // find the producer's error in the monitor instead of reporting
+            // only that the channel closed.
+            let chunk_sender = args.chunk_sender;
             let res = FsReaderBuffer::read_future(
-                args.chunk_sender,
+                chunk_sender.clone(),
                 args.task_receiver,
                 args.reader,
                 args.produced_end,
@@ -115,6 +120,7 @@ impl BufferChannel {
                     monitor.set_error(e);
                 }
             }
+            drop(chunk_sender);
         });
     }
 
@@ -273,6 +279,8 @@ pub struct FsReaderBuffer {
     absorb_window: i64,
     // Caller's read end, shared with every lane's FsReaderBase.
     read_end: Arc<AtomicI64>,
+    #[cfg(feature = "test-util")]
+    read_end_observer: Option<std::sync::mpsc::Sender<i64>>,
 
     read_detector: ReadDetector,
 }
@@ -361,6 +369,8 @@ impl FsReaderBuffer {
             slice_size,
             absorb_window,
             read_end,
+            #[cfg(feature = "test-util")]
+            read_end_observer: None,
             read_detector,
         };
         Ok(reader)
@@ -394,6 +404,17 @@ impl FsReaderBuffer {
     pub fn set_read_end(&self, end: i64) {
         self.read_end
             .store(end.clamp(0, self.len), Ordering::Relaxed);
+        #[cfg(feature = "test-util")]
+        if let Some(observer) = &self.read_end_observer {
+            let _ = observer.send(self.read_end.load(Ordering::Relaxed));
+        }
+    }
+
+    #[cfg(feature = "test-util")]
+    pub(super) fn observe_read_end(&mut self) -> std::sync::mpsc::Receiver<i64> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        self.read_end_observer = Some(sender);
+        receiver
     }
 
     fn select_reader_index(
@@ -1439,6 +1460,28 @@ mod tests {
         assert!(
             channel.needs_drain,
             "a failed seek must leave the residual chunks draining"
+        );
+    }
+
+    // A lane whose producer fails must hand the producer's error to the
+    // reader. The data channel closing is only a symptom; reporting "the
+    // sender dropped" instead hides the cause (for example a worker checksum
+    // mismatch) and keeps the typed error from reaching callers that act on it,
+    // such as the UFS fallback reader.
+    #[test]
+    fn failed_lane_read_returns_the_producer_error() {
+        // Blocks without locations: opening the lane's first block fails
+        // with `NoAvailableWorker`, which must reach the reader unchanged.
+        let (mut reader, rt) = absorb_reader_conf(64 * 1024 * 1024, "0", "16MB", true);
+        assert!(
+            matches!(reader.get_reader().unwrap(), ReaderAdapter::Buffer(_)),
+            "the first read must go through a buffered lane"
+        );
+
+        let err = rt.block_on(reader.read()).unwrap_err();
+        assert!(
+            matches!(err, FsError::NoAvailableWorker(_)),
+            "expected the producer's error, got {err}"
         );
     }
 }

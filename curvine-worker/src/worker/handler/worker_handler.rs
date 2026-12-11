@@ -20,7 +20,9 @@ use curvine_core_error::err_box;
 use curvine_error::FsError;
 use curvine_error::FsResult;
 use curvine_fs_api::RpcCode;
-use curvine_model::{CompatibilityPolicy, CompatibilityVerdict, LoadTaskInfo};
+use curvine_model::{
+    CompatibilityPolicy, CompatibilityVerdict, TransferKind, TransferTaskInfo, TransferTaskResult,
+};
 use curvine_proto::*;
 use curvine_rpc::handler::MessageHandler;
 use curvine_rpc::message::{Builder, Message, RequestStatus, ResponseStatus};
@@ -56,7 +58,7 @@ impl ConnectionPeer {
 
 pub struct WorkerHandler {
     pub store: BlockStore,
-    pub handler: FastMutex<Option<BlockHandler>>,
+    pub handler: FastMutex<Option<(i64, BlockHandler)>>,
     pub task_manager: Arc<TaskManager>,
     pub rt: Arc<Runtime>,
     pub replication_handler: WorkerReplicationHandler,
@@ -336,54 +338,72 @@ impl WorkerHandler {
     fn get_handler<'a>(
         &self,
         msg: &Message,
-        handler: &'a mut Option<BlockHandler>,
+        handler: &'a mut Option<(i64, BlockHandler)>,
     ) -> FsResult<&'a mut BlockHandler> {
         let code = RpcCode::from(msg.code());
 
+        if msg.request_status() != RequestStatus::Open {
+            if let Some((session_req_id, _)) = handler.as_ref() {
+                if *session_req_id != msg.req_id() {
+                    let expected = *session_req_id;
+                    let _ = handler.take();
+                    return err_box!(
+                        "Session req_id mismatch, expected {}, actual {}",
+                        expected,
+                        msg.req_id()
+                    );
+                }
+            }
+        }
+
         let need_new_handler = match msg.request_status() {
             RequestStatus::Open => true,
-            _ => handler.is_none() || !Self::handler_matches_code(handler, code),
+            _ => handler
+                .as_ref()
+                .is_none_or(|(_, h)| !Self::handler_matches_code(h, code)),
         };
 
         if need_new_handler {
-            let _ = handler.replace(BlockHandler::new(
-                code,
-                self.store.clone(),
-                self.client_addr.clone(),
-            )?);
+            let _ = handler.replace((
+                msg.req_id(),
+                BlockHandler::new(code, self.store.clone(), self.client_addr.clone())?,
+            ));
         }
 
         match handler.as_mut() {
             None => err_box!("The request is not initialized"),
-            Some(v) => Ok(v),
+            Some((_, v)) => Ok(v),
         }
     }
 
     // Check if the current handler type matches the request code
-    fn handler_matches_code(handler: &Option<BlockHandler>, code: RpcCode) -> bool {
+    fn handler_matches_code(handler: &BlockHandler, code: RpcCode) -> bool {
         matches!(
             (handler, code),
-            (Some(BlockHandler::Writer(_)), RpcCode::WriteBlock)
-                | (Some(BlockHandler::Reader(_)), RpcCode::ReadBlock)
-                | (
-                    Some(BlockHandler::BatchWriter(_)),
-                    RpcCode::WriteBlocksBatch
-                )
-                | (Some(BlockHandler::BatchWriter(_)), RpcCode::WriteBlock)
+            (BlockHandler::Writer(_), RpcCode::WriteBlock)
+                | (BlockHandler::Reader(_), RpcCode::ReadBlock)
+                | (BlockHandler::BatchWriter(_), RpcCode::WriteBlocksBatch)
+                | (BlockHandler::BatchWriter(_), RpcCode::WriteBlock)
         )
     }
 
     pub fn task_submit(&self, msg: &Message) -> FsResult<Message> {
         let req: SubmitTaskRequest = msg.parse_header()?;
-        let task: LoadTaskInfo = SerdeUtils::deserialize(&req.task_command)?;
+        let task_kind =
+            match submit_task_kind(req.task_type, &self.task_manager.supported_task_kinds()) {
+                Ok(task_kind) => task_kind,
+                Err(response) => return Ok(Builder::success(msg).proto_header(response).build()),
+            };
+        let task: TransferTaskInfo = SerdeUtils::deserialize(&req.task_command)?;
         let task_id = task.task_id.clone();
 
-        let submit = self.task_manager.submit_task(task)?;
+        let submit = self.task_manager.submit_task_with_kind(task_kind, task)?;
         let response = SubmitTaskResponse {
             task_id,
             accepted: Some(submit.accepted),
             reject_reason: Some(submit.reject_reason),
             retryable: Some(submit.retryable),
+            unsupported_kind: None,
         };
 
         Ok(Builder::success(msg).proto_header(response).build())
@@ -397,25 +417,34 @@ impl WorkerHandler {
 
     pub fn query_transfer_task(&self, msg: &Message) -> FsResult<Message> {
         let req: QueryTransferTaskRequest = msg.parse_header()?;
-        let progress = self.task_manager.query_transfer_task(
+        let snapshot = self.task_manager.query_transfer_task(
             &req.job_id,
             &req.task_id,
             req.run_id,
             req.attempt_id,
             &req.worker_session_id,
-        )?;
+        );
 
-        let response = match progress {
-            Some(progress) => QueryTransferTaskResponse {
-                found: true,
-                state: transfer_task_state_code(progress.state),
-                progress: TransferProgressProto {
-                    loaded_size: progress.loaded_size,
-                    total_size: progress.total_size,
-                    update_time: progress.update_time,
-                    message: progress.message,
-                },
-            },
+        let response = match snapshot {
+            Some((progress, result)) => {
+                let (result_inline, result_ref, result_size) =
+                    TransferTaskResult::into_wire_fields(result);
+                QueryTransferTaskResponse {
+                    found: true,
+                    state: transfer_task_state_code(progress.state),
+                    progress: TransferProgressProto {
+                        loaded_size: progress.loaded_size,
+                        total_size: progress.total_size,
+                        update_time: progress.update_time,
+                        message: progress.message,
+                        ..Default::default()
+                    },
+                    result_inline,
+                    result_ref,
+                    result_size,
+                }
+            }
+
             None => QueryTransferTaskResponse {
                 found: false,
                 state: TransferTaskStateProto::TransferTaskFailed.into(),
@@ -424,27 +453,53 @@ impl WorkerHandler {
                     total_size: 0,
                     update_time: 0,
                     message: String::new(),
+                    ..Default::default()
                 },
+                result_inline: None,
+                result_ref: None,
+                result_size: None,
             },
         };
         Ok(Builder::success(msg).proto_header(response).build())
     }
 }
 
-fn transfer_task_state_code(state: curvine_model::JobTaskState) -> i32 {
+fn submit_task_kind(
+    value: i32,
+    supported: &[TransferKind],
+) -> Result<TransferKind, SubmitTaskResponse> {
+    let kind = match TransferKindProto::from_i32(value) {
+        Some(TransferKindProto::TransferLoad) => Some(TransferKind::Load),
+        Some(TransferKindProto::TransferExport) => Some(TransferKind::Export),
+        Some(TransferKindProto::TransferResync) => Some(TransferKind::Resync),
+        _ => None,
+    };
+    kind.filter(|kind| supported.contains(kind))
+        .ok_or_else(|| SubmitTaskResponse {
+            task_id: String::new(), // The task payload was not decoded.
+            accepted: Some(false),
+            reject_reason: Some(format!("Unsupported task type: {value}")),
+            retryable: Some(true),
+            unsupported_kind: Some(true),
+        })
+}
+
+fn transfer_task_state_code(state: curvine_model::WorkerTaskState) -> i32 {
     match state {
-        curvine_model::JobTaskState::Pending | curvine_model::JobTaskState::UNKNOWN => {
+        curvine_model::WorkerTaskState::Pending | curvine_model::WorkerTaskState::UNKNOWN => {
             TransferTaskStateProto::TransferTaskPending.into()
         }
-        curvine_model::JobTaskState::Loading => TransferTaskStateProto::TransferTaskRunning.into(),
-        curvine_model::JobTaskState::Completed => {
+        curvine_model::WorkerTaskState::Loading => {
+            TransferTaskStateProto::TransferTaskRunning.into()
+        }
+        curvine_model::WorkerTaskState::Completed => {
             TransferTaskStateProto::TransferTaskCompleted.into()
         }
         // Job-level PartialSuccess has no task-level counterpart; report as failed.
-        curvine_model::JobTaskState::Failed | curvine_model::JobTaskState::PartialSuccess => {
+        curvine_model::WorkerTaskState::Failed | curvine_model::WorkerTaskState::PartialSuccess => {
             TransferTaskStateProto::TransferTaskFailed.into()
         }
-        curvine_model::JobTaskState::Canceled => {
+        curvine_model::WorkerTaskState::Canceled => {
             TransferTaskStateProto::TransferTaskCanceled.into()
         }
     }
@@ -452,14 +507,31 @@ fn transfer_task_state_code(state: curvine_model::JobTaskState) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{BlockWriteRequest, ConnectionPeer, WorkerHandler};
+    use super::{submit_task_kind, BlockWriteRequest, ConnectionPeer, WorkerHandler};
     use curvine_fs_api::RpcCode;
+    use curvine_model::TransferKind;
     use curvine_proto::{
         BlockReadRequest, BlocksBatchCommitRequest, BlocksBatchWriteRequest, ComponentInfoProto,
         DataHeaderProto, ExtendedBlockProto, FileTypeProto, FileWriteData, FilesBatchWriteRequest,
         QueryTransferTaskRequest, StorageTypeProto,
     };
     use curvine_rpc::message::{Builder, RequestStatus};
+
+    #[test]
+    fn unsupported_submit_task_kinds_are_rejected_for_redispatch() {
+        let supported = [TransferKind::Load];
+        assert_eq!(submit_task_kind(1, &supported).unwrap(), TransferKind::Load);
+        assert_eq!(
+            submit_task_kind(2, &[TransferKind::Export]).unwrap(),
+            TransferKind::Export
+        );
+        for value in [0, 2, 99] {
+            let rejection = submit_task_kind(value, &supported).unwrap_err();
+            assert_eq!(rejection.accepted, Some(false));
+            assert_eq!(rejection.retryable, Some(true));
+            assert_eq!(rejection.unsupported_kind, Some(true));
+        }
+    }
 
     fn sample_component_info() -> ComponentInfoProto {
         ComponentInfoProto {
@@ -951,11 +1023,16 @@ mod tests {
         Ok(service.get_message_handler(None))
     }
 
-    fn write_frame(block: &ExtendedBlock, status: RequestStatus, seq_id: i32) -> Message {
+    fn write_frame_with_req(
+        block: &ExtendedBlock,
+        status: RequestStatus,
+        req_id: i64,
+        seq_id: i32,
+    ) -> Message {
         Builder::new()
             .code(RpcCode::WriteBlock)
             .request(status)
-            .req_id(1)
+            .req_id(req_id)
             .seq_id(seq_id)
             .proto_header(BlockWriteRequest {
                 block: ProtoUtils::extend_block_to_pb(block.clone()),
@@ -969,6 +1046,10 @@ mod tests {
             })
             .data(DataSlice::Empty)
             .build()
+    }
+
+    fn write_frame(block: &ExtendedBlock, status: RequestStatus, seq_id: i32) -> Message {
+        write_frame_with_req(block, status, 1, seq_id)
     }
 
     fn has_handler(worker: &WorkerHandler) -> bool {
@@ -1037,6 +1118,36 @@ mod tests {
         assert!(
             !has_handler(&worker),
             "a successful Complete must retire the handler"
+        );
+        Ok(())
+    }
+
+    /// A non-Open frame with a different req_id must drop the active handler
+    /// (releasing its lease) and return an error, rather than letting another
+    /// session touch or leave behind the previous session's handler.
+    #[test]
+    fn non_open_frame_with_mismatched_req_id_drops_handler_and_errors() -> FsResult<()> {
+        let worker = worker_handler("mismatched-req-id-drops-handler")?;
+        let block = ExtendedBlock::new(73, 1024, StorageType::Disk, FileType::File);
+
+        send(
+            &worker,
+            &write_frame_with_req(&block, RequestStatus::Open, 10, 1),
+        )?;
+        assert!(has_handler(&worker));
+
+        let err = send(
+            &worker,
+            &write_frame_with_req(&block, RequestStatus::Running, 99, 2),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("Session req_id mismatch"),
+            "expected session req_id mismatch error, got: {err}"
+        );
+        assert!(
+            !has_handler(&worker),
+            "mismatched non-Open frame must drop the active handler"
         );
         Ok(())
     }

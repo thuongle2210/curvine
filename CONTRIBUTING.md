@@ -60,7 +60,7 @@ We use GitHub issues for bug reports and feature requests. When reporting an iss
 ### Prerequisites
 - Rust 1.86+ 
 - Node.js 22.13+ and npm 9+ (for the Web UI)
-- Maven 3.8+ and JDK 1.8+ (for the Java SDK)
+- Maven 3.9+ and JDK 1.8+ (for the Java SDK)
 - Protobuf 3.x
 - LLVM 12+ 
 - FUSE libfuse2 or libfuse3 development packages
@@ -315,6 +315,6 @@ We appreciate all contributions, big and small. Thank you for helping make Curvi
 
 For more detailed information about specific areas of contribution, see:
 - [Development Guide](https://curvineio.github.io/docs/Contribute/development-guide)
-- [Architecture Guide](https://curvineio.github.io/docs/Architecture/instrodction)
+- [Architecture Guide](https://curvineio.github.io/docs/Architecture/introduction)
 - [Testing Guide](https://curvineio.github.io/docs/Contribute/benchmark-guide)
 - [Deployment Guide](https://curvineio.github.io/docs/Deploy/quick-start)

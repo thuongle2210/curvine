@@ -117,7 +117,7 @@ pub trait ListObjectHandler: Send + Sync {
         &self,
         opt: &ListObjectOption,
         bucket: &str,
-    ) -> impl std::future::Future<Output = Result<super::listing::ListObjectPage, String>> + Send;
+    ) -> impl std::future::Future<Output = Result<crate::s3::listing::ListObjectPage, String>> + Send;
 }
 
 pub use crate::s3::dto::{DeleteMarker, ListObjectVersionsResult, ObjectVersion};
@@ -430,12 +430,15 @@ where
             let encoded_string = |value: String| if is_url { encode(&value) } else { value };
             let mut contents = ans.contents;
             let mut common_prefixes = ans.common_prefixes;
-            // `fetch-owner=true` must report an owner per key; the flag was
-            // parsed and then ignored, so the element was always missing.
-            if v2 && opt.fetch_owner == Some(true) {
-                let owner = Owner::default();
+            // ListObjectsV1 always carries an owner per key; ListObjectsV2
+            // carries one only when the client opts in with fetch-owner=true.
+            // The backend populates one for every key either way, so the
+            // absence has to be explicit here: quick-xml serializes a bare
+            // `Option` as an empty element, which SDKs parse as a present
+            // but incomplete owner.
+            if v2 && opt.fetch_owner != Some(true) {
                 for item in &mut contents {
-                    item.owner = Some(owner.clone());
+                    item.owner = None;
                 }
             }
             if is_url {
@@ -1301,14 +1304,10 @@ pub(crate) async fn handle_upload_part_with_streaming<
         }
     };
 
-    let part_number = match part_number.as_str().parse::<u32>() {
+    let part_number = match parse_part_number(&part_number) {
         Ok(num) => num,
-        Err(_) => {
-            send_error(
-                resp,
-                "InvalidArgument: partNumber must be a positive integer",
-            )
-            .await;
+        Err(err) => {
+            send_error(resp, err).await;
             return;
         }
     };
@@ -1492,6 +1491,21 @@ fn multipart_part_length<H: crate::auth::sig_v4::VHeader>(
         .parse::<usize>()
         .map_err(|_| "InvalidArgument: content-length must be a valid integer")?;
     validate_part_length(length)
+}
+
+/// Highest part number S3 accepts; parts are numbered from 1.
+const MAX_PART_NUMBER: u32 = 10_000;
+
+/// The `partNumber` of UploadPart and UploadPartCopy. S3 numbers parts 1 to
+/// 10000 and answers anything else with `InvalidArgument`. Temp storage lists
+/// only part files in that range, so a part 0 or 10001 that UploadPart
+/// accepted was staged and acknowledged but never listed.
+pub(crate) fn parse_part_number(value: &str) -> Result<u32, &'static str> {
+    value
+        .parse::<u32>()
+        .ok()
+        .filter(|n| (1..=MAX_PART_NUMBER).contains(n))
+        .ok_or("InvalidArgument: partNumber must be an integer from 1 to 10000")
 }
 
 fn validate_part_length(length: usize) -> Result<usize, &'static str> {
@@ -2662,6 +2676,20 @@ mod tests {
         assert!(matches!(chunk_upload(&headers, None, None), Ok(None)));
     }
 
+    /// UploadPart and UploadPartCopy share this check: part 0 and parts above
+    /// 10000 are rejected before anything is staged.
+    #[test]
+    fn part_numbers_outside_1_to_10000_are_invalid() {
+        for (text, n) in [("1", 1), ("42", 42), ("10000", 10_000)] {
+            assert_eq!(parse_part_number(text), Ok(n));
+        }
+        for bad in ["0", "10001", "4294967296", "-1", "", "1.5", "abc"] {
+            let err = parse_part_number(bad).unwrap_err();
+            assert!(err.starts_with("InvalidArgument:"), "{bad}: {err}");
+            assert_eq!(status_for_error(err), 400, "{bad}");
+        }
+    }
+
     /// Complete reports protocol conditions as text; without these mappings an
     /// invalid part list answered 500 and SDKs retried it forever.
     #[test]
@@ -2768,6 +2796,83 @@ mod tests {
         String::from_utf8(bytes.to_vec()).unwrap()
     }
 
+    struct OwnedKey;
+
+    impl ListObjectHandler for OwnedKey {
+        async fn handle(
+            &self,
+            _opt: &ListObjectOption,
+            _bucket: &str,
+        ) -> Result<crate::s3::listing::ListObjectPage, String> {
+            // The backend populates an owner for every key regardless of the
+            // API version; dropping it for V2 is the HTTP layer's job.
+            Ok(crate::s3::listing::ListObjectPage {
+                contents: vec![ListObjectContent {
+                    key: "file".to_string(),
+                    last_modified: None,
+                    etag: Some("\"e\"".to_string()),
+                    size: 1,
+                    storage_class: None,
+                    owner: Some(Owner {
+                        id: "id".to_string(),
+                        display_name: "name".to_string(),
+                    }),
+                }],
+                common_prefixes: Vec::new(),
+                is_truncated: false,
+                next_continuation_token: None,
+                next_marker: None,
+            })
+        }
+    }
+
+    async fn list_xml(query: &str, v2: bool) -> String {
+        let suffix = if query.is_empty() {
+            String::new()
+        } else {
+            format!("&{query}")
+        };
+        let uri = if v2 {
+            format!("/bucket?list-type=2{suffix}")
+        } else {
+            format!("/bucket?{query}")
+        };
+        let req = crate::http::axum::Request::from(
+            axum::http::Request::builder()
+                .uri(uri)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        );
+        let mut resp = crate::http::axum::Response::default();
+        if v2 {
+            handle_get_list_object(req, &mut resp, &OwnedKey).await;
+        } else {
+            handle_get_list_object_v1(req, &mut resp, &OwnedKey).await;
+        }
+        let response: axum::response::Response = resp.into();
+        assert_eq!(response.status(), 200);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    /// ListObjectsV2 reports an owner per key only when the client opts in
+    /// with fetch-owner=true; ListObjectsV1 always carries one.
+    #[tokio::test]
+    async fn v2_owner_follows_the_fetch_owner_flag_and_v1_always_reports_one() {
+        for query in ["", "fetch-owner=false"] {
+            let xml = list_xml(query, true).await;
+            assert!(!xml.contains("Owner"), "query={query}: {xml}");
+        }
+        let xml = list_xml("fetch-owner=true", true).await;
+        assert!(xml.contains("<Owner>"), "{xml}");
+        assert!(xml.contains("<ID>id</ID>"), "{xml}");
+
+        let xml = list_xml("", false).await;
+        assert!(xml.contains("<Owner>"), "{xml}");
+    }
+
     /// A key the handler could not delete is still stored. Listing it under
     /// `Deleted` told the client it was gone.
     #[tokio::test]
@@ -2832,7 +2937,7 @@ mod tests {
             "abc.",
             "a..b",
             "Abc",
-            "192.168.1.1",
+            "192.0.2.1",
             "xn--bucket",
         ] {
             assert!(validate_bucket_name(bad).is_err(), "{bad} must be rejected");

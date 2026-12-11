@@ -15,6 +15,7 @@
 use crate::proto::*;
 use crate::state::*;
 use crate::worker_info::TransferWorkerCapabilities;
+use crate::TransferKind;
 use curvine_core_error::{try_err, CommonResult};
 use curvine_sys::version::ComponentVersion;
 use prost::bytes::BytesMut;
@@ -420,6 +421,53 @@ impl ProtoUtils {
         pb
     }
 
+    /// Decode capabilities for both leader heartbeats and follower mirrors.
+    pub fn transfer_capabilities_from_heartbeat(
+        heartbeat: &WorkerHeartbeatRequest,
+    ) -> TransferWorkerCapabilities {
+        let task_submit = heartbeat.transfer_task_submit.unwrap_or(false);
+        TransferWorkerCapabilities {
+            task_submit,
+            report_target: heartbeat.transfer_report_target.unwrap_or(false),
+            query_task: heartbeat.transfer_query_task.unwrap_or(false),
+            attempt_safe_output: heartbeat.transfer_attempt_safe_output.unwrap_or(false),
+            source_read_plan: heartbeat.transfer_source_read_plan.unwrap_or(false),
+            task_result: heartbeat.transfer_task_result.unwrap_or(false),
+            task_types: Self::transfer_task_types_from_pb(
+                task_submit,
+                &heartbeat.transfer_task_types,
+                heartbeat.transfer_task_types_explicit.unwrap_or(false),
+            ),
+        }
+    }
+
+    fn transfer_task_types_from_pb(
+        task_submit: bool,
+        codes: &[i32],
+        explicit: bool,
+    ) -> Vec<TransferKind> {
+        if !task_submit {
+            return Vec::new();
+        }
+        if codes.is_empty() && !explicit {
+            return vec![TransferKind::Load, TransferKind::Export];
+        }
+
+        // The model's primitive conversion defaults unknown codes to Load.
+        // Check the wire enum first so that unknown values never grant a capability.
+        let mut types: Vec<_> = codes
+            .iter()
+            .filter_map(|&code| match TransferKindProto::from_i32(code)? {
+                TransferKindProto::TransferLoad => Some(TransferKind::Load),
+                TransferKindProto::TransferExport => Some(TransferKind::Export),
+                TransferKindProto::TransferResync => Some(TransferKind::Resync),
+            })
+            .collect();
+        types.sort_unstable_by_key(|kind| i32::from(*kind));
+        types.dedup();
+        types
+    }
+
     pub fn worker_info_to_pb(src: WorkerInfo) -> WorkerInfoProto {
         let mut pb = WorkerInfoProto {
             address: ProtoUtils::worker_address_to_pb(&src.address),
@@ -436,6 +484,14 @@ impl ProtoUtils {
             transfer_query_task: Some(src.transfer_capabilities.query_task),
             transfer_attempt_safe_output: Some(src.transfer_capabilities.attempt_safe_output),
             transfer_source_read_plan: Some(src.transfer_capabilities.source_read_plan),
+            transfer_task_types_explicit: Some(true),
+            transfer_task_result: Some(src.transfer_capabilities.task_result),
+            transfer_task_types: src
+                .transfer_capabilities
+                .task_types
+                .into_iter()
+                .map(i32::from)
+                .collect(),
             software_version: Some(src.software_version),
             startup_time_ms: Some(src.startup_time_ms),
             component_info: src.component_info,
@@ -541,6 +597,12 @@ impl ProtoUtils {
                     query_task: info.transfer_query_task.unwrap_or(false),
                     attempt_safe_output: info.transfer_attempt_safe_output.unwrap_or(false),
                     source_read_plan: info.transfer_source_read_plan.unwrap_or(false),
+                    task_result: info.transfer_task_result.unwrap_or(false),
+                    task_types: Self::transfer_task_types_from_pb(
+                        info.transfer_task_submit.unwrap_or(false),
+                        &info.transfer_task_types,
+                        info.transfer_task_types_explicit.unwrap_or(false),
+                    ),
                 },
                 software_version: info.software_version.unwrap_or_default(),
                 startup_time_ms: info.startup_time_ms.unwrap_or_default(),
@@ -660,6 +722,8 @@ impl ProtoUtils {
             group: opts.group,
             sync_ufs_meta: opts.sync_ufs_meta,
             ufs_len: opts.ufs_len,
+            expected_ufs_mtime: opts.expected_ufs_mtime,
+            expected_len: opts.expected_len,
         }
     }
 
@@ -667,7 +731,9 @@ impl ProtoUtils {
         CreateFileOpts {
             create_parent: opts.create_parent,
             file_type: FileType::from(opts.file_type),
-            replicas: opts.replicas as u16,
+            // Saturate instead of wrapping: `as u16` turns 65537 into a valid
+            // 1 replica, while a clamped value stays out of range and is rejected.
+            replicas: opts.replicas.clamp(0, u16::MAX as i32) as u16,
             block_size: opts.block_size,
             x_attr: opts.x_attr,
             storage_policy: ProtoUtils::storage_policy_from_pb(opts.storage_policy),
@@ -677,6 +743,8 @@ impl ProtoUtils {
             group: opts.group,
             sync_ufs_meta: opts.sync_ufs_meta,
             ufs_len: opts.ufs_len,
+            expected_ufs_mtime: opts.expected_ufs_mtime,
+            expected_len: opts.expected_len,
         }
     }
 
@@ -733,6 +801,8 @@ impl ProtoUtils {
             auto_cache: Some(info.auto_cache),
             access_mode: Some(info.access_mode.into()),
             write_cache: Some(info.write_cache),
+            bind_of: info.bind_of,
+            bind_sub_path: info.bind_sub_path,
         }
     }
 
@@ -753,6 +823,8 @@ impl ProtoUtils {
             auto_cache: info.auto_cache.unwrap_or(true),
             access_mode: info.access_mode.map(AccessMode::from).unwrap_or_default(),
             write_cache: info.write_cache.unwrap_or(false),
+            bind_of: info.bind_of,
+            bind_sub_path: info.bind_sub_path,
         }
     }
 
@@ -772,6 +844,7 @@ impl ProtoUtils {
             auto_cache: opts.auto_cache,
             access_mode: opts.access_mode.map(|v| v.into()),
             write_cache: opts.write_cache,
+            write_type_explicit: Some(opts.write_type_explicit),
         }
     }
 
@@ -791,26 +864,7 @@ impl ProtoUtils {
             auto_cache: opts.auto_cache,
             access_mode: opts.access_mode.map(AccessMode::from),
             write_cache: opts.write_cache,
-        }
-    }
-
-    pub fn work_progress_to_pb(report: JobTaskProgress) -> JobTaskProgressProto {
-        JobTaskProgressProto {
-            loaded_size: report.loaded_size,
-            total_size: report.total_size,
-            update_time: report.update_time,
-            state: report.state as i8 as i32,
-            message: report.message,
-        }
-    }
-
-    pub fn work_progress_from_pb(report: JobTaskProgressProto) -> JobTaskProgress {
-        JobTaskProgress {
-            loaded_size: report.loaded_size,
-            total_size: report.total_size,
-            update_time: report.update_time,
-            state: JobTaskState::from(report.state as i8),
-            message: report.message,
+            write_type_explicit: opts.write_type_explicit.unwrap_or(false),
         }
     }
 
@@ -947,14 +1001,135 @@ impl ProtoUtils {
 
 #[cfg(test)]
 mod tests {
-    use crate::proto::CompatibilityModeProto;
+    use crate::proto::{CompatibilityModeProto, WorkerHeartbeatRequest, WorkerInfoProto};
     use crate::state::{
         AccessMode, FileStatus, MountInfo, MountOptions, RestoreTrashResult, StorageInfo,
         TrashEntry, INTERNAL_CTIME_XATTR,
     };
     use crate::utils::ProtoUtils;
+    use crate::{TransferKind, TransferWorkerCapabilities, WorkerInfo};
     use curvine_sys::version::ComponentVersion;
+    use prost::Message;
     use std::collections::HashMap;
+
+    #[test]
+    fn legacy_heartbeat_maps_to_load_and_export() {
+        let heartbeat = WorkerHeartbeatRequest {
+            transfer_task_submit: Some(true),
+            ..Default::default()
+        };
+        let capabilities = ProtoUtils::transfer_capabilities_from_heartbeat(&heartbeat);
+        assert_eq!(
+            capabilities.task_types,
+            vec![TransferKind::Load, TransferKind::Export]
+        );
+    }
+
+    #[test]
+    fn heartbeat_with_types_roundtrip() {
+        let heartbeat = WorkerHeartbeatRequest {
+            transfer_task_submit: Some(true),
+            transfer_task_types: vec![TransferKind::Export as i32, TransferKind::Load as i32],
+            ..Default::default()
+        };
+        let encoded = heartbeat.encode_to_vec();
+        let decoded = WorkerHeartbeatRequest::decode(encoded.as_slice()).unwrap();
+        let capabilities = ProtoUtils::transfer_capabilities_from_heartbeat(&decoded);
+        assert_eq!(
+            capabilities.task_types,
+            vec![TransferKind::Load, TransferKind::Export]
+        );
+    }
+
+    #[test]
+    fn unknown_type_values_are_ignored() {
+        let heartbeat = WorkerHeartbeatRequest {
+            transfer_task_submit: Some(true),
+            transfer_task_types: vec![999, TransferKind::Export as i32, -17],
+            ..Default::default()
+        };
+        let capabilities = ProtoUtils::transfer_capabilities_from_heartbeat(&heartbeat);
+        assert_eq!(capabilities.task_types, vec![TransferKind::Export]);
+    }
+
+    #[test]
+    fn unknown_only_and_explicit_empty_capabilities_survive_snapshot_roundtrip() {
+        for (codes, explicit) in [(vec![777], None), (vec![], Some(true))] {
+            let heartbeat = WorkerHeartbeatRequest {
+                transfer_task_submit: Some(true),
+                transfer_task_types: codes,
+                transfer_task_types_explicit: explicit,
+                ..Default::default()
+            };
+            let worker = WorkerInfo {
+                transfer_capabilities: ProtoUtils::transfer_capabilities_from_heartbeat(&heartbeat),
+                ..Default::default()
+            };
+            assert!(worker.transfer_capabilities.task_types.is_empty());
+            let pb = ProtoUtils::worker_info_to_pb(worker);
+            let encoded = pb.encode_to_vec();
+            let decoded = WorkerInfoProto::decode(encoded.as_slice()).unwrap();
+            let workers = ProtoUtils::worker_info_from_pb(vec![decoded]);
+            assert!(workers[0].transfer_capabilities.task_types.is_empty());
+        }
+    }
+
+    #[test]
+    fn disabled_task_submission_has_no_task_types() {
+        let heartbeat = WorkerHeartbeatRequest {
+            transfer_task_submit: Some(false),
+            transfer_task_types: vec![TransferKind::Load as i32],
+            ..Default::default()
+        };
+        let capabilities = ProtoUtils::transfer_capabilities_from_heartbeat(&heartbeat);
+        assert!(capabilities.task_types.is_empty());
+    }
+
+    #[test]
+    fn transfer_result_capability_roundtrips_and_defaults_to_false() {
+        let mut heartbeat = WorkerHeartbeatRequest {
+            transfer_task_submit: Some(true),
+            transfer_report_target: Some(true),
+            transfer_query_task: Some(true),
+            transfer_attempt_safe_output: Some(true),
+            transfer_source_read_plan: Some(true),
+            ..Default::default()
+        };
+        for capability in [None, Some(false), Some(true)] {
+            heartbeat.transfer_task_result = capability;
+            let decoded =
+                WorkerHeartbeatRequest::decode(heartbeat.encode_to_vec().as_slice()).unwrap();
+            let mut worker = crate::WorkerInfo::new(crate::WorkerAddress::default(), 1);
+            worker.transfer_capabilities =
+                ProtoUtils::transfer_capabilities_from_heartbeat(&decoded);
+            let mut proto = ProtoUtils::worker_info_to_pb(worker);
+            assert_eq!(
+                proto.transfer_task_result,
+                Some(capability.unwrap_or(false))
+            );
+            // Simulate a pre-T12 master omitting the new field.
+            if capability.is_none() {
+                proto.transfer_task_result = None;
+            }
+            let decoded = ProtoUtils::worker_info_from_pb(vec![proto]);
+            let capabilities = &decoded[0].transfer_capabilities;
+            assert!(capabilities.supports_transfer());
+            assert_eq!(capabilities.task_result, capability.unwrap_or(false));
+        }
+    }
+
+    #[test]
+    fn worker_info_task_types_roundtrip() {
+        let mut worker = crate::WorkerInfo::new(crate::WorkerAddress::default(), 1);
+        worker.transfer_capabilities =
+            TransferWorkerCapabilities::with_task_types(vec![TransferKind::Load]);
+        let proto = ProtoUtils::worker_info_to_pb(worker);
+        let decoded = ProtoUtils::worker_info_from_pb(vec![proto]);
+        assert_eq!(
+            decoded[0].transfer_capabilities.task_types,
+            vec![TransferKind::Load]
+        );
+    }
 
     #[test]
     fn storage_info_failed_round_trip() {
@@ -993,6 +1168,25 @@ mod tests {
         assert!(!round_trip.auto_cache);
         assert_eq!(round_trip.access_mode, AccessMode::ReadWrite);
         assert!(round_trip.write_cache);
+    }
+
+    #[test]
+    fn test_mount_info_proto_carries_bind_sub_path() {
+        let info = MountInfo {
+            cv_path: "/view".to_string(),
+            ufs_path: "s3://bucket/root/ds".to_string(),
+            mount_id: 9,
+            bind_of: Some(7),
+            bind_sub_path: Some("ds".to_string()),
+            ..Default::default()
+        };
+
+        let pb = ProtoUtils::mount_info_to_pb(info);
+        assert_eq!(pb.bind_of, Some(7));
+        assert_eq!(pb.bind_sub_path.as_deref(), Some("ds"));
+        let round_trip = ProtoUtils::mount_info_from_pb(pb);
+        assert_eq!(round_trip.bind_of, Some(7));
+        assert_eq!(round_trip.bind_sub_path.as_deref(), Some("ds"));
     }
 
     #[test]
@@ -1197,5 +1391,42 @@ mod tests {
         assert!(pb.min_worker_version.is_none());
         assert!(pb.min_client_version.is_none());
         assert!(pb.blocked_versions.is_empty());
+    }
+
+    /// Quarantined round-trips; unknown values (older masters) decode as Writing.
+    #[test]
+    fn block_report_quarantined_status_round_trip_and_legacy_default() {
+        use crate::proto::{BlockReportInfoProto, BlockReportListRequest, BlockReportStatusProto};
+        use crate::{BlockReportStatus, StorageType};
+
+        let info = |status: i32| BlockReportInfoProto {
+            id: 7,
+            status,
+            block_size: 4096,
+            storage_type: StorageType::SpdkDisk.into(),
+            corrupted: None,
+        };
+        let list = |status: i32| BlockReportListRequest {
+            cluster_id: "c".into(),
+            worker_id: 1,
+            full_report: false,
+            total_len: 0,
+            blocks: vec![info(status)],
+            report_id: None,
+            batch_index: None,
+            worker_session_id: None,
+        };
+
+        let quarantined =
+            ProtoUtils::block_report_list_from_pb(list(BlockReportStatusProto::Quarantined as i32));
+        assert_eq!(quarantined.blocks[0].status, BlockReportStatus::Quarantined);
+        assert_eq!(
+            i32::from(BlockReportStatus::Quarantined),
+            BlockReportStatusProto::Quarantined as i32
+        );
+
+        // num_enum default: unknown values decode as Writing.
+        let legacy = ProtoUtils::block_report_list_from_pb(list(99));
+        assert_eq!(legacy.blocks[0].status, BlockReportStatus::Writing);
     }
 }

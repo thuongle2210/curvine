@@ -17,6 +17,7 @@ use crate::master::meta::inode::inodes_children::InodeChildren;
 use crate::master::meta::inode::{
     ChildrenIter, Inode, InodeFile, InodePtr, InodeView, EMPTY_PARENT_ID,
 };
+use curvine_codec::{CodecResult, Decode, Encode, Reader, Writer};
 use curvine_core_error::CommonResult;
 use curvine_model::{ListOptions, MkdirOpts, StoragePolicy, INTERNAL_CTIME_XATTR};
 use glob::Pattern;
@@ -58,7 +59,7 @@ impl InodeDir {
             nlink: *nlink,
             storage_policy: storage_policy.clone(),
             features: features.clone(),
-            children: InodeChildren::new_map(),
+            children: InodeChildren::new(),
         }
     }
 
@@ -70,6 +71,18 @@ impl InodeDir {
         self.children = detached.children;
     }
 
+    /// Installs the children a restore read for this empty directory, sorted by
+    /// name; see [`InodeChildren::from_sorted`]. Returns the child directories.
+    pub(crate) fn set_sorted_children(&mut self, mut children: Vec<InodeView>) -> Vec<InodePtr> {
+        debug_assert_eq!(self.children_len(), 0);
+        for child in &mut children {
+            child.set_parent_id(self.id);
+        }
+        let (children, dirs) = InodeChildren::from_sorted(children);
+        self.children = children;
+        dirs
+    }
+
     pub fn new(id: i64, time: i64) -> Self {
         Self {
             id,
@@ -79,7 +92,7 @@ impl InodeDir {
             nlink: 2,
             storage_policy: Default::default(),
             features: Default::default(),
-            children: InodeChildren::new_map(),
+            children: InodeChildren::new(),
         }
     }
 
@@ -99,7 +112,7 @@ impl InodeDir {
                 },
                 x_attr: opts.x_attr,
             },
-            children: InodeChildren::new_map(),
+            children: InodeChildren::new(),
         }
     }
 
@@ -118,10 +131,7 @@ impl InodeDir {
         self.children.get_child_ptr(name)
     }
 
-    pub fn get_child_ptr_by_glob_pattern(
-        &mut self,
-        glob_pattern: &Pattern,
-    ) -> Option<Vec<InodePtr>> {
+    pub fn get_child_ptr_by_glob_pattern(&mut self, glob_pattern: &Pattern) -> Vec<InodePtr> {
         self.children.get_child_ptr_by_glob_pattern(glob_pattern)
     }
 
@@ -157,7 +167,7 @@ impl InodeDir {
         self.children.iter()
     }
 
-    pub fn list_options(&self, options: &ListOptions) -> Vec<&InodeView> {
+    pub fn list_options(&self, options: &ListOptions) -> (Vec<&InodeView>, bool) {
         self.children.list_options(options)
     }
 
@@ -216,5 +226,89 @@ impl Inode for InodeDir {
 impl PartialEq for InodeDir {
     fn eq(&self, other: &Self) -> bool {
         self.id == other.id
+    }
+}
+
+impl Encode for InodeDir {
+    #[inline(always)]
+    fn encode(&self, writer: &mut Writer) -> CodecResult<()> {
+        writer.put_i64(self.id)?;
+        writer.put_i64(self.parent_id)?;
+        writer.put_i64(self.mtime)?;
+        writer.put_i64(self.atime)?;
+        writer.put_u32(self.nlink)?;
+        self.storage_policy.encode(writer)?;
+        self.features.encode(writer)
+    }
+}
+
+impl Decode for InodeDir {
+    #[inline(always)]
+    fn decode(reader: &mut Reader<'_>) -> CodecResult<Self> {
+        Ok(Self {
+            id: reader.get_i64()?,
+            parent_id: reader.get_i64()?,
+            mtime: reader.get_i64()?,
+            atime: reader.get_i64()?,
+            nlink: reader.get_u32()?,
+            storage_policy: StoragePolicy::decode(reader)?,
+            features: DirFeature::decode(reader)?,
+            // Children are persisted as edges, not inside the inode record.
+            children: InodeChildren::new(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use curvine_model::{StorageState, StorageType, TtlAction};
+    use std::collections::HashMap;
+
+    #[test]
+    fn inode_dir_round_trips_all_fields() {
+        let dir = InodeDir {
+            id: 101,
+            parent_id: 7,
+            mtime: 1_000,
+            atime: 2_000,
+            nlink: 3,
+            storage_policy: StoragePolicy {
+                storage_type: StorageType::Disk,
+                ttl_ms: 60_000,
+                ttl_action: TtlAction::Delete,
+                ufs_mtime: 1_234,
+                state: StorageState::Cv,
+            },
+            features: DirFeature {
+                x_attr: HashMap::from([("user.k".to_string(), vec![1u8, 2, 3])]),
+                acl: AclFeature {
+                    owner: "owner".to_string(),
+                    group: "group".to_string(),
+                    mode: 0o755,
+                },
+            },
+            children: InodeChildren::new(),
+        };
+
+        let mut writer = Writer::new(1).unwrap();
+        dir.encode(&mut writer).unwrap();
+        let bytes = writer.into_inner();
+        let mut reader = Reader::new(&bytes, 1).unwrap();
+        let decoded = InodeDir::decode(&mut reader).unwrap();
+        assert!(reader.is_empty());
+
+        assert_eq!(decoded.id, dir.id);
+        assert_eq!(decoded.parent_id, dir.parent_id);
+        assert_eq!(decoded.mtime, dir.mtime);
+        assert_eq!(decoded.atime, dir.atime);
+        assert_eq!(decoded.nlink, dir.nlink);
+        assert_eq!(decoded.storage_policy, dir.storage_policy);
+        assert_eq!(decoded.features.x_attr, dir.features.x_attr);
+        assert_eq!(decoded.features.acl.owner, dir.features.acl.owner);
+        assert_eq!(decoded.features.acl.group, dir.features.acl.group);
+        assert_eq!(decoded.features.acl.mode, dir.features.acl.mode);
+        // Children are stored as edges outside the inode record, never encoded.
+        assert_eq!(decoded.children_len(), 0);
     }
 }

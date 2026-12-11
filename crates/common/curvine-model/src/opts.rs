@@ -34,6 +34,11 @@ pub struct CreateFileOpts {
     pub group: String,
     pub sync_ufs_meta: bool,
     pub ufs_len: i64,
+    /// Mount resync CAS: refuse the overwrite unless the inode still carries
+    /// this UFS mtime. `None` skips the check (normal writes never set it).
+    pub expected_ufs_mtime: Option<i64>,
+    /// Mount resync CAS on the Curvine length.
+    pub expected_len: Option<i64>,
 }
 
 impl CreateFileOpts {
@@ -51,14 +56,30 @@ impl CreateFileOpts {
             group: "".to_string(),
             sync_ufs_meta: false,
             ufs_len: 0,
+            expected_ufs_mtime: None,
+            expected_len: None,
         }
     }
 
     pub fn dir_opts(&self) -> MkdirOpts {
+        // Auto-created parent directories inherit a Delete-action storage policy
+        // so that a TTL stamped on the file (e.g. from a mount via a load job)
+        // also applies to the implicitly created directory chain. Without this,
+        // expired files are cleaned but their directories stay forever.
+        //
+        // Only Delete is inherited. A directory with a Free TTL would free the
+        // blocks of still-live children recursively on expiry, and freed inodes
+        // stay in the namespace, so such directories can never become empty and
+        // be cleaned anyway. Other actions keep the default policy.
+        let storage_policy = if matches!(self.storage_policy.ttl_action, TtlAction::Delete) {
+            self.storage_policy.clone()
+        } else {
+            StoragePolicy::default()
+        };
         MkdirOpts {
             create_parent: self.create_parent,
             x_attr: HashMap::default(),
-            storage_policy: StoragePolicy::default(),
+            storage_policy,
             mode: self.mode,
             owner: self.owner.clone(),
             group: self.group.clone(),
@@ -80,6 +101,8 @@ pub struct CreateFileOptsBuilder {
     pub group: String,
     sync_ufs_meta: bool,
     ufs_len: i64,
+    expected_ufs_mtime: Option<i64>,
+    expected_len: Option<i64>,
 }
 
 impl Default for CreateFileOptsBuilder {
@@ -103,6 +126,8 @@ impl CreateFileOptsBuilder {
             group: "".to_string(),
             sync_ufs_meta: false,
             ufs_len: 0,
+            expected_ufs_mtime: None,
+            expected_len: None,
         }
     }
 
@@ -125,6 +150,8 @@ impl CreateFileOptsBuilder {
             group: "".to_string(),
             sync_ufs_meta: false,
             ufs_len: 0,
+            expected_ufs_mtime: None,
+            expected_len: None,
         }
     }
 
@@ -217,6 +244,8 @@ impl CreateFileOptsBuilder {
             group: self.group,
             sync_ufs_meta: self.sync_ufs_meta,
             ufs_len: self.ufs_len,
+            expected_ufs_mtime: self.expected_ufs_mtime,
+            expected_len: self.expected_len,
         }
     }
 }
@@ -552,7 +581,7 @@ impl fmt::Display for ListOptions {
 
 #[cfg(test)]
 mod tests {
-    use super::{CreateFileOpts, CreateFileOptsBuilder, MkdirOptsBuilder};
+    use super::{CreateFileOpts, CreateFileOptsBuilder, MkdirOptsBuilder, TtlAction};
     use curvine_sys as sys;
 
     fn unmapped_id() -> u32 {
@@ -601,5 +630,38 @@ mod tests {
             assert_eq!(opts.group, group);
             assert_eq!(opts.mode, 0o640);
         }
+    }
+
+    #[test]
+    fn dir_opts_inherits_only_delete_storage_policy() {
+        // Delete actions are inherited so the TTL executor can clean the
+        // auto-created directory chain once the loaded files expire.
+        let opts = CreateFileOptsBuilder::new()
+            .create_parent(true)
+            .ttl_ms(3_600_000)
+            .ttl_action(TtlAction::Delete)
+            .build();
+        let dir = opts.dir_opts();
+        assert_eq!(dir.storage_policy.ttl_ms, 3_600_000);
+        assert_eq!(dir.storage_policy.ttl_action, TtlAction::Delete);
+        assert!(dir.create_parent);
+
+        // Free is not inherited: a Free-TTL directory would recursively free
+        // still-live children on expiry, and freed inodes keep the directory
+        // non-empty forever, so there is nothing to clean.
+        let opts = CreateFileOptsBuilder::new()
+            .create_parent(true)
+            .ttl_ms(3_600_000)
+            .ttl_action(TtlAction::Free)
+            .build();
+        let dir = opts.dir_opts();
+        assert_eq!(dir.storage_policy.ttl_ms, 0);
+        assert_eq!(dir.storage_policy.ttl_action, TtlAction::None);
+
+        // No TTL on the file, no inheritance.
+        let opts = CreateFileOptsBuilder::new().create_parent(true).build();
+        let dir = opts.dir_opts();
+        assert_eq!(dir.storage_policy.ttl_ms, 0);
+        assert_eq!(dir.storage_policy.ttl_action, TtlAction::None);
     }
 }

@@ -18,9 +18,7 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"strings"
-	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
@@ -47,6 +45,9 @@ type nodeService struct {
 	fuseManager *FuseManager
 	mountState  *MountState
 	k8sClient   *K8sClient
+	// Recovery seams; nil means the package implementations.
+	mountedInTable func(string) (bool, error)
+	lazyUnmount    func(string) error
 }
 
 var _ csi.NodeServer = &nodeService{}
@@ -66,6 +67,14 @@ func newNodeService(nodeID string) (*nodeService, error) {
 	mountState, err := NewMountState(k8sClient)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create mount state: %v", err)
+	}
+
+	// Embedded mode runs the FUSE daemon inside this container, so every PID
+	// a previous plugin persisted is meaningless here (and may name an
+	// unrelated process after PID reuse). Zeroing them routes publish through
+	// staging, which restages a mount whose daemon is gone.
+	if err := mountState.InvalidateFusePIDs(); err != nil {
+		klog.Warningf("Failed to persist invalidated FUSE PIDs: %v", err)
 	}
 
 	// Initialize FUSE manager
@@ -311,6 +320,13 @@ func (n *nodeService) NodePublishVolume(ctx context.Context, request *csi.NodePu
 		klog.Errorf("RequestID: %s, curvine-path not found in volume context or publish context", requestID)
 		return nil, status.Error(codes.InvalidArgument, "curvine-path parameter is required")
 	}
+	// Static PVs bypass StorageClass parameter validation, so the node plugin
+	// must validate the path itself before any host path is derived from it.
+	curvinePath, err := NormalizeCurvinePath(curvinePath)
+	if err != nil {
+		klog.Errorf("RequestID: %s, Invalid curvine-path: %v", requestID, err)
+		return nil, status.Errorf(codes.InvalidArgument, "invalid curvine-path: %v", err)
+	}
 
 	// Get fs-path from VolumeContext or PublishContext (used for mnt-path generation)
 	// If not specified, default to root path "/"
@@ -320,6 +336,11 @@ func (n *nodeService) NodePublishVolume(ctx context.Context, request *csi.NodePu
 	}
 	if fsPath == "" {
 		fsPath = "/"
+	}
+	fsPath, err = NormalizeCurvinePath(fsPath)
+	if err != nil {
+		klog.Errorf("RequestID: %s, Invalid fs-path: %v", requestID, err)
+		return nil, status.Errorf(codes.InvalidArgument, "invalid fs-path: %v", err)
 	}
 
 	// Generate cluster-id and mnt-path (same as NodeStageVolume)
@@ -361,34 +382,21 @@ func (n *nodeService) NodePublishVolume(ctx context.Context, request *csi.NodePu
 		klog.Infof("RequestID: %s, Mount state exists, FUSE PID: %d", requestID, mountInfo.FusePID)
 	}
 
-	// Calculate host sub-path based on fs-path
-	// If fs-path is "/", FUSE mounts root, so curvine-path is accessible at mnt-path + curvine-path
-	// If fs-path is not "/", FUSE mounts fs-path, so need to calculate relative path
-	// Example 1: fs-path="/", curvine-path="/pvc-abc" → hostSubPath="/xyz/pvc-abc"
-	// Example 2: fs-path="/test-data", curvine-path="/test-data/pvc-abc" → hostSubPath="/xyz/pvc-abc"
-	var hostSubPath string
-	if fsPath == "/" {
-		// FUSE mounts root, curvine-path is relative to root
-		curvineSubPath := strings.TrimPrefix(curvinePath, "/")
-		hostSubPath = mntPath
-		if curvineSubPath != "" {
-			hostSubPath = mntPath + "/" + curvineSubPath
-		}
-	} else {
-		// FUSE mounts fs-path, need to calculate relative path from curvine-path
-		// curvine-path should start with fs-path, remove fs-path prefix to get relative path
-		if !strings.HasPrefix(curvinePath, fsPath) {
-			klog.Errorf("RequestID: %s, curvine-path %s does not start with fs-path %s", requestID, curvinePath, fsPath)
-			return nil, status.Errorf(codes.Internal, "curvine-path %s does not match fs-path %s", curvinePath, fsPath)
-		}
-		// Remove fs-path prefix from curvine-path
-		relativePath := strings.TrimPrefix(curvinePath, fsPath)
-		// Remove leading "/" if present
-		relativePath = strings.TrimPrefix(relativePath, "/")
-		hostSubPath = mntPath
-		if relativePath != "" {
-			hostSubPath = mntPath + "/" + relativePath
-		}
+	// Calculate host sub-path based on fs-path.
+	// fs-path and curvine-path were validated and normalised above; the
+	// containment check uses path components, so "/data" and "/database" are
+	// not treated as parent/child.
+	relativePath, err := CurvineSubPath(fsPath, curvinePath)
+	if err != nil {
+		klog.Errorf("RequestID: %s, curvine-path %s is not within fs-path %s: %v",
+			requestID, curvinePath, fsPath, err)
+		return nil, status.Errorf(codes.InvalidArgument,
+			"curvine-path %s does not match fs-path %s: %v", curvinePath, fsPath, err)
+	}
+	hostSubPath, err := JoinMountSubPath(mntPath, relativePath)
+	if err != nil {
+		klog.Errorf("RequestID: %s, Refusing mount sub-path: %v", requestID, err)
+		return nil, status.Errorf(codes.Internal, "invalid mount sub-path: %v", err)
 	}
 	klog.Infof("RequestID: %s, Calculated host sub-path: %s (mnt-path: %s, fs-path: %s, curvine-path: %s)",
 		requestID, hostSubPath, mntPath, fsPath, curvinePath)
@@ -430,13 +438,12 @@ func (n *nodeService) NodePublishVolume(ctx context.Context, request *csi.NodePu
 
 	// Bind mount sub-path to target path
 	klog.Infof("RequestID: %s, Bind mounting %s to %s", requestID, hostSubPath, targetPath)
-	cmd := exec.Command("mount", "--bind", hostSubPath, targetPath)
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		klog.Errorf("RequestID: %s, Failed to bind mount %s to %s: %v, output: %s",
-			requestID, hostSubPath, targetPath, err, string(output))
+	readOnly := IsReadOnlyRequest(request)
+	if err := BindMount(hostSubPath, targetPath, readOnly); err != nil {
+		klog.Errorf("RequestID: %s, %v", requestID, err)
 		return nil, status.Errorf(codes.Internal, "Failed to bind mount: %v", err)
 	}
+	klog.Infof("RequestID: %s, Bound %s at %s (readOnly=%v)", requestID, hostSubPath, targetPath, readOnly)
 
 	// Add volume to mount state and increment reference count (async to avoid blocking)
 	klog.Infof("RequestID: %s, Updating mount state for volume", requestID)
@@ -469,61 +476,36 @@ func (n *nodeService) NodeUnpublishVolume(ctx context.Context, request *csi.Node
 		return nil, status.Error(codes.InvalidArgument, "Target path not provided")
 	}
 
-	// Check if target path exists and is a mount point before unmounting
-	if _, err := os.Stat(target); os.IsNotExist(err) {
-		klog.Infof("RequestID: %s, Target path %s does not exist, treating as already unmounted", requestID, target)
-		// Path doesn't exist, consider it already unmounted
+	// Decide mounted-ness from the mount table, never from stat/mountpoint:
+	// a bind target whose FUSE daemon died returns ENOTCONN to stat, and
+	// mountpoint(1) then reports "not a mount point" for a mount that is still
+	// attached. That leaves the pod Terminating with the dead mount in place.
+	mountedInTable := n.mountedInTable
+	if mountedInTable == nil {
+		mountedInTable = mountTableHas
+	}
+	lazyUnmount := n.lazyUnmount
+	if lazyUnmount == nil {
+		lazyUnmount = umountLazy
+	}
+	mounted, err := mountedInTable(target)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "Failed to inspect mount table for %s: %v", target, err)
+	}
+	if !mounted {
+		klog.Infof("RequestID: %s, Target path %s is not in the mount table, treating as already unmounted", requestID, target)
 	} else {
-		// Check if it's a mount point
-		cmdCheck := exec.Command("mountpoint", "-q", target)
-		if err := cmdCheck.Run(); err != nil {
-			// Not a mount point, treat as success
-			klog.Infof("RequestID: %s, Target path %s is not a mount point, treating as already unmounted", requestID, target)
-		} else {
-			// It is a mount point, proceed with unmount
-			klog.Infof("RequestID: %s, Unmounting volume %s from %s", requestID, volumeID, target)
-			cmd := exec.Command("umount", target)
-
-			// Execute command with retry and timeout
-			retryCount := 3
-			retryInterval := 2 * time.Second
-			commandTimeout := 30 * time.Second
-			output, err := ExecuteWithRetry(
-				cmd,
-				retryCount,
-				retryInterval,
-				commandTimeout,
-				[]string{"not mounted", "no mount point specified", "not found"},
-			)
-
-			if err != nil {
-				klog.Errorf("RequestID: %s, Failed to unmount volume %s from %s: %v, output: %s",
-					requestID, volumeID, target, err, string(output))
-				return nil, status.Errorf(codes.Internal, "Failed to unmount volume %s from %s: %v, output: %s",
-					volumeID, target, err, string(output))
-			}
+		klog.Infof("RequestID: %s, Unmounting volume %s from %s", requestID, volumeID, target)
+		if err := lazyUnmount(target); err != nil {
+			klog.Errorf("RequestID: %s, Failed to unmount volume %s from %s: %v", requestID, volumeID, target, err)
+			return nil, status.Errorf(codes.Internal, "Failed to unmount volume %s from %s: %v", volumeID, target, err)
 		}
 	}
-
-	// Update mount state: remove volume and decrement reference count
-	// Iterate through all mounts to find which one contains this volume
-	klog.Infof("RequestID: %s, Looking for volume %s in mount state", requestID, volumeID)
-	allMounts := n.mountState.GetAllMounts()
-	for _, mountInfo := range allMounts {
-		// Check if this volume is in the mount's volume list
-		for _, volID := range mountInfo.Volumes {
-			if volID == volumeID {
-				// Found the mount, remove volume from it
-				klog.Infof("RequestID: %s, Found volume in mount %s@%s, removing",
-					requestID, mountInfo.MntPath, mountInfo.ClusterID)
-				if err := n.mountState.RemoveVolume(mountInfo.MntPath, mountInfo.ClusterID, volumeID); err != nil {
-					klog.Warningf("RequestID: %s, Failed to update mount state: %v", requestID, err)
-				}
-				break
-			}
-		}
-	}
-
+	// NodeUnpublishVolume is scoped to a single target path. The volume-level
+	// reference is owned by NodeStageVolume and must only be released in
+	// NodeUnstageVolume: the same volume may be published to several target
+	// paths on this node, and releasing the shared mount here would stop a
+	// FUSE mount that other pods are still using.
 	klog.Infof("RequestID: %s, Successfully unpublished volume %s from %s", requestID, volumeID, target)
 	return &csi.NodeUnpublishVolumeResponse{}, nil
 }

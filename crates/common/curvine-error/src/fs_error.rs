@@ -73,6 +73,10 @@ pub enum ErrorKind {
     TransferStoreUnavailable = 34,
     TransferAlreadyRunning = 35,
     TransferTargetConflict = 36,
+    SnapshotNotReady = 37,
+    Encode = 38,
+    Decode = 39,
+    CrossDevice = 40,
 
     #[num_enum(default)]
     Common = 10000,
@@ -186,6 +190,10 @@ pub enum FsError {
     #[error("{0}")]
     ReadOnly(ErrorImpl<StringError>),
 
+    // Cross-mount rename/link (POSIX EXDEV).
+    #[error("{0}")]
+    CrossDevice(ErrorImpl<StringError>),
+
     // Pipeline replication error with failed worker info
     #[error("{0}")]
     Pipeline(ErrorImpl<StringError>),
@@ -225,6 +233,19 @@ pub enum FsError {
     // A non-terminal transfer already owns the same target path tree.
     #[error("{0}")]
     TransferTargetConflict(ErrorImpl<StringError>),
+
+    // No complete dir-space snapshot generation is available for the queried
+    // directory yet (scanning in progress or directory not covered).
+    #[error("{0}")]
+    SnapshotNotReady(ErrorImpl<StringError>),
+
+    // Curvine codec encoding error.
+    #[error("{0}")]
+    Encode(ErrorImpl<StringError>),
+
+    // Curvine codec decoding error.
+    #[error("{0}")]
+    Decode(ErrorImpl<StringError>),
 
     // Other errors that are not defined.
     #[error("{0}")]
@@ -295,6 +316,10 @@ impl FsError {
         Self::ReadOnly(ErrorImpl::with_source(msg.into().into()))
     }
 
+    pub fn cross_device(msg: impl Into<String>) -> Self {
+        Self::CrossDevice(ErrorImpl::with_source(msg.into().into()))
+    }
+
     pub fn job_not_found(job_id: impl AsRef<str>) -> Self {
         let msg = format!("Job {} not found", job_id.as_ref());
         Self::JobNotFound(ErrorImpl::with_source(msg.into()))
@@ -314,6 +339,22 @@ impl FsError {
 
     pub fn transfer_target_conflict(msg: impl Into<String>) -> Self {
         Self::TransferTargetConflict(ErrorImpl::with_source(msg.into().into()))
+    }
+
+    pub fn snapshot_not_ready(path: impl AsRef<str>) -> Self {
+        let msg = format!(
+            "Dir-space snapshot for {} is not ready yet, please retry later",
+            path.as_ref()
+        );
+        Self::SnapshotNotReady(ErrorImpl::with_source(msg.into()))
+    }
+
+    pub fn encode_err(msg: impl Into<String>) -> Self {
+        Self::Encode(ErrorImpl::with_source(msg.into().into()))
+    }
+
+    pub fn decode_err(msg: impl Into<String>) -> Self {
+        Self::Decode(ErrorImpl::with_source(msg.into().into()))
     }
 
     pub fn file_exists(path: impl AsRef<str>) -> Self {
@@ -451,6 +492,7 @@ impl FsError {
             FsError::Expired(_) => ErrorKind::Expired,
             FsError::UnsupportedUfsRead(_) => ErrorKind::UnsupportedUfsRead,
             FsError::ReadOnly(_) => ErrorKind::ReadOnly,
+            FsError::CrossDevice(_) => ErrorKind::CrossDevice,
             FsError::Pipeline(_) => ErrorKind::Pipeline,
             FsError::MinReplicasNotMet(_) => ErrorKind::MinReplicasNotMet,
             FsError::NoAvailableWorker(_) => ErrorKind::NoAvailableWorker,
@@ -460,6 +502,9 @@ impl FsError {
             FsError::TransferStoreUnavailable(_) => ErrorKind::TransferStoreUnavailable,
             FsError::TransferAlreadyRunning(_) => ErrorKind::TransferAlreadyRunning,
             FsError::TransferTargetConflict(_) => ErrorKind::TransferTargetConflict,
+            FsError::SnapshotNotReady(_) => ErrorKind::SnapshotNotReady,
+            FsError::Encode(_) => ErrorKind::Encode,
+            FsError::Decode(_) => ErrorKind::Decode,
             FsError::Common(_) => ErrorKind::Common,
         }
     }
@@ -599,6 +644,7 @@ impl ErrorExt for FsError {
             FsError::Expired(e) => FsError::Expired(e.ctx(ctx)),
             FsError::UnsupportedUfsRead(e) => FsError::UnsupportedUfsRead(e.ctx(ctx)),
             FsError::ReadOnly(e) => FsError::ReadOnly(e.ctx(ctx)),
+            FsError::CrossDevice(e) => FsError::CrossDevice(e.ctx(ctx)),
             FsError::Pipeline(e) => FsError::Pipeline(e.ctx(ctx)),
             FsError::MinReplicasNotMet(e) => FsError::MinReplicasNotMet(e.ctx(ctx)),
             FsError::NoAvailableWorker(e) => FsError::NoAvailableWorker(e.ctx(ctx)),
@@ -608,6 +654,9 @@ impl ErrorExt for FsError {
             FsError::TransferStoreUnavailable(e) => FsError::TransferStoreUnavailable(e.ctx(ctx)),
             FsError::TransferAlreadyRunning(e) => FsError::TransferAlreadyRunning(e.ctx(ctx)),
             FsError::TransferTargetConflict(e) => FsError::TransferTargetConflict(e.ctx(ctx)),
+            FsError::SnapshotNotReady(e) => FsError::SnapshotNotReady(e.ctx(ctx)),
+            FsError::Encode(e) => FsError::Encode(e.ctx(ctx)),
+            FsError::Decode(e) => FsError::Decode(e.ctx(ctx)),
             FsError::Common(e) => FsError::Common(e.ctx(ctx)),
         }
     }
@@ -641,6 +690,7 @@ impl ErrorExt for FsError {
             FsError::Expired(e) => e.encode(ErrorKind::Expired),
             FsError::UnsupportedUfsRead(e) => e.encode(ErrorKind::UnsupportedUfsRead),
             FsError::ReadOnly(e) => e.encode(ErrorKind::ReadOnly),
+            FsError::CrossDevice(e) => e.encode(ErrorKind::CrossDevice),
             FsError::Pipeline(e) => e.encode(ErrorKind::Pipeline),
             FsError::MinReplicasNotMet(e) => e.encode(ErrorKind::MinReplicasNotMet),
             FsError::NoAvailableWorker(e) => e.encode(ErrorKind::NoAvailableWorker),
@@ -650,6 +700,9 @@ impl ErrorExt for FsError {
             FsError::TransferStoreUnavailable(e) => e.encode(ErrorKind::TransferStoreUnavailable),
             FsError::TransferAlreadyRunning(e) => e.encode(ErrorKind::TransferAlreadyRunning),
             FsError::TransferTargetConflict(e) => e.encode(ErrorKind::TransferTargetConflict),
+            FsError::SnapshotNotReady(e) => e.encode(ErrorKind::SnapshotNotReady),
+            FsError::Encode(e) => e.encode(ErrorKind::Encode),
+            FsError::Decode(e) => e.encode(ErrorKind::Decode),
             FsError::Common(e) => e.encode(ErrorKind::Common),
         }
     }
@@ -686,6 +739,7 @@ impl ErrorExt for FsError {
             ErrorKind::Expired => FsError::Expired(de.into_string()),
             ErrorKind::UnsupportedUfsRead => FsError::UnsupportedUfsRead(de.into_string()),
             ErrorKind::ReadOnly => FsError::ReadOnly(de.into_string()),
+            ErrorKind::CrossDevice => FsError::CrossDevice(de.into_string()),
             ErrorKind::Pipeline => FsError::Pipeline(de.into_string()),
             ErrorKind::MinReplicasNotMet => FsError::MinReplicasNotMet(de.into_string()),
             ErrorKind::NoAvailableWorker => FsError::NoAvailableWorker(de.into_string()),
@@ -697,6 +751,9 @@ impl ErrorExt for FsError {
             }
             ErrorKind::TransferAlreadyRunning => FsError::TransferAlreadyRunning(de.into_string()),
             ErrorKind::TransferTargetConflict => FsError::TransferTargetConflict(de.into_string()),
+            ErrorKind::SnapshotNotReady => FsError::SnapshotNotReady(de.into_string()),
+            ErrorKind::Encode => FsError::Encode(de.into_string()),
+            ErrorKind::Decode => FsError::Decode(de.into_string()),
             ErrorKind::Common => FsError::Common(de.into_string()),
         }
     }
@@ -846,5 +903,46 @@ mod tests {
         let decoded = FsError::decode(bytes);
         assert!(matches!(decoded, FsError::TransferTargetConflict(_)));
         assert!(decoded.to_string().contains("/a"));
+    }
+
+    #[test]
+    pub fn snapshot_not_ready_test() {
+        let error = FsError::snapshot_not_ready("/mnt/data");
+
+        assert!(matches!(error.kind(), ErrorKind::SnapshotNotReady));
+        assert!(matches!(error, FsError::SnapshotNotReady(_)));
+        assert!(error.to_string().contains("/mnt/data"));
+
+        // Wire round-trip must preserve the kind (no collapse into Common).
+        let bytes = error.encode();
+        let decoded = FsError::decode(bytes);
+        assert!(matches!(decoded.kind(), ErrorKind::SnapshotNotReady));
+        assert!(matches!(decoded, FsError::SnapshotNotReady(_)));
+        assert!(decoded.to_string().contains("/mnt/data"));
+    }
+
+    #[test]
+    pub fn snapshot_not_ready_kind_value_test() {
+        assert_eq!(ErrorKind::SnapshotNotReady as i32, 37);
+    }
+
+    #[test]
+    pub fn codec_error_round_trip_test() {
+        assert_eq!(ErrorKind::Encode as i32, 38);
+        assert_eq!(ErrorKind::Decode as i32, 39);
+
+        let encode_error = FsError::encode_err("encode failed");
+        assert!(matches!(encode_error.kind(), ErrorKind::Encode));
+        let bytes = encode_error.encode();
+        let decoded = FsError::decode(bytes);
+        assert!(matches!(decoded, FsError::Encode(_)));
+        assert!(decoded.to_string().contains("encode failed"));
+
+        let decode_error = FsError::decode_err("decode failed");
+        assert!(matches!(decode_error.kind(), ErrorKind::Decode));
+        let bytes = decode_error.encode();
+        let decoded = FsError::decode(bytes);
+        assert!(matches!(decoded, FsError::Decode(_)));
+        assert!(decoded.to_string().contains("decode failed"));
     }
 }

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::master::fs::{BlockInodeState, DeleteResult};
+use crate::master::fs::{BlockInodeState, DeleteResult, ReplicaRole, WorkerManager};
 use crate::master::journal::{JournalEntry, JournalWriter};
 use crate::master::meta::inode::ttl::TtlBucketList;
 use crate::master::meta::inode::InodeView::{Dir, File, FileEntry};
@@ -24,10 +24,11 @@ use curvine_config::ClusterConf;
 use curvine_core_error::{err_box, err_ext, try_option, CommonResult};
 use curvine_error::FsError;
 use curvine_error::FsResult;
+use curvine_error::{MAX_FILE_BLOCKS, MAX_FILE_SIZE};
 use curvine_model::{
     BlockLocation, CommitBlock, CreateFileOpts, ExtendedBlock, FileAllocOpts, FileLock, FileStatus,
-    FreeResult, LeaderSnapshotInfo, ListOptions, MkdirOpts, MountInfo, RenameFlags, SetAttrOpts,
-    TrashEntry, TtlAction, WorkerAddress, INTERNAL_CTIME_XATTR,
+    FreeResult, LeaderSnapshotInfo, ListOptions, ListResult, MkdirOpts, MountInfo, RenameFlags,
+    SetAttrOpts, TrashEntry, TtlAction, WorkerAddress, INTERNAL_CTIME_XATTR,
 };
 use curvine_runtime::common::{LocalTime, TimeSpent};
 use curvine_runtime::sync::AtomicCounter;
@@ -46,6 +47,12 @@ pub struct FsDir {
     pub(crate) journal_writer: Arc<JournalWriter>,
     pub(crate) evictor: Arc<dyn Evictor>,
     pub(crate) op_id: AtomicCounter,
+    /// Bumped whenever a snapshot restore replaces the in-memory tree. A
+    /// journal batch carries the value it saw while its handler mutated the
+    /// tree; the leader skips replaying it only while this is unchanged.
+    preapply_epoch: AtomicCounter,
+    /// Width of the `/.Trash/<checkpoint>` directories new entries land in.
+    pub(crate) trash_checkpoint_ms: i64,
 }
 
 #[derive(Default)]
@@ -103,6 +110,12 @@ pub(crate) struct ReplicationBlockState {
     pub locations: Vec<BlockLocation>,
 }
 
+impl ReplicationBlockState {
+    pub(crate) fn needs_replica(&self, workers: &WorkerManager) -> bool {
+        workers.counted_replicas(&self.locations) < usize::from(self.replicas)
+    }
+}
+
 /// One bounded page of a low-cost trash scan. Only expired entry paths are
 /// materialized; `next_after` is the cursor for the next page, or `None` when
 /// the bin has been fully scanned.
@@ -132,6 +145,11 @@ impl FsDir {
             journal_writer,
             evictor,
             op_id: AtomicCounter::new(0),
+            preapply_epoch: AtomicCounter::new(0),
+            trash_checkpoint_ms: conf
+                .master
+                .trash_checkpoint_interval_ms()
+                .min(i64::MAX as u64) as i64,
         };
         fs_dir.update_last_inode_id(last_inode_id)?;
 
@@ -218,6 +236,13 @@ impl FsDir {
         if op_id > self.op_id.get() {
             self.op_id.set(op_id);
         }
+    }
+
+    /// Metadata-restore epoch. It only advances when a snapshot restore
+    /// replaces the in-memory tree, because that discards mutations applied
+    /// by the leader's handlers before their journal batch committed.
+    pub fn preapply_epoch(&self) -> u64 {
+        self.preapply_epoch.get()
     }
 
     pub fn get_ttl_bucket_list(&self) -> Arc<TtlBucketList> {
@@ -315,7 +340,7 @@ impl FsDir {
 
         let del_res = self.unprotected_delete(inp, op_ms as i64)?;
         self.journal_writer
-            .log_delete(self, inp.path(), op_ms as i64)?;
+            .log_delete(self, inp.canonical_path(), op_ms as i64)?;
 
         Ok(del_res)
     }
@@ -524,651 +549,6 @@ impl FsDir {
         Ok(total)
     }
 
-    // Move an entry into /.Trash instead of removing it. Blocks stay on the
-    // workers so the entry can be restored until retention expires.
-    pub fn trash(&mut self, inp: &InodePath, recursive: bool) -> FsResult<DeleteResult> {
-        let op_ms = LocalTime::mills() as i64;
-
-        if inp.is_root() {
-            return err_box!("The root is not allowed to be deleted");
-        }
-
-        if inp.is_empty() || inp.get_last_inode().is_none() {
-            return err_ext!(FsError::file_not_found(inp.path()));
-        }
-
-        if !inp.is_empty_dir() && !recursive {
-            return err_ext!(FsError::dir_not_empty(inp.path()));
-        }
-
-        let inode = match inp.get_last_inode() {
-            Some(v) => v,
-            None => return err_ext!(FsError::file_not_found(inp.path())),
-        };
-
-        // Unlinking one name of a hard-linked file must not move the shared
-        // inode, and unresolved entries cannot be renamed, so both keep hard
-        // unlink semantics.
-        if inode.is_file_entry() || matches!(inode.as_ref(), File(f) if f.nlink() > 1) {
-            return self.delete(inp, recursive);
-        }
-
-        self.ensure_trash_root()?;
-
-        let entry_name = self.unique_trash_entry_name(op_ms, inode.id())?;
-        let dst_path = trash::trash_entry_path(&entry_name);
-        let dst_inp = InodePath::resolve(self.root_ptr(), &dst_path, &self.store)?;
-
-        // The TRASH rename records the origin and the deletion time on the
-        // moved inode as part of the same persisted mutation, so a hard delete
-        // still costs one journal record instead of SetAttr + Rename, and a
-        // failure can never leave markers on a live inode.
-        self.rename_with_mtime(
-            inp,
-            &dst_inp,
-            RenameFlags::NO_REPLACE | RenameFlags::TRASH,
-            op_ms,
-        )?;
-        debug!("moved {} to trash as {}", inp.path(), dst_path);
-        Ok(DeleteResult {
-            trashed: true,
-            ..DeleteResult::new()
-        })
-    }
-
-    /// Moves `inp` into the asynchronous staging directory `/.Trash/.pending`.
-    ///
-    /// This is the `async_delete` path: the client gets the same immediate
-    /// namespace effect as a soft delete, while the purger reclaims the entry
-    /// without waiting for `trash_retention`. It is independent of
-    /// `trash_enabled` because `/.Trash` is reserved either way.
-    pub fn trash_pending(&mut self, inp: &InodePath, recursive: bool) -> FsResult<DeleteResult> {
-        let op_ms = LocalTime::mills() as i64;
-
-        if inp.is_root() {
-            return err_box!("The root is not allowed to be deleted");
-        }
-
-        if inp.is_empty() || inp.get_last_inode().is_none() {
-            return err_ext!(FsError::file_not_found(inp.path()));
-        }
-
-        if !inp.is_empty_dir() && !recursive {
-            return err_ext!(FsError::dir_not_empty(inp.path()));
-        }
-
-        let inode = match inp.get_last_inode() {
-            Some(v) => v,
-            None => return err_ext!(FsError::file_not_found(inp.path())),
-        };
-
-        // A shared inode must be unlinked rather than moved, and unresolved
-        // entries cannot be renamed; both stay synchronous and bounded because
-        // they only remove a single name.
-        if inode.is_file_entry() || matches!(inode.as_ref(), File(f) if f.nlink() > 1) {
-            return self.delete(inp, recursive);
-        }
-
-        self.ensure_trash_root()?;
-        self.ensure_pending_root()?;
-
-        let entry_name = self.unique_trash_entry_name(op_ms, inode.id())?;
-        let dst_path = trash::pending_entry_path(&entry_name);
-        let dst_inp = InodePath::resolve(self.root_ptr(), &dst_path, &self.store)?;
-
-        self.rename_with_mtime(
-            inp,
-            &dst_inp,
-            RenameFlags::NO_REPLACE | RenameFlags::TRASH,
-            op_ms,
-        )?;
-        debug!("staged {} for async purge as {}", inp.path(), dst_path);
-        Ok(DeleteResult {
-            trashed: true,
-            purge_pending: true,
-            ..DeleteResult::new()
-        })
-    }
-
-    /// Moves a subtree being permanently deleted to
-    /// `/.Trash/.purging/<name>` in one journaled rename and returns the staged
-    /// path (#1864).
-    ///
-    /// The caller purges the staged entry in bounded batches after releasing
-    /// the namespace lock, so a large recursive delete no longer removes the
-    /// whole subtree under one lock hold and one store batch. The path vanishes
-    /// from the namespace at once, exactly like a direct delete. Hard links and
-    /// unresolved entries are not staged; the caller deletes them directly.
-    pub fn stage_for_purge(&mut self, inp: &InodePath) -> FsResult<String> {
-        let op_ms = LocalTime::mills() as i64;
-        let inode = match inp.get_last_inode() {
-            Some(v) if !inp.is_root() => v,
-            _ => return err_ext!(FsError::file_not_found(inp.path())),
-        };
-
-        self.ensure_trash_root()?;
-        self.ensure_trash_dir(trash::TRASH_PURGING_ROOT)?;
-
-        let entry_name = self.unique_trash_entry_name(op_ms, inode.id())?;
-        let dst_path = trash::purging_entry_path(&entry_name);
-        let dst_inp = InodePath::resolve(self.root_ptr(), &dst_path, &self.store)?;
-
-        // No TRASH flag: the entry gets no origin or delete-time markers, so it
-        // can never be listed, restored or swept by the retention pass. PURGE
-        // keeps an expired source parent's mtime, matching a direct delete.
-        self.rename_with_mtime(
-            inp,
-            &dst_inp,
-            RenameFlags::NO_REPLACE | RenameFlags::PURGE,
-            op_ms,
-        )?;
-        debug!("staged {} for bounded purge as {}", inp.path(), dst_path);
-        Ok(dst_path)
-    }
-
-    /// Claims a retention-expired trash entry for reclamation by moving it from
-    /// `/.Trash/<name>` to `/.Trash/.pending/<name>` in one journaled rename.
-    ///
-    /// The purger releases the namespace lock between batches; an entry left
-    /// directly under `/.Trash` would stay restorable while its subtree is
-    /// partially deleted. Once claimed, `RestoreTrash` rejects the path (it is
-    /// no longer a direct trash child), so a restore either wins before the
-    /// claim or fails cleanly. Returns the pending path, or `None` when the
-    /// entry is already gone (restored or emptied after the scan).
-    pub fn claim_trash_entry_for_purge(&mut self, trash_path: &str) -> FsResult<Option<String>> {
-        if !trash::is_trash_entry_path(trash_path) {
-            return err_ext!(FsError::invalid_argument(format!(
-                "{} is not a trash entry",
-                trash_path
-            )));
-        }
-
-        let src_inp = InodePath::resolve(self.root_ptr(), trash_path, &self.store)?;
-        if src_inp.get_last_inode().is_none() {
-            return Ok(None);
-        }
-
-        self.ensure_pending_root()?;
-        let dst_path = trash::pending_entry_path(src_inp.name());
-        let dst_inp = InodePath::resolve(self.root_ptr(), &dst_path, &self.store)?;
-
-        // Trash markers are kept: the entry stays a trash entry, only no longer
-        // a restorable one.
-        self.rename_with_mtime(
-            &src_inp,
-            &dst_inp,
-            RenameFlags::NO_REPLACE,
-            LocalTime::mills() as i64,
-        )?;
-        debug!("claimed {} for purge as {}", trash_path, dst_path);
-        Ok(Some(dst_path))
-    }
-
-    fn ensure_trash_root(&mut self) -> FsResult<()> {
-        self.ensure_trash_dir(trash::TRASH_ROOT)
-    }
-
-    fn ensure_pending_root(&mut self) -> FsResult<()> {
-        self.ensure_trash_dir(trash::TRASH_PENDING_ROOT)
-    }
-
-    fn ensure_trash_dir(&mut self, path: &str) -> FsResult<()> {
-        let inp = InodePath::resolve(self.root_ptr(), path, &self.store)?;
-        match inp.get_last_inode() {
-            Some(inode) if inode.is_dir() => Ok(()),
-            Some(_) => err_ext!(FsError::invalid_argument(format!(
-                "{} exists and is not a directory",
-                path
-            ))),
-            None => {
-                self.mkdir(inp, MkdirOpts::with_create(false))?;
-                Ok(())
-            }
-        }
-    }
-
-    fn unique_trash_entry_name(&self, delete_ms: i64, inode_id: i64) -> FsResult<String> {
-        let base = trash::trash_entry_name(delete_ms, inode_id);
-        for seq in 0..1000 {
-            let name = if seq == 0 {
-                base.clone()
-            } else {
-                format!("{}-{}", base, seq)
-            };
-            let mut candidates = vec![trash::trash_entry_path(&name)];
-            // Staged entries share the trash-root name space by name only, not
-            // by directory, so every location must be free to reuse a name.
-            candidates.push(trash::pending_entry_path(&name));
-            candidates.push(trash::purging_entry_path(&name));
-            if candidates.iter().all(|path| {
-                InodePath::resolve(self.root_ptr(), path, &self.store)
-                    .map(|inp| inp.get_last_inode().is_none())
-                    .unwrap_or(false)
-            }) {
-                return Ok(name);
-            }
-        }
-
-        err_box!(
-            "failed to allocate a unique trash entry name for inode {}",
-            inode_id
-        )
-    }
-
-    pub fn list_trash(
-        &self,
-        after: Option<&trash::TrashCursor>,
-        limit: usize,
-    ) -> FsResult<TrashListing> {
-        let inp = InodePath::resolve(self.root_ptr(), trash::TRASH_ROOT, &self.store)?;
-        let inode = match inp.get_last_inode() {
-            Some(v) => v,
-            None => {
-                return Ok(TrashListing {
-                    entries: vec![],
-                    next: None,
-                })
-            }
-        };
-
-        let dir = match inode.as_ref() {
-            Dir(d) => d,
-            _ => {
-                return err_ext!(FsError::invalid_argument(format!(
-                    "{} exists and is not a directory",
-                    trash::TRASH_ROOT
-                )))
-            }
-        };
-
-        // Entry names start with their delete time, so ordering names is enough
-        // to resume a listing; only the entries inside the page load their
-        // inode and build a FileStatus.
-        let mut names: Vec<(i64, String)> = dir
-            .children_iter()
-            .filter_map(|child| {
-                let name = child.name();
-                Some((trash::parse_entry_delete_ms(name)?, name.to_string()))
-            })
-            .collect();
-        names.sort();
-
-        let start = match after {
-            Some(cursor) => {
-                let cursor_name = cursor
-                    .path
-                    .strip_prefix(trash::TRASH_ROOT)
-                    .and_then(|rest| rest.strip_prefix(PATH_SEPARATOR))
-                    .filter(|name| !name.is_empty() && !name.contains(PATH_SEPARATOR))
-                    .ok_or_else(|| {
-                        FsError::invalid_argument(format!(
-                            "invalid trash cursor path: {}",
-                            cursor.path
-                        ))
-                    })?;
-                names.partition_point(|(delete_ms, name)| {
-                    (*delete_ms, name.as_str()) <= (cursor.delete_ms, cursor_name)
-                })
-            }
-            None => 0,
-        };
-
-        let limit = limit.max(1);
-        let mut entries = Vec::new();
-        let mut index = start;
-        while index < names.len() && entries.len() < limit {
-            let (delete_ms, name) = &names[index];
-            index += 1;
-
-            let path = trash::trash_entry_path(name);
-            // Directory children can be unresolved FileEntry pointers; resolve
-            // each entry so the full inode (and its trash xattrs) is loaded.
-            let child_inp = InodePath::resolve(self.root_ptr(), &path, &self.store)?;
-            let Some(child) = child_inp.get_last_inode() else {
-                continue;
-            };
-            let Ok(x_attr) = child.x_attr() else {
-                continue;
-            };
-            let (Some(origin), Some(stored_delete_ms)) = (
-                trash::decode_origin(x_attr),
-                trash::decode_delete_ms(x_attr),
-            ) else {
-                continue;
-            };
-            // A name that disagrees with its metadata is not a valid entry;
-            // skipping it keeps the name-derived cursor consistent.
-            if stored_delete_ms != *delete_ms {
-                continue;
-            }
-
-            entries.push(TrashEntry {
-                status: child.to_file_status(&path)?,
-                path,
-                origin,
-                delete_ms: stored_delete_ms,
-            });
-        }
-
-        // Only reachable after filling the page, so the last scanned name is
-        // the final returned entry and a valid resume key.
-        let next = if index < names.len() {
-            let (delete_ms, name) = &names[index - 1];
-            Some(trash::TrashCursor {
-                delete_ms: *delete_ms,
-                path: trash::trash_entry_path(name),
-            })
-        } else {
-            None
-        };
-
-        Ok(TrashListing { entries, next })
-    }
-
-    fn resolve_restore_dst(&self, src_inp: &InodePath, dst: Option<&str>) -> FsResult<String> {
-        let inode = match src_inp.get_last_inode() {
-            Some(v) => v,
-            None => return err_ext!(FsError::file_not_found(src_inp.path())),
-        };
-
-        let x_attr = inode.x_attr()?;
-        let Some(origin) = trash::decode_origin(x_attr) else {
-            return err_ext!(FsError::invalid_argument(format!(
-                "{} is not a trash entry",
-                src_inp.path()
-            )));
-        };
-
-        let dst = dst
-            .filter(|value| !value.is_empty())
-            .map(|value| value.to_string())
-            .unwrap_or(origin);
-        if !dst.starts_with(PATH_SEPARATOR) || trash::is_reserved_path(&dst) {
-            return err_ext!(FsError::invalid_argument(format!(
-                "invalid restore destination: {}",
-                dst
-            )));
-        }
-        Ok(dst)
-    }
-
-    // Resolve the effective restore destination without moving anything, so
-    // the master can validate mount destinations before an RPC restore.
-    pub fn restore_dst(&self, trash_path: &str, dst: Option<&str>) -> FsResult<String> {
-        if !trash::is_trash_entry_path(trash_path) {
-            return err_ext!(FsError::invalid_argument(format!(
-                "{} is not a trash entry",
-                trash_path
-            )));
-        }
-        let src_inp = InodePath::resolve(self.root_ptr(), trash_path, &self.store)?;
-        self.resolve_restore_dst(&src_inp, dst)
-    }
-
-    /// Scans at most `limit` trash children after `start_after` and returns
-    /// only the expired entry paths. This avoids building full `FileStatus`
-    /// values and sorting the whole bin, and lets the caller release the
-    /// namespace lock between pages.
-    pub fn scan_expired_trash(
-        &self,
-        cutoff_ms: i64,
-        limit: usize,
-        start_after: Option<&str>,
-    ) -> FsResult<TrashScanPage> {
-        let limit = limit.max(1);
-        let inp = InodePath::resolve(self.root_ptr(), trash::TRASH_ROOT, &self.store)?;
-        let inode = match inp.get_last_inode() {
-            Some(v) => v,
-            None => return Ok(TrashScanPage::default()),
-        };
-        let dir = match inode.as_ref() {
-            Dir(d) => d,
-            _ => {
-                return err_ext!(FsError::invalid_argument(format!(
-                    "{} exists and is not a directory",
-                    trash::TRASH_ROOT
-                )))
-            }
-        };
-
-        let mut children = dir.list_options(&ListOptions {
-            limit: Some(limit.saturating_add(1)),
-            start_after: start_after.map(str::to_string),
-        });
-        let has_more = children.len() > limit;
-        children.truncate(limit);
-        let next_after = if has_more {
-            children.last().map(|child| child.name().to_string())
-        } else {
-            None
-        };
-
-        let mut paths = Vec::new();
-        for child in children {
-            // Files are stored as unresolved FileEntry pointers in directories;
-            // load the full inode so the trash xattrs are available.
-            let delete_ms = if child.is_file_entry() {
-                match self.store.get_inode(child.id(), Some(child.name())) {
-                    Ok(Some(inode)) => inode.x_attr().ok().and_then(trash::decode_delete_ms),
-                    _ => None,
-                }
-            } else {
-                child.x_attr().ok().and_then(trash::decode_delete_ms)
-            };
-
-            if matches!(delete_ms, Some(delete_ms) if delete_ms <= cutoff_ms) {
-                paths.push(trash::trash_entry_path(child.name()));
-            }
-        }
-
-        Ok(TrashScanPage { paths, next_after })
-    }
-
-    /// Returns one bounded page of `/.Trash/.pending` entry paths. Every entry
-    /// here is due for immediate reclamation; there is no retention cutoff.
-    pub fn scan_pending_trash(
-        &self,
-        limit: usize,
-        start_after: Option<&str>,
-    ) -> FsResult<TrashScanPage> {
-        self.scan_staging_dir(trash::TRASH_PENDING_ROOT, limit, start_after)
-    }
-
-    /// Returns one bounded page of `/.Trash/.purging` entry paths. The caller
-    /// must skip entries a synchronous delete is still purging.
-    pub fn scan_purging_trash(
-        &self,
-        limit: usize,
-        start_after: Option<&str>,
-    ) -> FsResult<TrashScanPage> {
-        self.scan_staging_dir(trash::TRASH_PURGING_ROOT, limit, start_after)
-    }
-
-    fn scan_staging_dir(
-        &self,
-        root: &str,
-        limit: usize,
-        start_after: Option<&str>,
-    ) -> FsResult<TrashScanPage> {
-        let limit = limit.max(1);
-        let inp = InodePath::resolve(self.root_ptr(), root, &self.store)?;
-        let Some(inode) = inp.get_last_inode() else {
-            return Ok(TrashScanPage::default());
-        };
-        let Dir(dir) = inode.as_ref() else {
-            return err_ext!(FsError::invalid_argument(format!(
-                "{} exists and is not a directory",
-                root
-            )));
-        };
-
-        let mut children = dir.list_options(&ListOptions {
-            limit: Some(limit.saturating_add(1)),
-            start_after: start_after.map(str::to_string),
-        });
-        let has_more = children.len() > limit;
-        children.truncate(limit);
-        let next_after = if has_more {
-            children.last().map(|child| child.name().to_string())
-        } else {
-            None
-        };
-
-        let paths = children
-            .into_iter()
-            .map(|child| format!("{}{}{}", root, PATH_SEPARATOR, child.name()))
-            .collect();
-
-        Ok(TrashScanPage { paths, next_after })
-    }
-
-    pub fn restore_trash(
-        &mut self,
-        trash_path: &str,
-        dst: Option<&str>,
-        overwrite: bool,
-    ) -> FsResult<RestoredTrashEntry> {
-        if !trash::is_trash_entry_path(trash_path) {
-            return err_ext!(FsError::invalid_argument(format!(
-                "{} is not a trash entry",
-                trash_path
-            )));
-        }
-
-        let src_inp = InodePath::resolve(self.root_ptr(), trash_path, &self.store)?;
-        let default_dst = dst.is_none() || dst.is_some_and(|value| value.is_empty());
-        let dst = self.resolve_restore_dst(&src_inp, dst)?;
-
-        let dst_inp = InodePath::resolve(self.root_ptr(), &dst, &self.store)?;
-        if dst_inp.get_last_inode().is_some() && !overwrite {
-            return err_ext!(FsError::file_exists(&dst));
-        }
-        if !dst_inp
-            .get_inode(-2)
-            .map(|parent| parent.is_dir())
-            .unwrap_or(false)
-        {
-            if default_dst {
-                // The origin's parent may have been removed independently;
-                // name the action that unblocks the restore instead of only
-                // reporting a parent path the caller never mentioned.
-                return err_ext!(FsError::invalid_argument(format!(
-                    "cannot restore {} to its origin {}: parent directory {} does not exist; restore the parent directory first",
-                    trash_path,
-                    dst,
-                    dst_inp.get_parent_path()
-                )));
-            }
-            return err_ext!(FsError::file_not_found(dst_inp.get_parent_path()));
-        }
-
-        // The RESTORE rename clears the trash markers as part of the same
-        // persisted mutation, so a crash can never leave an entry inside the
-        // bin without its origin.
-        let mut flags = RenameFlags::RESTORE;
-        if !overwrite {
-            flags |= RenameFlags::NO_REPLACE;
-        }
-
-        let replaced = self.rename(&src_inp, &dst_inp, flags)?;
-
-        let restored_inp = InodePath::resolve(self.root_ptr(), &dst, &self.store)?;
-        let status = match restored_inp.get_last_inode() {
-            Some(inode) => inode.to_file_status(&dst)?,
-            None => return err_ext!(FsError::file_not_found(&dst)),
-        };
-
-        debug!("restored {} to {}", trash_path, dst);
-        Ok(RestoredTrashEntry {
-            dst,
-            status,
-            replaced,
-        })
-    }
-
-    pub fn trash_entry_names(&self) -> FsResult<Vec<String>> {
-        let inp = InodePath::resolve(self.root_ptr(), trash::TRASH_ROOT, &self.store)?;
-        let inode = match inp.get_last_inode() {
-            Some(v) => v,
-            None => return Ok(vec![]),
-        };
-        let dir = match inode.as_ref() {
-            Dir(d) => d,
-            _ => {
-                return err_ext!(FsError::invalid_argument(format!(
-                    "{} exists and is not a directory",
-                    trash::TRASH_ROOT
-                )))
-            }
-        };
-        Ok(dir
-            .children_iter()
-            .filter_map(|child| {
-                let name = child.name();
-                // Keep the purge scope identical to the listing scope: a child
-                // whose name is not a trash entry name is invisible to
-                // ListTrash, so EmptyTrash must not delete it silently.
-                if trash::parse_entry_delete_ms(name).is_none() {
-                    warn!(
-                        "skipping foreign child under {}: {}",
-                        trash::TRASH_ROOT,
-                        name
-                    );
-                    return None;
-                }
-                Some(name.to_string())
-            })
-            .collect())
-    }
-
-    // Purge one batch of names. Keeping the loop in the caller lets the
-    // write lock be released between batches instead of blocking every
-    // metadata mutation for the whole purge.
-    /// Moves the named recycle-bin entries into the async staging directory.
-    ///
-    /// Renaming a whole entry is O(1) and keeps its origin/delete-time xattrs,
-    /// so `EmptyTrash` can acknowledge immediately and let the purger reclaim the
-    /// subtrees in bounded batches. Entries that disappeared since the snapshot
-    /// (restored, purged, or staged by another node) are skipped, which keeps a
-    /// retried empty idempotent.
-    pub fn stage_trash_entries(&mut self, names: &[String]) -> FsResult<u64> {
-        if names.is_empty() {
-            return Ok(0);
-        }
-        self.ensure_pending_root()?;
-
-        let mtime = LocalTime::mills() as i64;
-        let mut staged = 0;
-        for name in names {
-            let src_path = trash::trash_entry_path(name);
-            let dst_path = trash::pending_entry_path(name);
-
-            let src = match InodePath::resolve(self.root_ptr(), &src_path, &self.store) {
-                Ok(inp) => inp,
-                Err(e) => {
-                    debug!("stage: skip unresolvable trash entry {}: {}", src_path, e);
-                    continue;
-                }
-            };
-            if src.get_last_inode().is_none() {
-                continue;
-            }
-
-            let dst = InodePath::resolve(self.root_ptr(), &dst_path, &self.store)?;
-            if dst.get_last_inode().is_some() {
-                debug!("stage: {} is already staged", dst_path);
-                continue;
-            }
-
-            // No TRASH flag: the entry already carries its origin and delete
-            // time, and re-stamping them would rewrite the user-visible origin.
-            self.rename_with_mtime(&src, &dst, RenameFlags::NO_REPLACE, mtime)?;
-            staged += 1;
-        }
-
-        Ok(staged)
-    }
-
     pub fn free(&mut self, inp: &InodePath, recursive: bool) -> FsResult<FreeResult> {
         let op_ms = LocalTime::mills() as i64;
 
@@ -1183,7 +563,7 @@ impl FsDir {
 
         let free_res = self.unprotected_free(inode, op_ms, recursive)?;
         self.journal_writer
-            .log_free(self, inp.path(), op_ms, recursive)?;
+            .log_free(self, inp.canonical_path(), op_ms, recursive)?;
 
         Ok(free_res)
     }
@@ -1216,7 +596,7 @@ impl FsDir {
                 }
 
                 File(f) => {
-                    let locs = f.get_locs(&self.store)?;
+                    let locs = f.get_release_locs(&self.store)?;
                     let bytes = f.get_locs_bytes(&locs);
                     if f.free(mtime) {
                         free_res.add(bytes, locs);
@@ -1243,7 +623,7 @@ impl FsDir {
     /// Rename with an explicit operation timestamp. Internal moves that store
     /// the timestamp on the inode (trash) or derive a name from it reuse the
     /// same value that the journal records, so replay is bit-identical.
-    fn rename_with_mtime(
+    pub(crate) fn rename_with_mtime(
         &mut self,
         src_inp: &InodePath,
         dst_inp: &InodePath,
@@ -1266,8 +646,8 @@ impl FsDir {
         let res = self.unprotected_rename(src_inp, dst_inp, op_ms, flags, exchange_pre_swap_ids)?;
         self.journal_writer.log_rename(
             self,
-            src_inp.path(),
-            dst_inp.path(),
+            src_inp.canonical_path(),
+            dst_inp.canonical_path(),
             op_ms,
             flags,
             exchange_pre_swap_ids,
@@ -1302,6 +682,13 @@ impl FsDir {
             let dst_is_file = dst_inode.is_file();
             if flags.no_replace() {
                 return err_ext!(FsError::file_exists(dst_inp.path()));
+            }
+            // Two names of one inode (hard links): POSIX makes this a no-op
+            // and both names stay. Replacing would unlink the destination and
+            // then write back this stale copy of the source, whose nlink still
+            // counts the name just removed.
+            if src_inode.id() == dst_inode.id() {
+                return Ok(None);
             }
             if src_is_file && !dst_is_file {
                 return err_ext!(FsError::is_a_directory(dst_inp.path()));
@@ -1343,7 +730,7 @@ impl FsDir {
                 let x_attr = new_inode.x_attr_mut()?;
                 x_attr.insert(
                     trash::TRASH_XATTR_ORIGIN.to_string(),
-                    src_inp.path().as_bytes().to_vec(),
+                    src_inp.canonical_path().as_bytes().to_vec(),
                 );
                 x_attr.insert(
                     trash::TRASH_XATTR_DELETE_MS.to_string(),
@@ -1610,7 +997,7 @@ impl FsDir {
         vec![status]
     }
 
-    pub fn list_options(&self, inp: &InodePath, opts: &ListOptions) -> FsResult<Vec<FileStatus>> {
+    pub fn list_options(&self, inp: &InodePath, opts: &ListOptions) -> FsResult<ListResult> {
         let inode = match inp.get_last_inode() {
             Some(v) => v,
             None => return err_ext!(FsError::file_not_found(inp.path())),
@@ -1619,13 +1006,16 @@ impl FsDir {
         match inode.as_ref() {
             File(_) => {
                 let status = inode.to_file_status(inp.path())?;
-                Ok(Self::list_single_file(status, opts))
+                Ok(ListResult {
+                    statuses: Self::list_single_file(status, opts),
+                    has_more: false,
+                })
             }
 
             Dir(d) => {
-                let children = d.list_options(opts);
-                let res = self.store.batched_get_inodes(inp, children)?;
-                Ok(res)
+                let (children, has_more) = d.list_options(opts);
+                let statuses = self.store.batched_get_inodes(inp, children)?;
+                Ok(ListResult { statuses, has_more })
             }
 
             FileEntry(e) => {
@@ -1633,7 +1023,10 @@ impl FsDir {
                 match inode_opt {
                     Some(inode_view) => {
                         let status = inode_view.to_file_status(inp.path())?;
-                        Ok(Self::list_single_file(status, opts))
+                        Ok(ListResult {
+                            statuses: Self::list_single_file(status, opts),
+                            has_more: false,
+                        })
                     }
                     None => err_ext!(FsError::file_not_found(inp.path())),
                 }
@@ -1650,6 +1043,13 @@ impl FsDir {
         file_len: i64,
     ) -> FsResult<ExtendedBlock> {
         let file = inode.as_file_mut()?;
+
+        // Writes append one block at a time, so the resize guard alone would let
+        // a file truncated to the block cap grow past it. Reject before the
+        // completion/add mutations so the inode stays a legal journal entry.
+        if file.blocks.len() as i64 >= MAX_FILE_BLOCKS || file_len >= MAX_FILE_SIZE {
+            return err_ext!(FsError::file_too_large(file_len));
+        }
 
         let new_block_id = file.next_block_id()?;
 
@@ -1752,27 +1152,24 @@ impl FsDir {
         }))
     }
 
-    /// Adds a replication result only if the block is still current and still needs a replica.
-    /// The caller holds the filesystem write lock, so validation and insertion are atomic with
-    /// respect to overwrite and deletion.
+    /// Adds a result only if the block is still current, the target is eligible,
+    /// and a Live replica is still needed. Hold the Worker read guard acquired
+    /// under the filesystem write lock through validation and insertion.
     pub(crate) fn add_replication_location_if_needed(
         &mut self,
         block_id: i64,
         location: BlockLocation,
+        workers: &WorkerManager,
     ) -> FsResult<bool> {
-        let inode_id = InodeId::get_id(block_id);
-        let Some(File(file)) = self.store.get_inode(inode_id, None)? else {
+        let Some(state) = self.replication_block_state(block_id)? else {
             return Ok(false);
         };
-        if !file.blocks.iter().any(|block| block.id == block_id) {
-            return Ok(false);
-        }
-
-        let locations = self.store.get_block_locations(block_id)?;
-        if locations
-            .iter()
-            .any(|current| current.worker_id == location.worker_id)
-            || locations.len() >= file.replicas as usize
+        if workers.replica_role(location.worker_id) != ReplicaRole::Counted
+            || state
+                .locations
+                .iter()
+                .any(|loc| loc.worker_id == location.worker_id)
+            || !state.needs_replica(workers)
         {
             return Ok(false);
         }
@@ -1809,7 +1206,7 @@ impl FsDir {
 
         self.store.apply_reopen_file(&inode, &writers_before)?;
         self.journal_writer
-            .log_reopen_file(self, inp.path(), inode.as_file_ref()?)?;
+            .log_reopen_file(self, inp.canonical_path(), inode.as_file_ref()?)?;
 
         Ok(status)
     }
@@ -1909,6 +1306,21 @@ impl FsDir {
         Ok(())
     }
 
+    /// Discard the derived metadata store so the journal can rebuild it.
+    ///
+    /// A node without a snapshot must not trust its local RocksDB: it can
+    /// contain leader-first writes that never reached the committed log.
+    /// Callers reset the store and then replay the journal from its first
+    /// index; every in-memory derivative (tree, allocator, TTL buckets) is
+    /// reset with the store.
+    pub fn reset_storage(&mut self) -> CommonResult<()> {
+        self.root_dir = Self::create_root();
+        self.store.reset()?;
+        self.inode_id = InodeId::new();
+        self.op_id.set(0);
+        Ok(())
+    }
+
     pub fn create_checkpoint(&self, id: u64) -> CommonResult<String> {
         self.store.create_checkpoint(id, self.last_inode_id())
     }
@@ -1926,6 +1338,7 @@ impl FsDir {
 
         // Reset rocksdb
         self.store.restore(path)?;
+        self.preapply_epoch.incr();
         let time1 = spend.used_ms();
         spend.reset();
 
@@ -2005,8 +1418,7 @@ impl FsDir {
                 continue;
             }
 
-            // `get_locs` purposefully omits empty location lists, so inspect
-            // each file block directly to find cache blocks with no replicas.
+            // One cache block with no replicas makes the cache copy unreadable.
             let mut cache_unreadable = false;
             for block in &file.blocks {
                 if self.store.get_block_locations(block.id)?.is_empty() {
@@ -2018,7 +1430,7 @@ impl FsDir {
                 continue;
             }
 
-            let locations = file.get_locs(&self.store)?;
+            let locations = file.get_release_locs(&self.store)?;
             result
                 .invalidated_block_ids
                 .extend(file.blocks.iter().map(|block| block.id));
@@ -2048,7 +1460,35 @@ impl FsDir {
         self.store.store.add_mountpoint(info.mount_id, &info)?;
 
         if send_log {
-            self.journal_writer.log_mount(self, info)?;
+            if let Err(err) = self.journal_writer.log_mount(self, info.clone()) {
+                // The journal is the source of truth; a rejected entry must
+                // not stay in RocksDB and reappear on restore.
+                if let Err(undo) = self.store.store.remove_mountpoint(info.mount_id) {
+                    warn!(
+                        "failed to roll back mount {} after journal error: {}",
+                        info.mount_id, undo
+                    );
+                }
+                return Err(err);
+            }
+        }
+
+        Ok(())
+    }
+
+    pub fn store_bind_mount(&mut self, info: MountInfo, send_log: bool) -> FsResult<()> {
+        self.store.store.add_mountpoint(info.mount_id, &info)?;
+
+        if send_log {
+            if let Err(err) = self.journal_writer.log_bind_mount(self, info.clone()) {
+                if let Err(undo) = self.store.store.remove_mountpoint(info.mount_id) {
+                    warn!(
+                        "failed to roll back bind mount {} after journal error: {}",
+                        info.mount_id, undo
+                    );
+                }
+                return Err(err);
+            }
         }
 
         Ok(())
@@ -2059,9 +1499,26 @@ impl FsDir {
         Ok(())
     }
 
+    pub fn unprotected_store_bind_mount(&mut self, info: MountInfo) -> FsResult<()> {
+        self.store.store.add_mountpoint(info.mount_id, &info)?;
+        Ok(())
+    }
+
     pub fn unmount(&mut self, id: u32) -> FsResult<()> {
+        let info = self.store.get_mount_point(id)?;
         self.store.store.remove_mountpoint(id)?;
-        self.journal_writer.log_unmount(self, id)?;
+        if let Err(err) = self.journal_writer.log_unmount(self, id) {
+            // Journal failed: put the row back so memory and RocksDB agree.
+            if let Some(info) = info {
+                if let Err(undo) = self.store.store.add_mountpoint(id, &info) {
+                    warn!(
+                        "failed to restore mount {} after journal error: {}",
+                        id, undo
+                    );
+                }
+            }
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -2072,6 +1529,13 @@ impl FsDir {
 
     pub fn get_mount_table(&self) -> CommonResult<Vec<MountInfo>> {
         self.store.get_mount_table()
+    }
+
+    /// True when `path` is the root of a mount. Mount roots are removed by
+    /// unmounting, never by a filesystem delete: dropping the inode would leave
+    /// a mount table entry that can no longer be resolved.
+    pub fn is_mount_root(&self, path: &str) -> FsResult<bool> {
+        Ok(self.store.is_mount_root(path)?)
     }
 
     pub fn get_mount_point(&self, id: u32) -> CommonResult<Option<MountInfo>> {
@@ -2192,7 +1656,7 @@ impl FsDir {
 
         let link = self.unprotected_symlink(link, new_inode.clone(), force)?;
         self.journal_writer
-            .log_symlink(self, link.path(), new_inode, force)?;
+            .log_symlink(self, link.canonical_path(), new_inode, force)?;
         Ok(())
     }
 
@@ -2246,16 +1710,20 @@ impl FsDir {
         let (original_inode_id, mut original_inode_ptr) = match src_path.get_last_inode() {
             Some(inode) => match inode.as_ref() {
                 File(file) => {
-                    // Hard links to regular files and symlinks are valid; directories are not.
-                    if !matches!(
-                        file.file_type,
-                        curvine_model::FileType::File | curvine_model::FileType::Link
-                    ) {
-                        return err_ext!(FsError::common("Cannot create link to non-regular file"));
+                    // POSIX allows hard links to every non-directory inode,
+                    // including fifo/socket/char/block nodes. Rejecting them
+                    // here surfaced as EIO at the FUSE layer (pjdfstest
+                    // link/00, rename/00, unlink/00).
+                    let file_type = file.file_type;
+                    if file_type == curvine_model::FileType::Dir {
+                        return err_ext!(FsError::common("Cannot create link to directory"));
                     }
                     (file.id, Some(inode.clone()))
                 }
-                FileEntry(e) => (e.id, None), // FileEntry already points to an inode
+                // Unresolved FileEntry: `InodePath::resolve` hydrates entries into a
+                // `File` through the store before this point, so in-memory nlink is
+                // not touched here; `store.apply_link` below is the nlink authority.
+                FileEntry(e) => (e.id, None),
                 Dir(_) => return err_ext!(FsError::common("Cannot create link to directory")),
             },
             None => return err_ext!(FsError::file_not_found(src_path.path())),
@@ -2269,12 +1737,16 @@ impl FsDir {
         }
 
         // Create the link
-        let dst_path_str = dst_path.path().to_string();
+        let dst_path_str = dst_path.canonical_path().to_string();
         self.unprotected_link(dst_path, original_inode_id, op_ms)?;
 
         // Log the operation
-        self.journal_writer
-            .log_link(self, src_path.path(), &dst_path_str, op_ms as i64)?;
+        self.journal_writer.log_link(
+            self,
+            src_path.canonical_path(),
+            &dst_path_str,
+            op_ms as i64,
+        )?;
 
         Ok(())
     }
@@ -2363,10 +1835,8 @@ impl FsDir {
         file.complete(file.len, &[], "", true)?;
         let mut del_res = DeleteResult::new();
         for meta in del_blocks {
-            let locs = self.get_locations(&meta)?;
-            if !locs.is_empty() {
-                del_res.blocks.insert(meta.id, locs);
-            }
+            // Listed even with no location.
+            del_res.blocks.insert(meta.id, self.get_locations(&meta)?);
         }
 
         self.store

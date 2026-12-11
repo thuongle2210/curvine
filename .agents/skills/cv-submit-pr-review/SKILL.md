@@ -99,6 +99,10 @@ Prefer the remedy that removes moving pieces over one that spreads the same comp
 
 ## Step 1: Locate the Target PR
 
+Before drafting any comment, plan the [cv-sensitive-review](../cv-sensitive-review/SKILL.md) gate:
+the review text itself must not quote a leaked credential, internal endpoint, hostname or
+customer data from the PR. References are `path:line` + SHA only.
+
 If the user provided a PR number, use it directly.
 
 Otherwise, locate the PR for the current branch:
@@ -126,6 +130,16 @@ If no PR is found, stop and ask the user whether to create one first.
 ## Step 2: Collect PR Context
 
 For PR number `<PR_NUMBER>`, collect the **live** base and head. Re-run this step after a retarget or merge; do not review a stale diff.
+
+0. Sensitive data gate on the PR diff (mandatory):
+
+```bash
+bash .agents/skills/cv-sensitive-review/scripts/scan.sh --range origin/main...HEAD
+```
+
+   A live credential in the diff outranks every other comment: report it as the first
+   blocking item, without quoting the value, and state that deletion alone does not
+   remediate it (rotation is required).
 
 1. PR metadata (include SHAs):
 
@@ -220,7 +234,22 @@ Prefer line-specific comments when possible.
 
 Use a general PR comment only for cross-file or high-level issues.
 
-## Step 5: Build a Local Draft Checklist
+## Step 5: Write the PR Analysis in Chinese
+
+After the code review (Steps 3-4), write a local analysis block in the chat explaining the PR in Chinese. Output it before the findings table, using this template:
+
+```markdown
+## PR Analysis
+
+- **Problem**: <what the PR fixes, and why the problem exists>
+- **Feature**: <what behavior or capability is added or changed>
+- **Context**: <linked issue, related PRs, affected layers/crates, constraints and background>
+- **Approach**: <how the change solves it - key mechanisms, data flow, design choices>
+```
+
+Base the analysis on the reconstructed intent plus the code actually read — do not copy the PR description. Keep each section to a few sentences. Write the prose in Chinese, and translate the headings and labels into Chinese as well (this file stays English; only the chat output is Chinese). Keep code identifiers, paths, and SHAs verbatim. This block is PR-level and is written once, before the findings table; the closing Wrap-up Summary is the per-comment record, so do not duplicate its content here. This block is for the local chat only and must never be posted to GitHub.
+
+## Step 6: Build a Local Draft Checklist
 
 Before posting anything, output a local checklist for the user.
 
@@ -262,7 +291,16 @@ After the findings table, record a **local verdict** (do not post this block to 
 
 Do not choose Approve without evidence of review. A findings table with zero comments is valid when the change is sound; still state what was inspected.
 
-## Step 6: Draft the Review Comments Locally
+### Generate the local HTML report
+
+After recording the local verdict, use [cv-review-report](../cv-review-report/SKILL.md)
+to produce `.review/pr-<number>/report.html` from the exact reviewed merge base and
+head. Include the reviewed findings, file-level explanations, and hunk-level
+explanations. Report its path to the user before requesting any posting approval.
+If the report cannot be generated, explain the limitation rather than claiming it
+exists. The report is local and does not authorize or replace GitHub review comments.
+
+## Step 7: Draft the Review Comments Locally
 
 For each draft comment, include:
 
@@ -300,13 +338,22 @@ Required: write_block now copies the packet into a new Vec on every call. On the
 or write in place to avoid the copy.
 ```
 
-## Step 7: Ask for Confirmation Before Posting
+## Step 8: Ask for Confirmation Before Posting
+
+Before posting anything, pass every drafted comment through
+[cv-sensitive-review](../cv-sensitive-review/SKILL.md):
+
+```bash
+bash .agents/skills/cv-sensitive-review/scripts/scan.sh /tmp/review_comments.md
+```
+
+Then post with `--body-file`, not an inline heredoc.
 
 After listing the local draft comments and the verdict, stop and ask the user to confirm.
 
 Do not submit anything to GitHub until the user explicitly says to proceed.
 
-## Step 8: Submit Comments to GitHub After Confirmation
+## Step 9: Submit Comments to GitHub After Confirmation
 
 When submitting GitHub comments from the shell, always pass the review body through a HEREDOC or another shell-safe quoted form. Do **not** embed raw backticks directly inside a double-quoted shell argument, because shell command substitution can corrupt the posted comment text.
 
@@ -356,6 +403,7 @@ Post only the comments the user approved.
 - [ ] Dirty crates / layers mapped from the file list
 - [ ] Tests reviewed before production implementation
 - [ ] Changed files read in full (not just hunks)
+- [ ] PR analysis block written in Chinese after the code review (problem / feature / context / approach)
 - [ ] Callers / definitions of changed symbols checked
 - [ ] Dead code listed; deletion not assumed
 - [ ] Module conventions verified (sources of truth / existing patterns)
@@ -366,6 +414,7 @@ Post only the comments the user approved.
 - [ ] Structural findings include a named remedy
 - [ ] Findings table produced with severity (`blocker` / `must-fix` / `suggestion`)
 - [ ] Local verdict recorded (Approve / Request changes / Comment) with evidence
+- [ ] Local HTML report generated, or its generation failure explained
 - [ ] User decided on next action (fix / post / discuss)
 - [ ] Review posted only after explicit approval; posted comments use Critical / Required / Optional prefixes
 - [ ] Wrap-up summary emitted per the Wrap-up Summary section, including its Chinese translation
@@ -388,6 +437,7 @@ Then append the same summary in Chinese under a `### Summary (Chinese)` heading:
 ## Related
 
 * Handle existing reviewer comments → [cv-address-pr-review](../cv-address-pr-review/SKILL.md)
+* Explain the review in a local interactive report → [cv-review-report](../cv-review-report/SKILL.md)
 * Fix findings and update PR → [cv-create-pr](../cv-create-pr/SKILL.md)
 * Review during issue fix → [cv-handle-issue](../cv-handle-issue/SKILL.md)
 * CSI-specific scenarios → [cv-csi-test](../cv-csi-test/SKILL.md)

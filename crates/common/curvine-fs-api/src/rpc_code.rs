@@ -51,6 +51,9 @@ pub enum RpcCode {
     Free = 26,
     ListOptions = 27,
     GetCvMetadataSnapshotPage = 28,
+    // Expands a glob pattern into matching paths. `ListStatus` and
+    // `ListOptions` are literal: glob metacharacters are file-name characters.
+    GlobStatus = 64,
     // 29: retired (GetCvMetadataDeltaPage), do not reuse.
 
     // manager interface.
@@ -60,10 +63,9 @@ pub enum RpcCode {
     GetMountTable = 33,
     GetMountInfo = 34,
 
-    SubmitJob = 35,
-    GetJobStatus = 36,
+    // 35, 36 and 38 retired with the master job engine (job submit, job status
+    // and worker task report); load and export are transfers now. Do not reuse.
     CancelJob = 37,
-    ReportTask = 38,
     SubmitTask = 39,
     SubmitTransfer = 46,
     GetTransferStatus = 47,
@@ -96,6 +98,7 @@ pub enum RpcCode {
     EmptyTrash = 63,
 
     CreateLeaderSnapshot = 70,
+    BindMount = 71,
 
     // block interface.
     WriteBlock = 80,
@@ -124,6 +127,7 @@ impl RpcCode {
                 | Self::Exists
                 | Self::GetBlockLocations
                 | Self::ListOptions
+                | Self::GlobStatus
                 | Self::GetMountTable
                 | Self::GetMountInfo
         )
@@ -163,6 +167,7 @@ mod tests {
             RpcCode::Exists,
             RpcCode::GetBlockLocations,
             RpcCode::ListOptions,
+            RpcCode::GlobStatus,
             RpcCode::GetMountTable,
             RpcCode::GetMountInfo,
         ] {

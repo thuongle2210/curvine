@@ -14,11 +14,29 @@
 
 use curvine_error::{ErrorKind, FsError};
 use curvine_runtime::common::Utils;
-use num_enum::{FromPrimitive, IntoPrimitive};
+use num_enum::{FromPrimitive, IntoPrimitive, TryFromPrimitive};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
+use crate::{MountInfo, StorageType, TtlAction};
 
 pub const TRANSFER_TEMP_PATH_MARKER: &str = ".curvine-transfer-tmp-";
+
+/// Inode marker written when a transfer temp output is created. It lets the
+/// master TTL executor recognize a temp output that was renamed into place
+/// before its attributes could be replaced, and therefore must not be deleted
+/// by the temporary 24h policy.
+pub const TRANSFER_TEMP_XATTR: &str = "curvine.transfer.temp";
+
+/// Prefix of the failure message [`transfer_failure_message`] reports when an
+/// export's source is gone.
+///
+/// The master's journal replay inspects the progress message of a failed
+/// export to turn a vanished source into a no-op replay step, so the marker is
+/// shared instead of duplicated: rewording the message cannot silently turn
+/// every delete-while-replaying into a failed entry.
+pub const SOURCE_NOT_FOUND_MARKER: &str = "source file not found:";
 
 pub fn is_transfer_temp_path(path: &str) -> bool {
     path.contains(TRANSFER_TEMP_PATH_MARKER)
@@ -33,7 +51,7 @@ pub fn is_transfer_temp_path(path: &str) -> bool {
     Eq,
     Hash,
     IntoPrimitive,
-    FromPrimitive,
+    TryFromPrimitive,
     Serialize,
     Deserialize,
 )]
@@ -42,6 +60,28 @@ pub enum TransferKind {
     #[default]
     Load = 1,
     Export = 2,
+    /// Reconcile an fs_mode mount's Curvine metadata with its UFS (UFS source,
+    /// Curvine target). Tasks rewrite metadata only; no data is copied.
+    Resync = 3,
+}
+
+impl TransferKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Load => "load",
+            Self::Export => "export",
+            Self::Resync => "resync",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "load" => Some(Self::Load),
+            "export" => Some(Self::Export),
+            "resync" => Some(Self::Resync),
+            _ => None,
+        }
+    }
 }
 
 #[derive(
@@ -153,14 +193,62 @@ pub struct TransferCommand {
     pub submitter: String,
     pub tenant: String,
     pub options: BTreeMap<String, String>,
+    /// Explicit file list for a load job. Empty means "use source_path".
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
 }
 
 impl TransferCommand {
     pub const OVERWRITE_OPTION: &'static str = "overwrite";
     pub const REPLICAS_OPTION: &'static str = "replicas";
+    /// Resync only: plan and count without changing Curvine metadata.
+    pub const DRY_RUN_OPTION: &'static str = "dry_run";
+    /// Resync only: copy the data of every entry the resync creates, instead
+    /// of leaving it as UFS-only metadata to be read through on first access.
+    pub const LOAD_OPTION: &'static str = "load";
+    /// Per-job overrides of the mount's create policy, carried by the
+    /// submitting client (see [`Self::apply_mount_policy`]).
+    pub const TTL_MS_OPTION: &'static str = "ttl_ms";
+    pub const TTL_ACTION_OPTION: &'static str = "ttl_action";
+    pub const BLOCK_SIZE_OPTION: &'static str = "block_size";
+    pub const STORAGE_TYPE_OPTION: &'static str = "storage_type";
+    /// Version stamped into file-list request ids. Bump it together with any
+    /// change to [`Self::files_digest`] so request ids persisted by an older
+    /// build stay distinguishable.
+    pub const FILES_REQUEST_ID_VERSION: &'static str = "v2";
 
     pub fn job_key(&self) -> String {
-        format!("{:?}:{}:{}", self.kind, self.source_path, self.target_path)
+        let key = format!("{:?}:{}:{}", self.kind, self.source_path, self.target_path);
+        match self.files_digest() {
+            Some(digest) => format!("{key}:files={digest}"),
+            None => key,
+        }
+    }
+
+    pub fn files_digest(&self) -> Option<String> {
+        if self.files.is_empty() {
+            return None;
+        }
+        // Length-prefix every entry: joining with "\n" would give ["a\nb"] and
+        // ["a", "b"] the same digest, collapsing two different submissions
+        // into one idempotency key. REST request ids stamp this digest with
+        // FILES_REQUEST_ID_VERSION; legacy_files_digest keeps the pre-upgrade
+        // encoding so a retry spanning the upgrade still resolves.
+        let mut canonical = String::new();
+        for file in &self.files {
+            let _ = write!(canonical, "{}:{}", file.len(), file);
+        }
+        Some(Utils::md5(canonical))
+    }
+
+    /// The file-list digest older builds produced (entries joined with "\n").
+    /// Used only to resolve a retry of a submit accepted before the digest was
+    /// versioned; never use it for new request ids.
+    pub fn legacy_files_digest(&self) -> Option<String> {
+        if self.files.is_empty() {
+            return None;
+        }
+        Some(Utils::md5(self.files.join("\n")))
     }
 
     pub fn default_client_request_id(
@@ -248,12 +336,134 @@ impl TransferCommand {
         self.options
             .insert(Self::REPLICAS_OPTION.to_string(), replicas.to_string());
     }
+
+    pub fn dry_run(&self) -> bool {
+        self.options
+            .get(Self::DRY_RUN_OPTION)
+            .and_then(|value| value.parse::<bool>().ok())
+            .unwrap_or(false)
+    }
+
+    pub fn load(&self) -> bool {
+        self.options
+            .get(Self::LOAD_OPTION)
+            .and_then(|value| value.parse::<bool>().ok())
+            .unwrap_or(false)
+    }
+
+    /// Resync only: also load the data of the entries the resync creates.
+    pub fn with_load(mut self, load: bool) -> Self {
+        if load {
+            self.options
+                .insert(Self::LOAD_OPTION.to_string(), "true".to_string());
+        } else {
+            self.options.remove(Self::LOAD_OPTION);
+        }
+        self
+    }
+
+    /// A resync of the UFS directory (or object) `ufs_path` into `cv_path`.
+    ///
+    /// Every call gets a fresh request id: a resync reconciles the state of
+    /// the UFS *now*, so a finished run must never be replayed for a new
+    /// request. A second submission while one is still active for the same
+    /// paths is refused by the job-key check instead.
+    pub fn resync(
+        ufs_path: impl Into<String>,
+        cv_path: impl Into<String>,
+        dry_run: bool,
+        submitter: impl Into<String>,
+    ) -> Self {
+        let mut options = BTreeMap::new();
+        if dry_run {
+            options.insert(Self::DRY_RUN_OPTION.to_string(), "true".to_string());
+        }
+        Self {
+            kind: TransferKind::Resync,
+            source_path: ufs_path.into(),
+            target_path: cv_path.into(),
+            client_request_id: format!("resync_{}", Utils::uuid()),
+            submitter: submitter.into(),
+            tenant: String::new(),
+            options,
+            files: Vec::new(),
+        }
+    }
+
+    pub fn ttl_ms(&self) -> Option<i64> {
+        self.options
+            .get(Self::TTL_MS_OPTION)
+            .and_then(|value| value.parse::<i64>().ok())
+    }
+
+    pub fn ttl_action(&self) -> Option<TtlAction> {
+        self.options
+            .get(Self::TTL_ACTION_OPTION)
+            .and_then(|value| TtlAction::try_from(value.as_str()).ok())
+    }
+
+    pub fn block_size(&self) -> Option<i64> {
+        self.options
+            .get(Self::BLOCK_SIZE_OPTION)
+            .and_then(|value| value.parse::<i64>().ok())
+            .filter(|block_size| *block_size > 0)
+    }
+
+    pub fn storage_type(&self) -> Option<StorageType> {
+        self.options
+            .get(Self::STORAGE_TYPE_OPTION)
+            .and_then(|value| StorageType::try_from(value.as_str()).ok())
+    }
+
+    /// Carries a mount's create policy on the command.
+    ///
+    /// The transfer service picks its policy from the mount it resolves for the
+    /// job, and an automatic cache load submits the *canonical* target so a
+    /// view and its source share one job key. Without this the load would use
+    /// the source's policy even when it was triggered through a view; the
+    /// command's options are the per-job overrides that keep the view's policy
+    /// on a shared job. The policy is deliberately **not** part of the request
+    /// id: a source and its views must share one job key, and a concurrent
+    /// load with a different policy is joined by waiting on the inode (see
+    /// `UnifiedFileSystem::wait_job_complete`).
+    pub fn apply_mount_policy(&mut self, mount: &MountInfo) {
+        self.options
+            .insert(Self::TTL_MS_OPTION.to_string(), mount.ttl_ms.to_string());
+        self.options.insert(
+            Self::TTL_ACTION_OPTION.to_string(),
+            format!("{:?}", mount.ttl_action),
+        );
+        if let Some(block_size) = mount.block_size {
+            self.options
+                .insert(Self::BLOCK_SIZE_OPTION.to_string(), block_size.to_string());
+        }
+        if let Some(replicas) = mount.replicas {
+            self.set_replicas(replicas);
+        }
+        if let Some(storage_type) = mount.storage_type {
+            self.options.insert(
+                Self::STORAGE_TYPE_OPTION.to_string(),
+                storage_type.as_str_name().to_string(),
+            );
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransferProgress {
     pub loaded_size: i64,
     pub total_size: i64,
+    /// Files that need transferring (planned tasks), excluding skipped ones.
+    #[serde(default)]
+    pub total_files: u64,
+    /// Planned files that have completed.
+    #[serde(default)]
+    pub loaded_files: u64,
+    /// Files skipped by an incremental plan (`--refresh`), not part of `total_files`.
+    #[serde(default)]
+    pub skipped_files: u64,
+    #[serde(default)]
+    pub skipped_size: i64,
     pub update_time: i64,
     pub message: String,
 }
@@ -264,7 +474,9 @@ pub struct TransferJobRecord {
     pub job_id: String,
     pub run_id: u64,
     pub kind: TransferKind,
+    /// Primary input; multi-input specs belong in `spec_blob`.
     pub source_path: String,
+    /// Primary output used for display and target-conflict checks.
     pub target_path: String,
     pub command_json: String,
     pub mount_snapshot_json: String,
@@ -282,6 +494,11 @@ pub struct TransferJobRecord {
     pub tenant: String,
     pub created_at: i64,
     pub updated_at: i64,
+    /// Zero denotes a legacy job with no opaque spec.
+    #[serde(default)]
+    pub spec_version: u32,
+    #[serde(default)]
+    pub spec_blob: Vec<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -303,6 +520,10 @@ pub struct TransferTaskRecord {
     pub last_report_at: i64,
     pub stale_deadline_at: i64,
     pub updated_at: i64,
+    #[serde(default)]
+    pub spec_blob: Vec<u8>,
+    #[serde(default)]
+    pub result_json: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -325,70 +546,94 @@ pub struct TransferTaskCounts {
     pub completed_size: i64,
 }
 
+/// Incremental task summary so callers can aggregate task rows page by page
+/// without materializing a whole job's task table in memory.
+#[derive(Clone, Debug)]
+pub struct TransferSummaryAccumulator {
+    summary: TransferTaskSummary,
+    first_error: String,
+    last_message: String,
+}
+
+impl TransferSummaryAccumulator {
+    pub fn new(update_time: i64) -> Self {
+        Self {
+            summary: TransferTaskSummary {
+                progress: TransferProgress {
+                    update_time,
+                    ..Default::default()
+                },
+                counts: TransferTaskCounts::default(),
+                has_task: false,
+                has_failed: false,
+                all_completed: true,
+            },
+            first_error: String::new(),
+            last_message: String::new(),
+        }
+    }
+
+    pub fn push(&mut self, task: &TransferTaskRecord) {
+        self.summary.has_task = true;
+        self.summary.has_failed |= task.state == TransferTaskState::Failed;
+        self.summary.all_completed &= task.state == TransferTaskState::Completed;
+        self.summary.progress.loaded_size += task.progress.loaded_size;
+        self.summary.progress.total_size += task.progress.total_size;
+
+        match task.state {
+            TransferTaskState::Pending => self.summary.counts.pending += 1,
+            TransferTaskState::Running => self.summary.counts.running += 1,
+            TransferTaskState::Completed => {
+                self.summary.counts.completed += 1;
+                self.summary.counts.completed_size += task.progress.loaded_size.max(0);
+            }
+            TransferTaskState::Failed => self.summary.counts.failed += 1,
+            TransferTaskState::Canceled => self.summary.counts.canceled += 1,
+            TransferTaskState::Stale => self.summary.counts.stale += 1,
+        }
+
+        if !task.progress.message.is_empty() {
+            self.last_message = task.progress.message.clone();
+        }
+        if task.state == TransferTaskState::Failed
+            && self.first_error.is_empty()
+            && !task.progress.message.is_empty()
+        {
+            self.first_error = task.progress.message.clone();
+        }
+    }
+
+    pub fn finish(mut self) -> TransferTaskSummary {
+        if self.summary.counts.failed > 0 {
+            let first_error = if self.first_error.is_empty() {
+                "transfer task failed".to_string()
+            } else {
+                self.first_error
+            };
+            self.summary.progress.message = format!(
+                "{} transfer task(s) failed: {}",
+                self.summary.counts.failed,
+                normalize_summary_message(&first_error)
+            );
+        } else {
+            self.summary.progress.message = self.last_message;
+        }
+        self.summary
+    }
+}
+
 pub fn summarize_transfer_tasks<'a>(
     tasks: impl IntoIterator<Item = &'a TransferTaskRecord>,
     update_time: i64,
 ) -> TransferTaskSummary {
-    let mut summary = TransferTaskSummary {
-        progress: TransferProgress {
-            update_time,
-            ..Default::default()
-        },
-        counts: TransferTaskCounts::default(),
-        has_task: false,
-        has_failed: false,
-        all_completed: true,
-    };
-    let mut failed_count = 0;
-    let mut first_error = String::new();
-    let mut last_message = String::new();
-
+    let mut accumulator = TransferSummaryAccumulator::new(update_time);
     for task in tasks {
-        summary.has_task = true;
-        summary.has_failed |= task.state == TransferTaskState::Failed;
-        summary.all_completed &= task.state == TransferTaskState::Completed;
-        summary.progress.loaded_size += task.progress.loaded_size;
-        summary.progress.total_size += task.progress.total_size;
-
-        match task.state {
-            TransferTaskState::Pending => summary.counts.pending += 1,
-            TransferTaskState::Running => summary.counts.running += 1,
-            TransferTaskState::Completed => {
-                summary.counts.completed += 1;
-                summary.counts.completed_size += task.progress.loaded_size.max(0);
-            }
-            TransferTaskState::Failed => summary.counts.failed += 1,
-            TransferTaskState::Canceled => summary.counts.canceled += 1,
-            TransferTaskState::Stale => summary.counts.stale += 1,
-        }
-
-        if !task.progress.message.is_empty() {
-            last_message = task.progress.message.clone();
-        }
-        if task.state == TransferTaskState::Failed {
-            failed_count += 1;
-            if first_error.is_empty() && !task.progress.message.is_empty() {
-                first_error = task.progress.message.clone();
-            }
-        }
+        accumulator.push(task);
     }
-
-    if failed_count > 0 {
-        if first_error.is_empty() {
-            first_error = "transfer task failed".to_string();
-        }
-        summary.progress.message = format!(
-            "{} transfer task(s) failed: {}",
-            failed_count,
-            normalize_summary_message(&first_error)
-        );
-    } else {
-        summary.progress.message = last_message;
-    }
-    summary
+    accumulator.finish()
 }
 
-fn normalize_summary_message(message: &str) -> String {
+pub fn normalize_summary_message(message: &str) -> String {
     message
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -419,6 +664,17 @@ pub struct TransferStateUpdate {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransferPlanningProgress {
+    pub job_id: String,
+    pub run_id: u64,
+    pub owner: String,
+    pub lease_epoch: u64,
+    pub discovered_files: u64,
+    pub discovered_size: i64,
+    pub now_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskAttemptStart {
     pub job_id: String,
     pub run_id: u64,
@@ -433,6 +689,28 @@ pub struct TaskAttemptStart {
     pub stale_deadline_at: i64,
 }
 
+/// Opaque plugin output. Large results are written by the plugin and reported by reference.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TransferTaskResult {
+    Inline(Vec<u8>),
+    Reference { reference: String, size: u64 },
+}
+
+impl TransferTaskResult {
+    pub fn into_wire_fields(
+        result: Option<Self>,
+    ) -> (Option<Vec<u8>>, Option<String>, Option<u64>) {
+        match result {
+            Some(Self::Inline(bytes)) => {
+                let size = bytes.len() as u64;
+                (Some(bytes), None, Some(size))
+            }
+            Some(Self::Reference { reference, size }) => (None, Some(reference), Some(size)),
+            None => (None, None, None),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TransferTaskReport {
     pub job_id: String,
@@ -443,6 +721,9 @@ pub struct TransferTaskReport {
     pub worker_session_id: String,
     pub state: TransferTaskState,
     pub progress: TransferProgress,
+    pub result_inline: Option<Vec<u8>>,
+    pub result_ref: Option<String>,
+    pub result_size: Option<u64>,
     pub now_ms: i64,
     pub stale_deadline_at: i64,
 }
@@ -453,6 +734,8 @@ pub struct TransferListFilter {
     pub state: Option<TransferState>,
     pub submitter: Option<String>,
     pub tenant: Option<String>,
+    /// Case-insensitive substring match on target_path.
+    pub path: Option<String>,
     pub limit: usize,
     pub offset: usize,
 }
@@ -477,7 +760,54 @@ impl TransferTenantSummary {
 
 #[cfg(test)]
 mod tests {
-    use super::{TransferCommand, TransferKind};
+    use super::{transfer_failure_message, TransferCommand, TransferKind, SOURCE_NOT_FOUND_MARKER};
+    use curvine_error::FsError;
+
+    /// The master's journal replay skips a failed export whose message carries
+    /// this marker (a source deleted after the entry was applied). A reworded
+    /// message must keep the marker, or the replay fails forever.
+    #[test]
+    fn vanished_export_source_keeps_the_replay_marker() {
+        for err in [
+            FsError::file_not_found("/curvine/a"),
+            FsError::file_expired("/curvine/a"),
+        ] {
+            let message =
+                transfer_failure_message(TransferKind::Export, "/curvine/a", "s3://bucket/a", &err);
+            assert!(
+                message.contains(SOURCE_NOT_FOUND_MARKER),
+                "export FileNotFound/Expired message lost the replay marker: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn mount_policy_travels_on_the_command() {
+        let mount = crate::MountInfo {
+            ttl_ms: 3_600_000,
+            ttl_action: crate::TtlAction::Free,
+            block_size: Some(8 * 1024 * 1024),
+            replicas: Some(3),
+            storage_type: Some(crate::StorageType::Ssd),
+            ..Default::default()
+        };
+        let mut command = TransferCommand {
+            kind: TransferKind::Load,
+            source_path: "s3://bucket/a".to_string(),
+            target_path: "/data/a".to_string(),
+            client_request_id: "job_shared".to_string(),
+            ..Default::default()
+        };
+        command.apply_mount_policy(&mount);
+        // The policy is a per-job override, not part of the job identity: a
+        // source and its view must keep the same key.
+        assert_eq!(command.client_request_id, "job_shared");
+        assert_eq!(command.ttl_ms(), Some(3_600_000));
+        assert_eq!(command.ttl_action(), Some(crate::TtlAction::Free));
+        assert_eq!(command.block_size(), Some(8 * 1024 * 1024));
+        assert_eq!(command.replicas(), Some(3));
+        assert_eq!(command.storage_type(), Some(crate::StorageType::Ssd));
+    }
 
     #[test]
     fn overwrite_changes_default_client_request_id() {
@@ -496,6 +826,57 @@ mod tests {
 
         assert_ne!(overwrite, no_overwrite);
     }
+
+    #[test]
+    fn files_digest_does_not_confuse_newline_boundaries() {
+        let single_multiline = TransferCommand {
+            files: vec!["a\nb".to_string()],
+            ..Default::default()
+        };
+        let two_entries = TransferCommand {
+            files: vec!["a".to_string(), "b".to_string()],
+            ..Default::default()
+        };
+
+        assert_ne!(single_multiline.files_digest(), two_entries.files_digest());
+    }
+
+    #[test]
+    fn files_digest_is_stable_but_order_sensitive() {
+        let forward = TransferCommand {
+            files: vec!["a".to_string(), "b".to_string()],
+            ..Default::default()
+        };
+        let same = TransferCommand {
+            files: vec!["a".to_string(), "b".to_string()],
+            ..Default::default()
+        };
+        let reversed = TransferCommand {
+            files: vec!["b".to_string(), "a".to_string()],
+            ..Default::default()
+        };
+
+        assert_eq!(forward.files_digest(), same.files_digest());
+        assert_ne!(forward.files_digest(), reversed.files_digest());
+        assert_eq!(TransferCommand::default().files_digest(), None);
+    }
+
+    #[test]
+    fn files_digest_is_versioned_against_the_legacy_encoding() {
+        use curvine_runtime::common::Utils;
+
+        let two_entries = TransferCommand {
+            files: vec!["a".to_string(), "b".to_string()],
+            ..Default::default()
+        };
+
+        assert_eq!(two_entries.legacy_files_digest(), Some(Utils::md5("a\nb")));
+        assert_ne!(
+            two_entries.files_digest(),
+            two_entries.legacy_files_digest()
+        );
+        assert_eq!(TransferCommand::default().legacy_files_digest(), None);
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -509,14 +890,13 @@ pub fn transfer_failure_message(
     target_path: &str,
     err: &FsError,
 ) -> String {
-    let source_label = match kind {
-        TransferKind::Load => "source object",
-        TransferKind::Export => "source file",
-    };
     match err.kind() {
-        ErrorKind::FileNotFound | ErrorKind::Expired => {
-            format!("{source_label} not found: {source_path}")
-        }
+        ErrorKind::FileNotFound | ErrorKind::Expired => match kind {
+            TransferKind::Export => format!("{SOURCE_NOT_FOUND_MARKER} {source_path}"),
+            TransferKind::Load | TransferKind::Resync => {
+                format!("source object not found: {source_path}")
+            }
+        },
         ErrorKind::FileAlreadyExists => format!("target already exists: {target_path}"),
         ErrorKind::ParentNotDir | ErrorKind::NotADirectory => {
             format!("target parent is not a directory: {target_path}")

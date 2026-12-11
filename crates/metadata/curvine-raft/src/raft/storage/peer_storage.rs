@@ -18,13 +18,14 @@ use crate::raft::snapshot::{SnapshotFetcher, SnapshotState};
 use crate::raft::storage::{AppStorage, ApplyMsg, LogStorage};
 use crate::raft::{LibRaftResult, RaftClient, RaftError, RaftResult};
 use curvine_core_error::err_box;
-use curvine_runtime::common::TimeSpent;
+use curvine_runtime::common::{FileUtils, TimeSpent};
 use curvine_runtime::runtime::{GroupExecutor, JobCtl, JobState, RpcRuntime, Runtime};
 use log::{error, info, warn};
 use prost::Message;
 use raft::eraftpb::{ConfState, Entry, HardState, Snapshot};
 use raft::{GetEntriesContext, RaftState, StateRole, Storage};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::sync::oneshot;
 
 // raft log packaging class
@@ -69,7 +70,20 @@ where
     }
 
     pub fn append(&self, entries: &[Entry]) -> RaftResult<()> {
-        self.log_store.append(entries)
+        crate::fault_point! {
+            sync,
+            name: "raft.storage.before_append",
+            description: "Before raft log entries are persisted",
+            context: {"node" => self.id as i64, "entries" => entries.len() as i64},
+        }
+        let result = self.log_store.append(entries);
+        crate::fault_point! {
+            sync,
+            name: "raft.storage.after_append",
+            description: "After raft log entries are persisted",
+            context: {"node" => self.id as i64, "entries" => entries.len() as i64},
+        }
+        result
     }
 
     pub fn set_entries(&self, entries: &[Entry]) -> RaftResult<()> {
@@ -85,13 +99,45 @@ where
     }
 
     pub fn set_hard_state(&self, hard_state: &HardState) -> RaftResult<()> {
+        crate::fault_point! {
+            sync,
+            name: "raft.storage.before_hard_state",
+            description: "Before term/vote/commit are persisted",
+            context: {
+                "node" => self.id as i64,
+                "term" => hard_state.term as i64,
+                "commit" => hard_state.commit as i64,
+            },
+        }
         self.log_store.set_hard_state(hard_state)?;
+        crate::fault_point! {
+            sync,
+            name: "raft.storage.after_hard_state",
+            description: "After term/vote/commit are persisted",
+            context: {
+                "node" => self.id as i64,
+                "term" => hard_state.term as i64,
+                "commit" => hard_state.commit as i64,
+            },
+        }
         self.app_store.hard_state_changed(hard_state);
         Ok(())
     }
 
     pub fn set_hard_state_commit(&self, commit: u64) -> RaftResult<()> {
+        crate::fault_point! {
+            sync,
+            name: "raft.storage.before_commit",
+            description: "Before an advanced commit index is persisted",
+            context: {"node" => self.id as i64, "commit" => commit as i64},
+        }
         let hard_state = self.log_store.set_hard_state_commit(commit)?;
+        crate::fault_point! {
+            sync,
+            name: "raft.storage.after_commit",
+            description: "After an advanced commit index is persisted",
+            context: {"node" => self.id as i64, "commit" => commit as i64},
+        }
         self.app_store.hard_state_changed(&hard_state);
         Ok(())
     }
@@ -109,7 +155,20 @@ where
     }
 
     pub async fn apply_propose(&self, wait: bool, apply_msg: ApplyMsg) -> RaftResult<()> {
-        self.app_store.apply(wait, apply_msg).await
+        crate::fault_point! {
+            async,
+            name: "raft.storage.before_apply_dispatch",
+            description: "Before a committed entry is handed to the apply worker",
+            context: {"node" => self.id as i64, "wait" => wait},
+        }
+        let result = self.app_store.apply(wait, apply_msg).await;
+        crate::fault_point! {
+            async,
+            name: "raft.storage.after_apply_dispatch",
+            description: "After a committed entry was handed to the apply worker",
+            context: {"node" => self.id as i64, "wait" => wait},
+        }
+        result
     }
 
     /// Scan log entries in [low, high). Used to get committed-but-not-applied entries for replay.
@@ -199,16 +258,36 @@ where
         let ps = self.clone();
         let job = move || {
             let data = SnapshotData::decode(snapshot.get_data())?;
+            let snapshot_id = data.snapshot_id;
+            let _ = snapshot_id; // read only by fault-injection contexts
             let mut spend = TimeSpent::new();
 
+            crate::fault_point! {
+                sync,
+                name: "raft.snapshot.install.before_fetch",
+                description: "Before a follower downloads a snapshot",
+                context: {"node" => ps.id as i64, "snapshot_id" => snapshot_id as i64},
+            }
             let fetcher = ps.create_fetcher(data)?;
 
             let mut data = ps.rt.block_on(fetcher.fetch())?;
             data.node_id = ps.id;
             let download_ms = spend.used_ms();
             spend.reset();
+            crate::fault_point! {
+                sync,
+                name: "raft.snapshot.install.after_fetch",
+                description: "After a follower downloaded a snapshot",
+                context: {"node" => ps.id as i64, "snapshot_id" => snapshot_id as i64},
+            }
 
             snapshot.data = data.encode_to_vec();
+            crate::fault_point! {
+                sync,
+                name: "raft.snapshot.install.before_log_apply",
+                description: "Before the raft log store installs a snapshot",
+                context: {"node" => ps.id as i64, "snapshot_id" => snapshot_id as i64},
+            }
             if let Err(e) = ps.log_store.apply_snapshot(snapshot) {
                 return if e.is_snapshot_out_of_date() {
                     warn!("{}, skip apply; local state is already newer", e);
@@ -217,8 +296,26 @@ where
                     Err(e)
                 };
             }
+            crate::fault_point! {
+                sync,
+                name: "raft.snapshot.install.after_log_apply",
+                description: "After the raft log store installed a snapshot",
+                context: {"node" => ps.id as i64, "snapshot_id" => snapshot_id as i64},
+            }
 
+            crate::fault_point! {
+                sync,
+                name: "raft.snapshot.install.before_app_apply",
+                description: "Before the metadata store applies a snapshot",
+                context: {"node" => ps.id as i64, "snapshot_id" => snapshot_id as i64},
+            }
             ps.rt.block_on(ps.app_store.apply_snapshot(data.clone()))?;
+            crate::fault_point! {
+                sync,
+                name: "raft.snapshot.install.after_app_apply",
+                description: "After the metadata store applied a snapshot",
+                context: {"node" => ps.id as i64, "snapshot_id" => snapshot_id as i64},
+            }
             let apply_ms = spend.used_ms();
 
             info!(
@@ -250,10 +347,40 @@ where
         let job = move || {
             let cost = TimeSpent::new();
 
+            crate::fault_point! {
+                sync,
+                name: "raft.snapshot.create.before",
+                description: "Before a follower creates a metadata snapshot",
+                context: {"node" => id as i64},
+            }
             let mut snap_data = rt.block_on(app_store.create_snapshot())?;
             snap_data.node_id = id;
+            crate::fault_point! {
+                sync,
+                name: "raft.snapshot.create.after_app_snapshot",
+                description: "After the metadata store produced a snapshot",
+                context: {"node" => id as i64, "snapshot_id" => snap_data.snapshot_id as i64},
+            }
             log_store.create_snapshot(snap_data.clone())?;
+            crate::fault_point! {
+                sync,
+                name: "raft.snapshot.create.after_log_snapshot",
+                description: "After the log store registered a snapshot",
+                context: {"node" => id as i64, "snapshot_id" => snap_data.snapshot_id as i64},
+            }
+            crate::fault_point! {
+                sync,
+                name: "raft.snapshot.create.before_compact",
+                description: "Before the log is compacted behind a snapshot",
+                context: {"node" => id as i64, "snapshot_id" => snap_data.snapshot_id as i64},
+            }
             log_store.compact(snap_data.fsm_state.compact_upto(None))?;
+            crate::fault_point! {
+                sync,
+                name: "raft.snapshot.create.after_compact",
+                description: "After the log is compacted behind a snapshot",
+                context: {"node" => id as i64, "snapshot_id" => snap_data.snapshot_id as i64},
+            }
 
             info!(
                 "create new snapshot, dir {}, fsm_state: {:?}, used {} ms",
@@ -282,10 +409,75 @@ where
         snapshot: SnapshotData,
         min_commit: Option<u64>,
     ) -> RaftResult<bool> {
+        // Never make this member's restart depend on another member's
+        // checkpoint: the owner purges checkpoints behind
+        // `retain_checkpoint_num`, and an unavailable owner would then keep
+        // this member from starting and from serving a joining member. Take a
+        // private copy and register that instead.
+        if snapshot.node_id != self.id && snapshot.files_data.is_some() {
+            if let Some(latest) = self.log_store.latest_snapshot()? {
+                let registered_index = latest.get_metadata().index;
+                let reported_index = snapshot.fsm_state.applied.index;
+                if reported_index < registered_index {
+                    return Ok(false);
+                }
+                if reported_index == registered_index {
+                    // Same index: only worth adopting when the registered copy
+                    // is still a peer's directory.
+                    let owned = SnapshotData::decode(latest.data.as_ref())
+                        .map(|registered| registered.node_id == self.id)
+                        .unwrap_or(false);
+                    if owned {
+                        return Ok(false);
+                    }
+                }
+            }
+
+            let ps = self.clone();
+            let snapshot_id = snapshot.snapshot_id;
+            let owner = snapshot.node_id;
+            // The adoption can take as long as the checkpoint is large; never
+            // block the raft driver on a full executor queue.
+            let spawned = self.executor.try_spawn(move || {
+                if let Err(e) = ps.adopt_peer_snapshot(snapshot, min_commit) {
+                    warn!(
+                        "adopt snapshot {} from node {} failed: {}",
+                        snapshot_id, owner, e
+                    );
+                }
+            });
+            return match spawned {
+                Ok(()) => Ok(true),
+                Err(e) => {
+                    warn!(
+                        "adopt snapshot {} from node {} not queued: {}",
+                        snapshot_id, owner, e
+                    );
+                    Ok(false)
+                }
+            };
+        }
+
         let spent = TimeSpent::new();
 
         let store = self.log_store.clone();
+        crate::fault_point! {
+            sync,
+            name: "raft.snapshot.register.before",
+            description: "Before the leader registers a reported snapshot",
+            context: {"node" => self.id as i64, "snapshot_id" => snapshot.snapshot_id as i64},
+        }
         let accepted = store.register_snapshot(snapshot.clone())?;
+        crate::fault_point! {
+            sync,
+            name: "raft.snapshot.register.after",
+            description: "After the leader registers a reported snapshot",
+            context: {
+                "node" => self.id as i64,
+                "snapshot_id" => snapshot.snapshot_id as i64,
+                "accepted" => accepted,
+            },
+        }
         info!(
             "register snapshot from node id {}, accepted {}, node addr {}, dir {}, fsm_state {:?} cost {}ms",
             snapshot.node_id,
@@ -297,14 +489,155 @@ where
         );
 
         if accepted {
+            let compact_index = snapshot.fsm_state.compact_upto(min_commit);
             self.executor.spawn(move || {
-                if let Err(e) = store.compact(snapshot.fsm_state.compact_upto(min_commit)) {
-                    warn!("log store compact failed: {}", e);
-                }
+                Self::compact_after_registration(&store, compact_index);
             })?;
         }
 
         Ok(accepted)
+    }
+
+    /// Download a checkpoint another member reported and register this
+    /// member's own copy of it. Runs off the raft driver thread: the download
+    /// may take as long as the checkpoint is large.
+    fn adopt_peer_snapshot(
+        &self,
+        snapshot: SnapshotData,
+        min_commit: Option<u64>,
+    ) -> RaftResult<()> {
+        let snapshot_id = snapshot.snapshot_id;
+        let owner = snapshot.node_id;
+
+        // The owner just reported this checkpoint, so a failure is almost
+        // always transient (RPC retry window). Retry a few times instead of
+        // losing the report until the owner creates its next snapshot.
+        const ADOPT_ATTEMPTS: u32 = 3;
+        let mut fetched = None;
+        let mut last_error = None;
+        for attempt in 1..=ADOPT_ATTEMPTS {
+            match self.create_fetcher(snapshot.clone()) {
+                Ok(fetcher) => match self.rt.block_on(fetcher.fetch()) {
+                    Ok(data) => {
+                        fetched = Some(data);
+                        break;
+                    }
+                    Err(e) => last_error = Some(e),
+                },
+                Err(e) => last_error = Some(e),
+            }
+
+            warn!(
+                "adopt snapshot {} from node {} attempt {}/{} failed: {}",
+                snapshot_id,
+                owner,
+                attempt,
+                ADOPT_ATTEMPTS,
+                last_error
+                    .as_ref()
+                    .map(|e| e.to_string())
+                    .unwrap_or_default()
+            );
+            if attempt < ADOPT_ATTEMPTS {
+                std::thread::sleep(Duration::from_secs(attempt as u64));
+            }
+        }
+        let Some(mut data) = fetched else {
+            return Err(last_error
+                .unwrap_or_else(|| RaftError::other("snapshot adoption produced no data".into())));
+        };
+
+        data.node_id = self.id;
+        let data_dir = data.data_dir();
+        let result = self.install_adopted_snapshot(data, owner, min_commit);
+        if result.is_err() {
+            let _ = FileUtils::delete_path(&data_dir, true);
+        }
+        result
+    }
+
+    fn install_adopted_snapshot(
+        &self,
+        data: SnapshotData,
+        owner: u64,
+        min_commit: Option<u64>,
+    ) -> RaftResult<()> {
+        let snapshot_id = data.snapshot_id;
+        let data_dir = data.data_dir();
+        let fsm_state = data.fsm_state.clone();
+        let compact_index = data.fsm_state.compact_upto(min_commit);
+        let spent = TimeSpent::new();
+
+        crate::fault_point! {
+            sync,
+            name: "raft.snapshot.adopt.before",
+            description: "Before a member adopts a peer snapshot as its own copy",
+            context: {"node" => self.id as i64, "snapshot_id" => snapshot_id as i64, "owned" => true},
+        }
+        let previous = self.log_store.replace_snapshot_data(data)?;
+        crate::fault_point! {
+            sync,
+            name: "raft.snapshot.adopt.after",
+            description: "After a member adopted a peer snapshot as its own copy",
+            context: {
+                "node" => self.id as i64,
+                "snapshot_id" => snapshot_id as i64,
+                "accepted" => previous.is_some(),
+                "owned" => true,
+            },
+        }
+
+        let Some(previous) = previous else {
+            // A newer report was registered while this copy was downloading.
+            warn!(
+                "snapshot {} from node {} is older than the snapshot registered meanwhile, discarded",
+                snapshot_id, owner
+            );
+            let _ = FileUtils::delete_path(&data_dir, true);
+            return Ok(());
+        };
+
+        // The superseded registration is no longer referenced. Reclaim the copy
+        // this member made for it; a peer-owned directory is left alone.
+        let previous_dir = previous.data_dir();
+        if previous.node_id == self.id && !previous_dir.is_empty() && previous_dir != data_dir {
+            if let Err(e) = FileUtils::delete_path(&previous_dir, true) {
+                warn!(
+                    "delete superseded adopted snapshot {} failed: {}",
+                    previous_dir, e
+                );
+            }
+        }
+
+        info!(
+            "adopted snapshot {} from node {}, dir {}, fsm_state {:?} cost {}ms",
+            snapshot_id,
+            self.client.get_addr_string(owner),
+            data_dir,
+            fsm_state,
+            spent.used_ms()
+        );
+
+        Self::compact_after_registration(&self.log_store, compact_index);
+        Ok(())
+    }
+
+    fn compact_after_registration<L: LogStorage>(store: &L, compact_index: u64) {
+        crate::fault_point! {
+            sync,
+            name: "raft.snapshot.register.before_compact",
+            description: "Before the leader compacts behind a reported snapshot",
+            context: {"compact_index" => compact_index as i64},
+        }
+        if let Err(e) = store.compact(compact_index) {
+            warn!("log store compact failed: {}", e);
+        }
+        crate::fault_point! {
+            sync,
+            name: "raft.snapshot.register.after_compact",
+            description: "After the leader compacts behind a reported snapshot",
+            context: {"compact_index" => compact_index as i64},
+        }
     }
 
     pub fn create_fetcher(&self, data: SnapshotData) -> RaftResult<SnapshotFetcher> {

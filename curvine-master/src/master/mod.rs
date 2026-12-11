@@ -19,10 +19,10 @@ use curvine_raft::raft::storage::RocksLogStorage;
 use curvine_raft::raft::RaftJournal;
 use curvine_runtime::sync::ArcRwLock;
 
-pub mod meta;
+pub(crate) mod metadata_codec;
+pub(crate) use self::metadata_codec::MetadataCodec;
 
-mod job;
-pub use self::job::*;
+pub mod meta;
 
 pub mod replication;
 
@@ -44,6 +44,8 @@ pub use self::master_metrics::*;
 
 mod router_handler;
 pub use self::router_handler::*;
+
+mod mount_http;
 
 pub use curvine_data_transfer::RpcContext;
 
