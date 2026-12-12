@@ -19,12 +19,14 @@ use tokio::net::TcpStream;
 
 use crate::handler::FrameBuf;
 use crate::message::{self, Message, RefMessage};
+use crate::server::rpc_metrics::{RpcConnectionMetrics, RpcStage, RpcWriteMode};
 use crate::IOUtils;
 use curvine_io::{DataSlice, IOResult};
 
 pub struct WriteFrame {
     io: WriteHalf<TcpStream>,
     buf: FrameBuf,
+    metrics: Option<RpcConnectionMetrics>,
 }
 
 impl WriteFrame {
@@ -36,8 +38,17 @@ impl WriteFrame {
     // 1 MiB. Break-even lies between 16 and 32 KiB.
     const MAX_COALESCE: usize = 16 * 1024;
 
+    #[cfg(test)]
     pub(crate) fn new(io: WriteHalf<TcpStream>, buf: FrameBuf) -> Self {
-        Self { io, buf }
+        Self::with_metrics(io, buf, None)
+    }
+
+    pub(crate) fn with_metrics(
+        io: WriteHalf<TcpStream>,
+        buf: FrameBuf,
+        metrics: Option<RpcConnectionMetrics>,
+    ) -> Self {
+        Self { io, buf, metrics }
     }
 
     /// Half-close the connection. The peer reads EOF and closes its end, so
@@ -53,6 +64,11 @@ impl WriteFrame {
             data => data.as_slice(),
         };
         let total = msg.total_len();
+        let mode = if data.is_empty() {
+            RpcWriteMode::Empty
+        } else {
+            RpcWriteMode::Memory
+        };
 
         // The peer rejects any frame above MAX_FRAME_SIZE when decoding
         // (rpc_message.rs). `total_len()` includes the 4-byte length prefix,
@@ -72,7 +88,16 @@ impl WriteFrame {
             );
         }
 
-        if total <= Self::MAX_COALESCE {
+        let sampled = self
+            .metrics
+            .as_ref()
+            .is_some_and(|metrics| metrics.sample_message(msg));
+        let serialize = self
+            .metrics
+            .as_ref()
+            .filter(|_| sampled)
+            .map(|metrics| metrics.timer(RpcStage::ResponseSerialize));
+        let result = if total <= Self::MAX_COALESCE {
             msg.encode_protocol(&mut *self.buf);
             if let Some(h) = &msg.header {
                 self.buf.extend_from_slice(h);
@@ -80,15 +105,32 @@ impl WriteFrame {
             if !data.is_empty() {
                 self.buf.extend_from_slice(data);
             }
-            self.io.write_all(&self.buf.split()).await?;
+            drop(serialize);
+            let network = self
+                .metrics
+                .as_ref()
+                .filter(|_| sampled)
+                .map(|metrics| metrics.network_timer(mode));
+            let result = self.io.write_all(&self.buf.split()).await;
+            drop(network);
+            result.map_err(Into::into)
         } else {
             if !self.buf.is_empty() {
-                self.io.write_all(&self.buf.split()).await?;
+                let flush = self.io.write_all(&self.buf.split()).await;
+                if let Err(error) = flush {
+                    return Err(error.into());
+                }
             }
             let mut head = [0u8; message::PROTOCOL_USIZE];
             msg.encode_protocol(&mut head[..]);
             let header = msg.header_bytes().unwrap_or(&[]);
-            IOUtils::write_iov(
+            drop(serialize);
+            let network = self
+                .metrics
+                .as_ref()
+                .filter(|_| sampled)
+                .map(|metrics| metrics.network_timer(mode));
+            let result = IOUtils::write_iov(
                 &mut self.io,
                 [
                     IoSlice::new(&head),
@@ -96,10 +138,19 @@ impl WriteFrame {
                     IoSlice::new(data),
                 ],
             )
-            .await?;
-        }
+            .await;
+            drop(network);
+            result
+        };
 
-        Ok(())
+        if let Some(metrics) = &self.metrics {
+            if result.is_ok() {
+                metrics.record_response_bytes(mode, data.len());
+            } else {
+                metrics.record_network_error();
+            }
+        }
+        result
     }
 
     pub async fn send_batch<M: RefMessage>(&mut self, msgs: &[M]) -> IOResult<()> {

@@ -17,6 +17,7 @@ use crate::worker::handler::ReadContext;
 use crate::worker::storage::BlockReadContext;
 #[cfg(all(feature = "compio-net", target_os = "linux"))]
 use crate::worker::storage::PositionalReadPlan;
+use crate::worker::worker_metrics::{WorkerReadStage, WorkerReadStageMetrics};
 use crate::worker::{Worker, WorkerMetrics};
 use curvine_core_error::ErrorExt;
 use curvine_core_error::{err_box, ternary, try_option_mut, CommonResult};
@@ -50,6 +51,9 @@ pub struct ReadHandler {
     pub(crate) compio_file_seed: Option<File>,
     pub(crate) compio_read_started: bool,
     pub(crate) metrics: &'static WorkerMetrics,
+    compio_stage_metrics: Option<WorkerReadStageMetrics>,
+    tokio_sendfile_stage_metrics: Option<WorkerReadStageMetrics>,
+    tokio_buffered_stage_metrics: Option<WorkerReadStageMetrics>,
 }
 
 impl ReadHandler {
@@ -87,6 +91,9 @@ impl ReadHandler {
             compio_file_seed: None,
             compio_read_started: false,
             metrics,
+            compio_stage_metrics: metrics.read_stage_metrics("compio_same_shard"),
+            tokio_sendfile_stage_metrics: metrics.read_stage_metrics("tokio_sendfile"),
+            tokio_buffered_stage_metrics: metrics.read_stage_metrics("tokio_buffered"),
         })
     }
 
@@ -250,6 +257,11 @@ impl ReadHandler {
         &mut self,
         msg: &Message,
     ) -> FsResult<Option<CompioReadPlan>> {
+        let _plan_timer = self
+            .compio_stage_metrics
+            .as_ref()
+            .filter(|_| msg.stage_metrics_sampled())
+            .map(|metrics| metrics.timer(WorkerReadStage::Plan));
         if !self.compio_async_read {
             return Ok(None);
         }
@@ -300,6 +312,11 @@ impl ReadHandler {
         bytes: bytes::BytesMut,
         used_us: u64,
     ) -> FsResult<Message> {
+        let response_timer = self
+            .compio_stage_metrics
+            .as_ref()
+            .filter(|_| msg.stage_metrics_sampled())
+            .map(|metrics| metrics.timer(WorkerReadStage::ResponseBuild));
         let context = try_option_mut!(self.context);
         Self::check_context(context, msg)?;
         let file = try_option_mut!(self.file);
@@ -317,8 +334,15 @@ impl ReadHandler {
         self.metrics.compio_read_bytes.inc_by(bytes.len() as i64);
         self.metrics.compio_read_time_us.inc_by(used_us as i64);
         self.metrics.compio_read_count.inc();
+        if msg.stage_metrics_sampled() {
+            if let Some(metrics) = &self.compio_stage_metrics {
+                metrics.record_bytes(bytes.len());
+            }
+        }
+        let response = msg.success_with_data(None, curvine_io::DataSlice::Buffer(bytes));
+        drop(response_timer);
 
-        Ok(msg.success_with_data(None, curvine_io::DataSlice::Buffer(bytes)))
+        Ok(response)
     }
 
     #[cfg(all(feature = "compio-net", target_os = "linux"))]
@@ -334,6 +358,19 @@ impl ReadHandler {
     pub fn read(&mut self, msg: &Message) -> FsResult<Message> {
         let file = try_option_mut!(self.file);
         let context = try_option_mut!(self.context);
+        let enable_send_file = self.enable_send_file && file.supports_send_file();
+        let stage_metrics = if msg.stage_metrics_sampled() {
+            if enable_send_file {
+                self.tokio_sendfile_stage_metrics.clone()
+            } else {
+                self.tokio_buffered_stage_metrics.clone()
+            }
+        } else {
+            None
+        };
+        let plan_timer = stage_metrics
+            .as_ref()
+            .map(|metrics| metrics.timer(WorkerReadStage::Plan));
 
         if msg.header_len() > 0 {
             let header: DataHeaderProto = msg.parse_header()?;
@@ -345,7 +382,10 @@ impl ReadHandler {
             self.last_task = local.read_ahead(&self.os_cache, self.last_task.take());
         }
 
-        let enable_send_file = self.enable_send_file && file.supports_send_file();
+        drop(plan_timer);
+        let file_read_timer = stage_metrics
+            .as_ref()
+            .map(|metrics| metrics.timer(WorkerReadStage::FileRead));
         let region = match file.read_region(enable_send_file, context.chunk_size) {
             Ok(region) => region,
             Err(e) => {
@@ -357,6 +397,10 @@ impl ReadHandler {
             }
         };
 
+        drop(file_read_timer);
+        let response_timer = stage_metrics
+            .as_ref()
+            .map(|metrics| metrics.timer(WorkerReadStage::ResponseBuild));
         let used = spend.used_us();
         if used >= self.io_slow_us {
             warn!(
@@ -369,8 +413,13 @@ impl ReadHandler {
         self.metrics.read_bytes.inc_by(region.len() as i64);
         self.metrics.read_time_us.inc_by(used as i64);
         self.metrics.read_count.inc();
+        if let Some(metrics) = &stage_metrics {
+            metrics.record_bytes(region.len());
+        }
+        let response = msg.success_with_data(None, region);
+        drop(response_timer);
 
-        Ok(msg.success_with_data(None, region))
+        Ok(response)
     }
 
     pub fn complete(&mut self, msg: &Message) -> FsResult<Message> {

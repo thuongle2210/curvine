@@ -52,16 +52,7 @@ impl FsReaderParallel {
         }
     }
 
-    pub fn create_all(
-        path: Path,
-        fs_context: Arc<FsContext>,
-        file_blocks: FileBlocks,
-        read_parallel: i64,
-        slice_size: i64,
-        chunk_size: usize,
-        read_end: Arc<AtomicI64>,
-    ) -> FsResult<Vec<Self>> {
-        // Check the alignment
+    fn validate_layout(chunk_size: usize, slice_size: i64) -> FsResult<()> {
         if !chunk_size.is_multiple_of(FILE_MIN_ALIGN_SIZE) || chunk_size < FILE_MIN_ALIGN_SIZE {
             return err_box!(
                 "chunk_size must be an integer multiple of {}",
@@ -71,6 +62,19 @@ impl FsReaderParallel {
         if slice_size % (chunk_size as i64) != 0 || slice_size < (chunk_size as i64) {
             return err_box!("The slice size must be an integer multiple of the chunk size.");
         }
+        Ok(())
+    }
+
+    pub fn create_all(
+        path: Path,
+        fs_context: Arc<FsContext>,
+        file_blocks: FileBlocks,
+        read_parallel: i64,
+        slice_size: i64,
+        chunk_size: usize,
+        read_end: Arc<AtomicI64>,
+    ) -> FsResult<Vec<Self>> {
+        Self::validate_layout(chunk_size, slice_size)?;
 
         let ino = file_blocks.status.id;
         let slices = Self::split(file_blocks.status.len, slice_size, read_parallel);
@@ -212,6 +216,16 @@ impl FsReaderParallel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_kib_chunks_are_valid_and_keep_slice_alignment() {
+        assert!(FsReaderParallel::validate_layout(1024, 1024).is_ok());
+        assert!(FsReaderParallel::validate_layout(1024, 4096).is_ok());
+        assert!(FsReaderParallel::validate_layout(512, 4096).is_err());
+        assert!(FsReaderParallel::validate_layout(1024, 2048).is_ok());
+        assert!(FsReaderParallel::validate_layout(2048, 1024).is_err());
+        assert!(FsReaderParallel::validate_layout(1024, 1536).is_err());
+    }
 
     #[test]
     fn test_split_slices() {

@@ -19,6 +19,9 @@ use super::compio_read::{
 };
 use crate::handler::MessageHandler;
 use crate::message::{Builder, Message, MAX_FRAME_SIZE};
+use crate::server::rpc_metrics::{
+    CompioDispatchRoute, CompioShardMetrics, GaugeGuard, RpcConnectionMetrics, RpcStage,
+};
 use crate::server::ServerConf;
 use compio::driver::{op::OpCodeFlag, ProactorBuilder};
 use compio::runtime::RuntimeBuilder;
@@ -117,6 +120,7 @@ struct ShardConfig {
     async_read: bool,
     max_read_ops: usize,
     max_read_bytes: usize,
+    io_stage_metrics_enabled: bool,
 }
 
 struct CompioShard<M> {
@@ -294,6 +298,7 @@ impl<M: MessageHandler> CompioServer<M> {
                     async_read: conf.compio_async_read,
                     max_read_ops: conf.compio_max_read_ops_per_shard,
                     max_read_bytes: conf.compio_max_read_bytes_per_shard,
+                    io_stage_metrics_enabled: conf.io_stage_metrics_enabled,
                 },
                 rt.clone(),
             ) {
@@ -510,9 +515,19 @@ fn shard_main<M: MessageHandler>(
     let _ = started.send(Ok(()));
     let registry = Rc::new(ConnectionRegistry::new());
     runtime.block_on(async move {
-        let admission = config
-            .async_read
-            .then(|| CompioShardReadAdmission::new(config.max_read_ops, config.max_read_bytes));
+        let shard_metrics =
+            CompioShardMetrics::new(config.io_stage_metrics_enabled, config.shard_id);
+        let rpc_metrics = RpcConnectionMetrics::new(
+            config.io_stage_metrics_enabled,
+            crate::server::NetworkBackend::Compio,
+        );
+        let admission = config.async_read.then(|| {
+            CompioShardReadAdmission::new(
+                config.max_read_ops,
+                config.max_read_bytes,
+                shard_metrics.clone(),
+            )
+        });
         let cancellation = CompioShardReadCancellation::new();
         while let Ok(command) = receiver.recv_async().await {
             match command {
@@ -521,6 +536,8 @@ fn shard_main<M: MessageHandler>(
                     let rt = rt.clone();
                     let admission = admission.clone();
                     let cancellation = cancellation.clone();
+                    let shard_metrics = shard_metrics.clone();
+                    let rpc_metrics = rpc_metrics.clone();
                     compio::runtime::spawn(async move {
                         let stream = match compio::net::TcpStream::from_std(attachment.stream) {
                             Ok(stream) => stream,
@@ -530,13 +547,18 @@ fn shard_main<M: MessageHandler>(
                             }
                         };
                         let fd = stream.as_raw_fd();
-                        let _guard = registry.register(fd, attachment.permit);
+                        let metrics_guard = shard_metrics
+                            .as_ref()
+                            .map(CompioShardMetrics::connection_guard);
+                        let _guard = registry.register(fd, attachment.permit, metrics_guard);
                         if let Err(error) = connection_loop(
                             stream,
                             Arc::new(attachment.handler),
                             rt,
                             CompioConnectionIo::new(admission, cancellation),
                             config,
+                            rpc_metrics,
+                            shard_metrics,
                         )
                         .await
                         {
@@ -580,7 +602,12 @@ impl ConnectionRegistry {
         Self::default()
     }
 
-    fn register(self: &Rc<Self>, fd: RawFd, permit: ConnectionPermit) -> ConnectionGuard {
+    fn register(
+        self: &Rc<Self>,
+        fd: RawFd,
+        permit: ConnectionPermit,
+        metrics_guard: Option<GaugeGuard>,
+    ) -> ConnectionGuard {
         let id = self.next_id.get().wrapping_add(1);
         self.next_id.set(id);
         self.connections.borrow_mut().insert(id, fd);
@@ -588,6 +615,7 @@ impl ConnectionRegistry {
             registry: self.clone(),
             id,
             _permit: permit,
+            _metrics_guard: metrics_guard,
         }
     }
 
@@ -612,6 +640,7 @@ struct ConnectionGuard {
     registry: Rc<ConnectionRegistry>,
     id: u64,
     _permit: ConnectionPermit,
+    _metrics_guard: Option<GaugeGuard>,
 }
 
 impl Drop for ConnectionGuard {
@@ -626,12 +655,23 @@ async fn connection_loop<M: MessageHandler>(
     rt: Arc<Runtime>,
     compio_io: CompioConnectionIo,
     config: ShardConfig,
+    rpc_metrics: Option<RpcConnectionMetrics>,
+    shard_metrics: Option<CompioShardMetrics>,
 ) -> IOResult<()> {
     use futures::future::{select, Either};
 
     let fd = stream.as_raw_fd();
     let progress = CompioReadProgress::new();
-    let operation = request_loop(stream, handler, rt, &compio_io, config, progress.clone());
+    let operation = request_loop(
+        stream,
+        handler,
+        rt,
+        &compio_io,
+        config,
+        progress.clone(),
+        rpc_metrics,
+        shard_metrics,
+    );
     let watchdog = receive_watchdog(fd, progress, config.close_idle, config.timeout);
     futures::pin_mut!(operation);
     futures::pin_mut!(watchdog);
@@ -661,8 +701,10 @@ async fn request_loop<M: MessageHandler>(
     compio_io: &CompioConnectionIo,
     config: ShardConfig,
     progress: CompioReadProgress,
+    rpc_metrics: Option<RpcConnectionMetrics>,
+    shard_metrics: Option<CompioShardMetrics>,
 ) -> IOResult<()> {
-    let frame = CompioRpcFrame::new(config.max_frame_size)?;
+    let frame = CompioRpcFrame::with_metrics(config.max_frame_size, rpc_metrics.clone())?;
     let (mut reader, mut writer) = stream.into_split();
     loop {
         let Some(mut request) = frame
@@ -680,15 +722,44 @@ async fn request_loop<M: MessageHandler>(
             continue;
         }
         request.set_time();
-        let response =
-            dispatch_compio(&rt, &handler, compio_io, request, config.max_frame_size).await?;
-        if response.not_empty() {
+        let total = rpc_metrics
+            .as_ref()
+            .filter(|_| request.stage_metrics_sampled())
+            .and_then(|metrics| metrics.timer_since(RpcStage::Total, request.time));
+        let response = dispatch_compio(
+            &rt,
+            &handler,
+            compio_io,
+            request,
+            config.max_frame_size,
+            rpc_metrics.clone(),
+            shard_metrics.clone(),
+        )
+        .await;
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                drop(total);
+                if let Some(metrics) = &rpc_metrics {
+                    metrics.record_request(false);
+                }
+                return Err(error);
+            }
+        };
+        let result = if response.not_empty() {
             let (message, byte_guard) = response.into_parts();
             let result = frame.write(&mut writer, message).await;
             // The guard must remain alive for the complete network write future.
             drop(byte_guard);
-            result?;
+            result
+        } else {
+            Ok(())
+        };
+        drop(total);
+        if let Some(metrics) = &rpc_metrics {
+            metrics.record_request(result.is_ok());
         }
+        result?;
         // The next frame starts with a fresh idle interval after handler and
         // response work completes, matching the Tokio StreamHandler contract.
     }
@@ -721,15 +792,49 @@ async fn dispatch_compio<M: MessageHandler>(
     compio_io: &CompioConnectionIo,
     request: Message,
     max_frame_size: usize,
+    rpc_metrics: Option<RpcConnectionMetrics>,
+    shard_metrics: Option<CompioShardMetrics>,
 ) -> IOResult<CompioResponse> {
+    let sampled = request.stage_metrics_sampled();
+    let timing_metrics = rpc_metrics.as_ref().filter(|_| sampled).cloned();
+    if let Some(metrics) = &timing_metrics {
+        metrics.observe_since(RpcStage::DispatchWait, request.time);
+    }
     let protocol = request.protocol;
-    let response = match handler.compio_handle(request, compio_io).await {
+    let handler_result = {
+        let _execution = timing_metrics
+            .as_ref()
+            .map(|metrics| metrics.timer(RpcStage::HandlerExecution));
+        handler.compio_handle(request, compio_io).await
+    };
+    let response = match handler_result {
         Ok(CompioDispatch::Fallback(request)) => {
-            CompioResponse::from_message(dispatch(rt, handler, request, max_frame_size).await?)
+            if let Some(metrics) = &shard_metrics {
+                metrics.record_dispatch(CompioDispatchRoute::Fallback);
+            }
+            CompioResponse::from_message(
+                dispatch(rt, handler, request, max_frame_size, timing_metrics.clone()).await?,
+            )
         }
-        Ok(CompioDispatch::Handled(response)) => response,
-        Ok(CompioDispatch::Abort(error)) => return Err(error),
+        Ok(CompioDispatch::Handled(response)) => {
+            if let Some(metrics) = &shard_metrics {
+                metrics.record_dispatch(CompioDispatchRoute::Handled);
+            }
+            response
+        }
+        Ok(CompioDispatch::Abort(error)) => {
+            if let Some(metrics) = &shard_metrics {
+                metrics.record_dispatch(CompioDispatchRoute::Abort);
+            }
+            return Err(error);
+        }
         Err(error) => {
+            if let Some(metrics) = &rpc_metrics {
+                metrics.record_error(RpcStage::HandlerExecution);
+            }
+            if let Some(metrics) = &shard_metrics {
+                metrics.record_dispatch(CompioDispatchRoute::Abort);
+            }
             CompioResponse::from_message(Builder::protocol(protocol).build().error_ext(&error))
         }
     };
@@ -758,19 +863,42 @@ async fn dispatch<M: MessageHandler>(
     handler: &Arc<M>,
     request: Message,
     max_frame_size: usize,
+    metrics: Option<RpcConnectionMetrics>,
 ) -> IOResult<Message> {
+    if let Some(metrics) = &metrics {
+        metrics.observe_since(RpcStage::DispatchWait, request.time);
+    }
     let response = if handler.is_sync(&request) {
+        let blocking_wait = metrics
+            .as_ref()
+            .map(|metrics| metrics.timer(RpcStage::BlockingPoolWait));
+        let execution_metrics = metrics.clone();
         let join = if let Some(handler_rt) = handler.get_rt(&request) {
             let handler = handler.clone();
-            handler_rt.spawn_blocking(move || call_sync(handler, request))
+            handler_rt.spawn_blocking(move || {
+                drop(blocking_wait);
+                let _execution = execution_metrics
+                    .as_ref()
+                    .map(|metrics| metrics.timer(RpcStage::HandlerExecution));
+                call_sync(handler, request)
+            })
         } else {
             let handler = handler.clone();
-            rt.spawn_blocking(move || call_sync(handler, request))
+            rt.spawn_blocking(move || {
+                drop(blocking_wait);
+                let _execution = execution_metrics
+                    .as_ref()
+                    .map(|metrics| metrics.timer(RpcStage::HandlerExecution));
+                call_sync(handler, request)
+            })
         };
         join.await?
     } else {
         let handler = handler.clone();
         rt.spawn(async move {
+            let _execution = metrics
+                .as_ref()
+                .map(|metrics| metrics.timer(RpcStage::HandlerExecution));
             let protocol = request.protocol;
             match handler.async_handle(request).await {
                 Ok(response) => response,

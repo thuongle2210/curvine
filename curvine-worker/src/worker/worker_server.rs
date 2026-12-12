@@ -268,7 +268,9 @@ impl Worker {
         let worker_id = service.store.worker_id()?;
 
         CLUSTER_CONF.get_or_init(|| conf.clone());
-        WORKER_METRICS.get_or_try_init(|| WorkerMetrics::new(service.store.clone()))?;
+        WORKER_METRICS.get_or_try_init(|| {
+            WorkerMetrics::new(service.store.clone(), conf.worker.io_stage_metrics_enabled)
+        })?;
         info!("allocator: {}", curvine_alloc::allocator_type_name());
         info!("git version: {}", curvine_sys::version::GIT_VERSION);
         conf.print();

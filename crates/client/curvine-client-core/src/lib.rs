@@ -21,7 +21,10 @@ pub mod file;
 mod client_metrics;
 pub use self::client_metrics::{ClientMetrics, QueuedBytes};
 
-pub const FILE_MIN_ALIGN_SIZE: usize = 4 * 1024;
+/// Minimum byte granularity accepted by the parallel reader. FUSE can issue
+/// valid 1 KiB aligned direct-I/O reads; requiring 4 KiB only prevents small
+/// request-size benchmarking and is not a storage or RPC constraint.
+pub const FILE_MIN_ALIGN_SIZE: usize = 1024;
 
 #[derive(Debug)]
 pub struct FileChunk {

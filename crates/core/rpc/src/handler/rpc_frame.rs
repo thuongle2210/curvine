@@ -14,6 +14,7 @@
 
 use crate::handler::{Frame, FrameBuf, ReadFrame, WriteFrame};
 use crate::message::{Message, Protocol, RefMessage, PROTOCOL_USIZE};
+use crate::server::rpc_metrics::{RpcConnectionMetrics, RpcStage, RpcWriteMode};
 use crate::IOUtils;
 use crate::ServerConf;
 use bytes::BytesMut;
@@ -42,10 +43,16 @@ pub struct RpcFrame {
     // Exact reads keep their buffers in the receive future. If that future is
     // cancelled after consuming bytes, it cannot be resumed or restarted.
     receive_partial: bool,
+    metrics: Option<RpcConnectionMetrics>,
 }
 
 impl RpcFrame {
-    fn new(io: TcpStream, buffer_size: usize, enable_splice: bool) -> Self {
+    fn new(
+        io: TcpStream,
+        buffer_size: usize,
+        enable_splice: bool,
+        metrics: Option<RpcConnectionMetrics>,
+    ) -> Self {
         let enable_splice = if cfg!(target_os = "linux") {
             enable_splice
         } else {
@@ -57,15 +64,21 @@ impl RpcFrame {
             buf: FrameBuf::new(buffer_size),
             enable_splice,
             receive_partial: false,
+            metrics,
         }
     }
 
     pub fn with_client(io: TcpStream, buffer_size: usize) -> Self {
-        Self::new(io, buffer_size, false)
+        Self::new(io, buffer_size, false, None)
     }
 
     pub fn with_server(io: TcpStream, conf: &ServerConf) -> Self {
-        Self::new(io, conf.buffer_size, conf.enable_splice)
+        Self::new(
+            io,
+            conf.buffer_size,
+            conf.enable_splice,
+            RpcConnectionMetrics::new(conf.io_stage_metrics_enabled, conf.network_backend),
+        )
     }
 
     /// Send up to four memory buffers as the payload of one ordinary frame.
@@ -141,16 +154,24 @@ impl RpcFrame {
             )
             .into());
         }
+        let track_receive_start = self.metrics.is_some();
+        let mut receive_started =
+            (track_receive_start && !self.buf.is_empty()).then(std::time::Instant::now);
         loop {
-            let (protocol, header_size, data_size) =
-                match IOUtils::read_head(&mut self.io, &mut self.buf, &mut self.receive_partial)
-                    .await?
-                {
-                    FrameSate::Head => return Ok(Message::empty()),
-                    FrameSate::Data(protocol, header_size, data_size) => {
-                        (protocol, header_size, data_size)
-                    }
-                };
+            let (protocol, header_size, data_size) = match IOUtils::read_head(
+                &mut self.io,
+                &mut self.buf,
+                &mut self.receive_partial,
+                &mut receive_started,
+                track_receive_start,
+            )
+            .await?
+            {
+                FrameSate::Head => return Ok(Message::empty()),
+                FrameSate::Data(protocol, header_size, data_size) => {
+                    (protocol, header_size, data_size)
+                }
+            };
 
             let header = if header_size > 0 {
                 Some(self.read_full(header_size).await?)
@@ -164,8 +185,10 @@ impl RpcFrame {
             let mut msg = Message::new(protocol, header, data);
 
             if msg.is_heartbeat() {
+                receive_started = None;
                 continue;
             }
+            msg.set_receive_started(receive_started);
             msg.set_time();
             return Ok(msg);
         }
@@ -269,16 +292,42 @@ impl AsRawFd for RpcFrame {
 impl Frame for RpcFrame {
     async fn send(&mut self, msg: impl RefMessage) -> IOResult<()> {
         let msg = msg.as_ref();
+        let mode = match &msg.data {
+            DataSlice::IOSlice(_) => RpcWriteMode::Sendfile,
+            DataSlice::Empty => RpcWriteMode::Empty,
+            _ => RpcWriteMode::Memory,
+        };
+        let sampled = self
+            .metrics
+            .as_ref()
+            .is_some_and(|metrics| metrics.sample_message(msg));
+        let serialize = self
+            .metrics
+            .as_ref()
+            .filter(|_| sampled)
+            .map(|metrics| metrics.timer(RpcStage::ResponseSerialize));
         let mut head = [0u8; PROTOCOL_USIZE];
         msg.encode_protocol(&mut head[..]);
         let header = msg.header_bytes().unwrap_or(&[]);
+        drop(serialize);
+        let network = self
+            .metrics
+            .as_ref()
+            .filter(|_| sampled)
+            .map(|metrics| metrics.network_timer(mode));
 
-        match &msg.data {
+        let result = match &msg.data {
             DataSlice::IOSlice(slice) => {
-                IOUtils::write_iov(&mut self.io, [IoSlice::new(&head), IoSlice::new(header)])
-                    .await?;
-                self.send_file_full(slice.raw_io(), slice.off(), slice.len())
-                    .await
+                let header_result =
+                    IOUtils::write_iov(&mut self.io, [IoSlice::new(&head), IoSlice::new(header)])
+                        .await;
+                match header_result {
+                    Ok(()) => {
+                        self.send_file_full(slice.raw_io(), slice.off(), slice.len())
+                            .await
+                    }
+                    Err(error) => Err(error),
+                }
             }
 
             data => {
@@ -292,15 +341,37 @@ impl Frame for RpcFrame {
                 )
                 .await
             }
+        };
+        drop(network);
+        if let Some(metrics) = &self.metrics {
+            if result.is_ok() {
+                metrics.record_response_bytes(mode, msg.data_len());
+            } else {
+                metrics.record_network_error();
+            }
         }
+        result
     }
 
     async fn receive(&mut self) -> IOResult<Message> {
-        if self.enable_splice {
+        let mut result = if self.enable_splice {
             self.receive_spliced().await
         } else {
-            IOUtils::receive_buffered(&mut self.io, &mut self.buf).await
+            IOUtils::receive_buffered_tracked(&mut self.io, &mut self.buf, self.metrics.is_some())
+                .await
+        };
+        if let Some(metrics) = &self.metrics {
+            match &mut result {
+                Ok(message) if !message.is_empty() => {
+                    if metrics.mark_sampled(message) {
+                        metrics.observe_since(RpcStage::Receive, message.receive_started);
+                    }
+                }
+                Err(_) => metrics.record_error(RpcStage::Receive),
+                _ => {}
+            }
         }
+        result
     }
 
     fn is_receive_idle(&self) -> bool {
@@ -317,8 +388,8 @@ impl Frame for RpcFrame {
     fn split(self) -> (ReadFrame, WriteFrame) {
         let (read, write) = tokio::io::split(self.io);
         let write_buf = self.buf.clone();
-        let read_frame = ReadFrame::new(read, self.buf);
-        let write_frame = WriteFrame::new(write, write_buf);
+        let read_frame = ReadFrame::with_metrics(read, self.buf, self.metrics.clone());
+        let write_frame = WriteFrame::with_metrics(write, write_buf, self.metrics);
         (read_frame, write_frame)
     }
 }

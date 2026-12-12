@@ -14,6 +14,7 @@
 
 use crate::handler::{Frame, MessageHandler};
 use crate::message::{Builder, Message, MAX_FRAME_SIZE};
+use crate::server::rpc_metrics::{RpcConnectionMetrics, RpcStage};
 use crate::ServerConf;
 use curvine_core_error::CommonErrorExt;
 use curvine_io::IOResult;
@@ -31,6 +32,7 @@ pub struct StreamHandler<F, M> {
     handler: Arc<M>,
     close_idle: bool,
     timeout: Duration,
+    metrics: Option<RpcConnectionMetrics>,
 }
 
 impl<F: Frame, M: MessageHandler> StreamHandler<F, M> {
@@ -41,6 +43,7 @@ impl<F: Frame, M: MessageHandler> StreamHandler<F, M> {
             handler: Arc::new(handler),
             close_idle: conf.close_idle,
             timeout: Duration::from_millis(conf.timeout_ms),
+            metrics: RpcConnectionMetrics::new(conf.io_stage_metrics_enabled, conf.network_backend),
         }
     }
 
@@ -84,13 +87,24 @@ impl<F: Frame, M: MessageHandler> StreamHandler<F, M> {
     }
 
     pub async fn call(&mut self, request: Message) -> IOResult<()> {
-        let response = dispatch(&self.rt, &self.handler, request).await?;
-
-        if response.not_empty() {
-            self.frame.send(response).await
-        } else {
-            Ok(())
+        let sampled = request.stage_metrics_sampled();
+        let total = self
+            .metrics
+            .as_ref()
+            .filter(|_| sampled)
+            .and_then(|metrics| metrics.timer_since(RpcStage::Total, request.time));
+        let response =
+            dispatch_with_metrics(&self.rt, &self.handler, request, self.metrics.clone()).await;
+        let result = match response {
+            Ok(response) if response.not_empty() => self.frame.send(response).await,
+            Ok(_) => Ok(()),
+            Err(error) => Err(error),
+        };
+        drop(total);
+        if let Some(metrics) = &self.metrics {
+            metrics.record_request(result.is_ok());
         }
+        result
     }
 
     pub fn frame_mut(&mut self) -> &mut F {
@@ -103,30 +117,45 @@ impl<F: Frame, M: MessageHandler> StreamHandler<F, M> {
 /// Sync requests run on the blocking pool of `handler.get_rt()` (or `rt`);
 /// async requests run inline on the caller's task. Handler errors become
 /// error responses; only a failed blocking task (panic/cancel) is an `Err`.
-pub(crate) async fn dispatch<M: MessageHandler>(
+pub(crate) async fn dispatch_with_metrics<M: MessageHandler>(
     rt: &Arc<Runtime>,
     handler: &Arc<M>,
     request: Message,
+    metrics: Option<RpcConnectionMetrics>,
 ) -> IOResult<Message> {
-    dispatch_with_guard(rt, handler, request, ()).await
+    dispatch_with_guard_metrics(rt, handler, request, (), metrics).await
 }
 
-/// [`dispatch`] that keeps `guard` alive until the request has really finished.
+/// Dispatch that keeps `guard` alive until the request has really finished.
 ///
 /// The guard is moved into the blocking closure, so cancelling the caller's
 /// future cannot release it while the handler is still running.
-pub(crate) async fn dispatch_with_guard<M: MessageHandler, G: Send + 'static>(
+pub(crate) async fn dispatch_with_guard_metrics<M: MessageHandler, G: Send + 'static>(
     rt: &Arc<Runtime>,
     handler: &Arc<M>,
     request: Message,
     guard: G,
+    metrics: Option<RpcConnectionMetrics>,
 ) -> IOResult<Message> {
+    let sampled = request.stage_metrics_sampled();
+    let metrics = metrics.filter(|_| sampled);
+    if let Some(metrics) = &metrics {
+        metrics.observe_since(RpcStage::DispatchWait, request.time);
+    }
+
     let response = if handler.is_sync(&request) {
         let rt = handler.get_rt(&request).unwrap_or(rt);
-
+        let blocking_wait = metrics
+            .as_ref()
+            .map(|metrics| metrics.timer(RpcStage::BlockingPoolWait));
+        let handler_metrics = metrics.clone();
         let handler = handler.clone();
         rt.spawn_blocking(move || {
             let _guard = guard;
+            drop(blocking_wait);
+            let _execution = handler_metrics
+                .as_ref()
+                .map(|metrics| metrics.timer(RpcStage::HandlerExecution));
             match handler.handle(&request) {
                 Err(e) => {
                     debug!("handler request {} error: {}", request.req_id(), e);
@@ -139,6 +168,9 @@ pub(crate) async fn dispatch_with_guard<M: MessageHandler, G: Send + 'static>(
         .await?
     } else {
         let _guard = guard;
+        let _execution = metrics
+            .as_ref()
+            .map(|metrics| metrics.timer(RpcStage::HandlerExecution));
         let protocol = request.protocol;
         match handler.async_handle(request).await {
             Ok(v) => v,

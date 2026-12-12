@@ -186,6 +186,7 @@ impl MessageHandler for WorkerHandler {
                     plan.file_seed.take(),
                     plan.positional.device_offset(),
                     plan.positional.read_len(),
+                    msg.stage_metrics_sampled(),
                 )
                 .await;
             let read = match read {

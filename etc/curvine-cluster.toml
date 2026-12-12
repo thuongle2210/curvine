@@ -267,6 +267,10 @@ log = { level = "info", log_dir = "logs", file_name = "worker.log" }
 # compio_async_read = false
 # compio_max_read_ops_per_shard = 256
 # compio_max_read_bytes_per_shard = "256MB"
+# Diagnostic-only per-request RPC/read-stage and Compio pressure metrics.
+# Keep this off for production and performance baselines: enabling it updates
+# timestamps, histograms, and shared Compio-shard counters/gauges on the hot path.
+io_stage_metrics_enabled = false
 
 # SPDK over NVMe-oF/RDMA configuration. Optional: every other optional feature
 # in this file is commented out, and these targets are placeholders, so the block

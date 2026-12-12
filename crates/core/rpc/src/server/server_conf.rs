@@ -68,6 +68,11 @@ pub struct ServerConf {
     pub pipe_pool_idle_time: usize,
 
     pub enable_send_file: bool,
+    /// Enable diagnostic RPC/read-stage timing and Compio shard pressure metrics.
+    ///
+    /// Disabled by default because these measurements perform per-request work
+    /// on the data-plane hot path, including shared Compio-shard atomic updates.
+    pub io_stage_metrics_enabled: bool,
 }
 
 impl ServerConf {
@@ -105,6 +110,7 @@ impl ServerConf {
             pipe_pool_idle_time: 0,
 
             enable_send_file: true,
+            io_stage_metrics_enabled: false,
         }
     }
 

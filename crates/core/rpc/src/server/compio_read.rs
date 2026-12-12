@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::message::Message;
+use crate::server::rpc_metrics::{CompioReadResource, CompioShardMetrics, GaugeGuard};
 use bytes::BytesMut;
 use compio::buf::{BufResult, IntoInner, IoBuf, IoBufMut, SetLen};
 use compio::driver::{op::BufResultExt, op::ReadAt, ToSharedFd};
@@ -27,21 +28,27 @@ use std::mem::MaybeUninit;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
 /// Per-shard bounds shared by all Compio connections attached to one ring.
 pub(super) struct CompioShardReadAdmission {
     operations: Arc<Semaphore>,
     bytes: Arc<Semaphore>,
     max_bytes: usize,
+    metrics: Option<CompioShardMetrics>,
 }
 
 impl CompioShardReadAdmission {
-    pub(super) fn new(max_operations: usize, max_bytes: usize) -> Rc<Self> {
+    pub(super) fn new(
+        max_operations: usize,
+        max_bytes: usize,
+        metrics: Option<CompioShardMetrics>,
+    ) -> Rc<Self> {
         Rc::new(Self {
             operations: Arc::new(Semaphore::new(max_operations)),
             bytes: Arc::new(Semaphore::new(max_bytes)),
             max_bytes,
+            metrics,
         })
     }
 
@@ -149,6 +156,7 @@ impl CompioConnectionIo {
         seed: Option<std::fs::File>,
         offset: u64,
         len: usize,
+        sample_metrics: bool,
     ) -> Result<CompioReadBytes, CompioReadError> {
         if self.cancellation.is_cancelled() {
             return Err(CompioReadError::cancelled(
@@ -166,23 +174,58 @@ impl CompioConnectionIo {
             ))));
         }
 
-        let operation = admission
-            .operations
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| CompioReadError::cancelled("Compio read admission closed"))?;
+        let operation = match admission.operations.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(TryAcquireError::NoPermits) => {
+                let wait = admission
+                    .metrics
+                    .as_ref()
+                    .map(|metrics| metrics.admission_wait(CompioReadResource::Operations));
+                let result = admission.operations.clone().acquire_owned().await;
+                drop(wait);
+                result.map_err(|_| CompioReadError::cancelled("Compio read admission closed"))?
+            }
+            Err(TryAcquireError::Closed) => {
+                return Err(CompioReadError::cancelled("Compio read admission closed"));
+            }
+        };
+        let operation = MeteredReadPermit::new(
+            operation,
+            admission
+                .metrics
+                .as_ref()
+                .map(|metrics| metrics.active_guard(CompioReadResource::Operations, 1)),
+        );
         let byte_count = u32::try_from(len).map_err(|_| {
             CompioReadError::ordinary(IOError::create(
                 "Compio read length exceeds admission range",
             ))
         })?;
-        let byte = admission
-            .bytes
-            .clone()
-            .acquire_many_owned(byte_count)
-            .await
-            .map_err(|_| CompioReadError::cancelled("Compio read byte admission closed"))?;
+        let byte = match admission.bytes.clone().try_acquire_many_owned(byte_count) {
+            Ok(permit) => permit,
+            Err(TryAcquireError::NoPermits) => {
+                let wait = admission
+                    .metrics
+                    .as_ref()
+                    .map(|metrics| metrics.admission_wait(CompioReadResource::Bytes));
+                let result = admission.bytes.clone().acquire_many_owned(byte_count).await;
+                drop(wait);
+                result
+                    .map_err(|_| CompioReadError::cancelled("Compio read byte admission closed"))?
+            }
+            Err(TryAcquireError::Closed) => {
+                return Err(CompioReadError::cancelled(
+                    "Compio read byte admission closed",
+                ));
+            }
+        };
+        let byte = MeteredReadPermit::new(
+            byte,
+            admission
+                .metrics
+                .as_ref()
+                .map(|metrics| metrics.active_guard(CompioReadResource::Bytes, len)),
+        );
         if self.cancellation.is_cancelled() {
             return Err(CompioReadError::cancelled(
                 "Compio read shard is shutting down",
@@ -190,7 +233,7 @@ impl CompioConnectionIo {
         }
 
         let cancellation = self.cancellation.begin()?;
-        let file = self.file_for_read(seed)?;
+        let file = self.file_for_read(seed, sample_metrics)?;
         let admitted = AdmittedReadBuffer::new(len, operation, byte);
         let started = Instant::now();
         let read = file
@@ -212,29 +255,52 @@ impl CompioConnectionIo {
     fn file_for_read(
         &self,
         seed: Option<std::fs::File>,
+        sample_metrics: bool,
     ) -> Result<CompioLocalFile, CompioReadError> {
         if let Some(seed) = seed {
-            let file = CompioLocalFile::new(seed).map_err(CompioReadError::ordinary)?;
+            let metrics = self
+                .admission
+                .as_ref()
+                .and_then(|admission| admission.metrics.clone());
+            let file = CompioLocalFile::new(seed, metrics, sample_metrics)
+                .map_err(CompioReadError::ordinary)?;
             self.file.borrow_mut().replace(file.clone());
             return Ok(file);
         }
-        self.file.borrow().clone().ok_or_else(|| {
-            CompioReadError::ordinary(IOError::create(
-                "Compio read session has no attached local file",
-            ))
-        })
+        self.file
+            .borrow()
+            .clone()
+            .map(|mut file| {
+                file.sample_metrics = sample_metrics;
+                file
+            })
+            .ok_or_else(|| {
+                CompioReadError::ordinary(IOError::create(
+                    "Compio read session has no attached local file",
+                ))
+            })
     }
 }
 
 #[derive(Clone)]
 struct CompioLocalFile {
     inner: AsyncFd<std::fs::File>,
+    metrics: Option<CompioShardMetrics>,
+    sample_metrics: bool,
 }
 
 impl CompioLocalFile {
-    fn new(file: std::fs::File) -> IOResult<Self> {
+    fn new(
+        file: std::fs::File,
+        metrics: Option<CompioShardMetrics>,
+        sample_metrics: bool,
+    ) -> IOResult<Self> {
         AsyncFd::new(file)
-            .map(|inner| Self { inner })
+            .map(|inner| Self {
+                inner,
+                metrics,
+                sample_metrics,
+            })
             .map_err(|error| IOError::with_msg(error, "attach local file to Compio shard"))
     }
 
@@ -269,20 +335,56 @@ impl AsyncReadAt for CompioLocalFile {
     async fn read_at<T: IoBufMut>(&self, buffer: T, pos: u64) -> BufResult<usize, T> {
         let fd = self.inner.to_shared_fd();
         let operation = ReadAt::new(fd, pos, buffer);
-        let result = compio::runtime::submit(operation).await.into_inner();
+        let submission = self
+            .metrics
+            .as_ref()
+            .filter(|_| self.sample_metrics)
+            .map(|metrics| metrics.io_submission_timer());
+        let submitted = compio::runtime::submit(operation);
+        if let Some(metrics) = &self.metrics {
+            metrics.record_io_submit();
+        }
+        drop(submission);
+        let completion = self
+            .metrics
+            .as_ref()
+            .filter(|_| self.sample_metrics)
+            .map(|metrics| metrics.io_completion_timer());
+        let result = submitted.await.into_inner();
+        drop(completion);
+        if let Some(metrics) = &self.metrics {
+            metrics.record_io_complete();
+            if result.0.is_err() {
+                metrics.record_io_error();
+            }
+        }
         unsafe { result.map_advanced() }
+    }
+}
+
+struct MeteredReadPermit {
+    _permit: OwnedSemaphorePermit,
+    _active: Option<GaugeGuard>,
+}
+
+impl MeteredReadPermit {
+    fn new(permit: OwnedSemaphorePermit, active: Option<GaugeGuard>) -> Self {
+        Self {
+            _permit: permit,
+            _active: active,
+        }
     }
 }
 
 struct AdmittedReadBuffer {
     bytes: BytesMut,
     target_len: usize,
-    _operation: OwnedSemaphorePermit,
-    byte: Option<OwnedSemaphorePermit>,
+    _operation: MeteredReadPermit,
+    byte: Option<MeteredReadPermit>,
 }
 
 impl AdmittedReadBuffer {
-    fn new(len: usize, operation: OwnedSemaphorePermit, byte: OwnedSemaphorePermit) -> Self {
+    fn new(len: usize, operation: MeteredReadPermit, byte: MeteredReadPermit) -> Self {
         Self {
             bytes: BytesMut::with_capacity(len),
             target_len: len,
@@ -325,7 +427,7 @@ impl SetLen for AdmittedReadBuffer {
 /// A completed read buffer whose byte permit remains live until network send.
 pub struct CompioReadBytes {
     bytes: BytesMut,
-    byte: OwnedSemaphorePermit,
+    byte: MeteredReadPermit,
     used_us: u64,
 }
 
@@ -341,7 +443,7 @@ impl CompioReadBytes {
 
 /// Holds the per-shard byte charge through Compio response serialization/send.
 pub struct CompioReadGuard {
-    _byte: OwnedSemaphorePermit,
+    _byte: MeteredReadPermit,
 }
 
 /// Result returned by the shard-local Worker handler hook.
@@ -452,7 +554,7 @@ mod tests {
 
     #[test]
     fn admission_closes_waiters_and_preserves_limit() {
-        let admission = CompioShardReadAdmission::new(2, 1024);
+        let admission = CompioShardReadAdmission::new(2, 1024, None);
         assert_eq!(admission.read_limit(), 1024);
         admission.close();
         assert!(admission.operations.is_closed());
@@ -480,7 +582,7 @@ mod tests {
 
         let runtime = compio::runtime::Runtime::new().unwrap();
         runtime.block_on(async move {
-            let file = CompioLocalFile::new(cloned).unwrap();
+            let file = CompioLocalFile::new(cloned, None, false).unwrap();
             let buffer = bytes::BytesMut::with_capacity(3);
             let super::BufResult(result, buffer) = file.read_at(buffer, 7).await;
             assert_eq!(result.unwrap(), 3);
@@ -504,10 +606,10 @@ mod tests {
         let seed = std::fs::File::open(&path).unwrap();
         let runtime = compio::runtime::Runtime::new().unwrap();
         runtime.block_on(async move {
-            let admission = CompioShardReadAdmission::new(1, 4);
+            let admission = CompioShardReadAdmission::new(1, 4, None);
             let cancellation = CompioShardReadCancellation::new();
             let io = CompioConnectionIo::new(Some(admission.clone()), cancellation.clone());
-            let oversized = match io.read_local_file(None, 0, 5).await {
+            let oversized = match io.read_local_file(None, 0, 5, false).await {
                 Ok(_) => panic!("oversized read unexpectedly succeeded"),
                 Err(error) => error,
             };
@@ -515,7 +617,7 @@ mod tests {
             assert_eq!(admission.bytes.available_permits(), 4);
 
             let thread = std::thread::current().id();
-            let read = io.read_local_file(Some(seed), 2, 4).await.unwrap();
+            let read = io.read_local_file(Some(seed), 2, 4, false).await.unwrap();
             assert_eq!(std::thread::current().id(), thread);
             assert_eq!(admission.operations.available_permits(), 1);
             assert!(cancellation.active.borrow().is_empty());
@@ -539,18 +641,18 @@ mod tests {
         let runtime = compio::runtime::Runtime::new().unwrap();
         let read_path = path.clone();
         runtime.block_on(async move {
-            let admission = CompioShardReadAdmission::new(2, 4);
+            let admission = CompioShardReadAdmission::new(2, 4, None);
             let cancellation = CompioShardReadCancellation::new();
             let first = CompioConnectionIo::new(Some(admission.clone()), cancellation.clone());
             let second = CompioConnectionIo::new(Some(admission.clone()), cancellation);
             let first_read = first
-                .read_local_file(Some(std::fs::File::open(&read_path).unwrap()), 0, 4)
+                .read_local_file(Some(std::fs::File::open(&read_path).unwrap()), 0, 4, false)
                 .await
                 .unwrap();
             let (_, first_guard, _) = first_read.into_parts();
 
             let second_future =
-                second.read_local_file(Some(std::fs::File::open(&read_path).unwrap()), 4, 4);
+                second.read_local_file(Some(std::fs::File::open(&read_path).unwrap()), 4, 4, false);
             futures::pin_mut!(second_future);
             assert!(matches!(
                 futures::poll!(second_future.as_mut()),
@@ -577,11 +679,11 @@ mod tests {
         let seed = std::fs::File::open(&path).unwrap();
         let runtime = compio::runtime::Runtime::new().unwrap();
         runtime.block_on(async move {
-            let admission = CompioShardReadAdmission::new(1, 4);
+            let admission = CompioShardReadAdmission::new(1, 4, None);
             let cancellation = CompioShardReadCancellation::new();
             let io = CompioConnectionIo::new(Some(admission.clone()), cancellation.clone());
             cancellation.cancel_all();
-            let error = match io.read_local_file(Some(seed), 0, 4).await {
+            let error = match io.read_local_file(Some(seed), 0, 4, false).await {
                 Ok(_) => panic!("cancelled read unexpectedly succeeded"),
                 Err(error) => error,
             };
@@ -596,10 +698,10 @@ mod tests {
     fn closed_admission_reports_cancellation() {
         let runtime = compio::runtime::Runtime::new().unwrap();
         runtime.block_on(async move {
-            let admission = CompioShardReadAdmission::new(1, 32);
+            let admission = CompioShardReadAdmission::new(1, 32, None);
             admission.close();
             let io = CompioConnectionIo::new(Some(admission), CompioShardReadCancellation::new());
-            let error = match io.read_local_file(None, 0, 4).await {
+            let error = match io.read_local_file(None, 0, 4, false).await {
                 Ok(_) => panic!("closed admission unexpectedly accepted a read"),
                 Err(error) => error,
             };
@@ -609,7 +711,7 @@ mod tests {
 
     #[test]
     fn read_admission_semaphores_are_shared() {
-        let admission = CompioShardReadAdmission::new(1, 4096);
+        let admission = CompioShardReadAdmission::new(1, 4096, None);
         assert!(Arc::ptr_eq(
             &admission.operations,
             &admission.operations.clone()

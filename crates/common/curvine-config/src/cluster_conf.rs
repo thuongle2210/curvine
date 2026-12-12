@@ -320,6 +320,7 @@ impl ClusterConf {
         conf.pipe_pool_idle_time = self.worker.pipe_pool_idle_time;
 
         conf.enable_send_file = self.worker.enable_send_file;
+        conf.io_stage_metrics_enabled = self.worker.io_stage_metrics_enabled;
         conf
     }
 
@@ -569,6 +570,7 @@ mod tests {
         conf.worker.compio_async_read = true;
         conf.worker.compio_max_read_ops_per_shard = 16;
         conf.worker.compio_max_read_bytes_per_shard = "128MB".to_string();
+        conf.worker.io_stage_metrics_enabled = true;
 
         let encoded = toml::to_string(&conf).unwrap();
         let decoded: ClusterConf = toml::from_str(&encoded).unwrap();
@@ -587,6 +589,7 @@ mod tests {
         assert!(server.compio_async_read);
         assert_eq!(server.compio_max_read_ops_per_shard, 16);
         assert_eq!(server.compio_max_read_bytes_per_shard, 128 * 1024 * 1024);
+        assert!(server.io_stage_metrics_enabled);
     }
 
     struct EnvVarsGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);

@@ -18,6 +18,8 @@ pub use self::network_backend::NetworkBackend;
 mod server_conf;
 pub use self::server_conf::ServerConf;
 
+pub(crate) mod rpc_metrics;
+
 mod rpc_server;
 pub use self::rpc_server::RpcServer;
 

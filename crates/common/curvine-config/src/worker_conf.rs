@@ -221,6 +221,13 @@ pub struct WorkerConf {
 
     pub enable_splice: bool,
     pub enable_send_file: bool,
+    /// Enable per-request RPC/read-stage and Compio pressure instrumentation.
+    ///
+    /// Disabled by default: enabling this diagnostic mode adds timestamps,
+    /// histogram updates, and shared Compio-shard counter/gauge updates to the
+    /// data-plane hot path. Production and performance baselines should leave it
+    /// off unless the instrumentation perturbation is acceptable.
+    pub io_stage_metrics_enabled: bool,
 
     /// Write block data checksums (#1921). Off by default.
     ///
@@ -521,6 +528,7 @@ impl Default for WorkerConf {
 
             enable_splice: false,
             enable_send_file: true,
+            io_stage_metrics_enabled: false,
             block_checksum: false,
             block_checksum_verify: false,
             block_checksum_allow_missing: true,
@@ -562,6 +570,13 @@ mod tests {
     #[test]
     fn free_ratio_defaults_to_zero() {
         assert_eq!(WorkerConf::default().free_ratio, 0.0);
+    }
+
+    #[test]
+    fn io_stage_metrics_are_opt_in_and_reachable_from_server_conf() {
+        assert!(!WorkerConf::default().io_stage_metrics_enabled);
+        let worker: WorkerConf = toml::from_str("io_stage_metrics_enabled = true").unwrap();
+        assert!(worker.io_stage_metrics_enabled);
     }
 
     #[test]
