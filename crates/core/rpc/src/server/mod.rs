@@ -12,11 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod network_backend;
+pub use self::network_backend::NetworkBackend;
+
 mod server_conf;
 pub use self::server_conf::ServerConf;
 
 mod rpc_server;
 pub use self::rpc_server::RpcServer;
+
+#[cfg(all(feature = "compio-net", target_os = "linux"))]
+mod compio_frame;
+#[cfg(all(feature = "compio-net", target_os = "linux"))]
+mod compio_server;
 
 mod server_monitor;
 pub use self::server_monitor::*;

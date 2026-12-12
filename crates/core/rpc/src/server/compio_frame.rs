@@ -1,0 +1,468 @@
+// Copyright 2025 OPPO.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use crate::message::{Message, PROTOCOL_USIZE};
+use bytes::BytesMut;
+use compio::buf::BufResult;
+use compio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use curvine_io::{DataSlice, IOError, IOResult};
+use std::cell::Cell;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum ReceiveTimeoutKind {
+    Idle,
+    PartialFrame,
+}
+
+#[derive(Clone, Copy)]
+enum ReceiveState {
+    Waiting(Instant),
+    Reading(Instant),
+    Handling,
+}
+
+/// Per-connection receive progress shared by the Compio reader and its watchdog.
+///
+/// The state deliberately remains shard-local (`Rc<Cell<_>>`). It lets the
+/// watchdog distinguish a never-started idle read from a partially consumed
+/// frame without cancelling a Compio read future. Cancelling a partially
+/// consumed completion read can desynchronize the stream; shutdown is used
+/// instead.
+#[derive(Clone)]
+pub(super) struct CompioReadProgress {
+    state: Rc<Cell<ReceiveState>>,
+    expired: Rc<Cell<bool>>,
+}
+
+impl CompioReadProgress {
+    pub(super) fn new() -> Self {
+        Self {
+            state: Rc::new(Cell::new(ReceiveState::Waiting(Instant::now()))),
+            expired: Rc::new(Cell::new(false)),
+        }
+    }
+
+    fn received(&self, timeout: Duration, close_idle: bool) {
+        let now = Instant::now();
+        match self.state.get() {
+            ReceiveState::Waiting(since) => {
+                if close_idle && now.duration_since(since) >= timeout {
+                    self.expired.set(true);
+                }
+                self.state.set(ReceiveState::Reading(now));
+            }
+            ReceiveState::Reading(since) if now.duration_since(since) >= timeout => {
+                self.expired.set(true);
+            }
+            ReceiveState::Reading(_) | ReceiveState::Handling => {}
+        }
+    }
+
+    fn handling(&self) {
+        self.state.set(ReceiveState::Handling);
+    }
+
+    pub(super) fn next_frame(&self) {
+        self.state.set(ReceiveState::Waiting(Instant::now()));
+    }
+
+    pub(super) fn expire(&self) {
+        self.expired.set(true);
+    }
+
+    pub(super) fn is_expired(&self) -> bool {
+        self.expired.get()
+    }
+
+    pub(super) fn timeout_kind(
+        &self,
+        timeout: Duration,
+        close_idle: bool,
+    ) -> Option<ReceiveTimeoutKind> {
+        let now = Instant::now();
+        match self.state.get() {
+            ReceiveState::Waiting(since) if close_idle && now.duration_since(since) >= timeout => {
+                Some(ReceiveTimeoutKind::Idle)
+            }
+            ReceiveState::Reading(since) if now.duration_since(since) >= timeout => {
+                Some(ReceiveTimeoutKind::PartialFrame)
+            }
+            ReceiveState::Waiting(_) | ReceiveState::Reading(_) | ReceiveState::Handling => None,
+        }
+    }
+}
+
+/// Owned ORPC framing for one Compio TCP connection.
+///
+/// Phase 1 intentionally supports memory-backed responses only. A file-backed
+/// `IOSlice` must be materialized by the handler with `sendfile` disabled before
+/// it reaches this type; silently blocking on file I/O in the network shard is
+/// not an allowed fallback.
+pub(super) struct CompioRpcFrame {
+    max_frame_size: usize,
+}
+
+impl CompioRpcFrame {
+    pub(super) fn new(max_frame_size: usize) -> IOResult<Self> {
+        if max_frame_size < PROTOCOL_USIZE {
+            return Err(IOError::create(
+                "Compio RPC maximum frame is smaller than the protocol prefix",
+            ));
+        }
+        Ok(Self { max_frame_size })
+    }
+
+    /// Read one complete frame. `None` means a clean EOF before the next frame;
+    /// EOF after any prefix bytes is an error and the stream must be discarded.
+    pub(super) async fn read<R: AsyncRead>(
+        &self,
+        reader: &mut R,
+        progress: &CompioReadProgress,
+        timeout: Duration,
+        close_idle: bool,
+    ) -> IOResult<Option<Message>> {
+        progress.next_frame();
+        let Some(protocol) = read_exact_tracked(
+            reader,
+            PROTOCOL_USIZE,
+            progress,
+            true,
+            "Compio read RPC protocol",
+            timeout,
+            close_idle,
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        let mut protocol = protocol;
+        let (decoded, header_size, data_size) = Message::decode_protocol(&mut protocol)?;
+        if header_size < 0 {
+            return Err(IOError::create("Compio RPC header length is negative"));
+        }
+        let header_size = header_size as usize;
+        let data_size = data_size as usize;
+        let frame_size = PROTOCOL_USIZE
+            .checked_add(header_size)
+            .and_then(|size| size.checked_add(data_size))
+            .ok_or_else(|| IOError::create("Compio RPC frame size overflow"))?;
+        let declared_size = frame_size.saturating_sub(std::mem::size_of::<i32>());
+        if declared_size > self.max_frame_size {
+            return Err(IOError::create(format!(
+                "Compio RPC frame {declared_size} exceeds maximum {}",
+                self.max_frame_size
+            )));
+        }
+
+        let header = if header_size == 0 {
+            None
+        } else {
+            Some(
+                read_exact_tracked(
+                    reader,
+                    header_size,
+                    progress,
+                    false,
+                    "Compio read RPC header",
+                    timeout,
+                    close_idle,
+                )
+                .await?
+                .expect("partial header cannot be a clean EOF"),
+            )
+        };
+        let data = if data_size == 0 {
+            DataSlice::Empty
+        } else {
+            DataSlice::Buffer(
+                read_exact_tracked(
+                    reader,
+                    data_size,
+                    progress,
+                    false,
+                    "Compio read RPC payload",
+                    timeout,
+                    close_idle,
+                )
+                .await?
+                .expect("partial payload cannot be a clean EOF"),
+            )
+        };
+
+        progress.handling();
+        Ok(Some(Message::new(decoded, header, data)))
+    }
+
+    pub(super) async fn write<W: AsyncWrite>(
+        &self,
+        writer: &mut W,
+        message: Message,
+    ) -> IOResult<()> {
+        let buffers = self.owned_segments(message)?;
+        let BufResult(result, _) = writer.write_vectored_all(buffers).await;
+        result.map_err(|error| IOError::with_msg(error, "Compio write RPC frame"))
+    }
+
+    fn owned_segments(&self, message: Message) -> IOResult<Vec<bytes::Bytes>> {
+        let limit = self
+            .max_frame_size
+            .min(crate::message::MAX_FRAME_SIZE as usize);
+        let declared_size = message
+            .total_len()
+            .saturating_sub(std::mem::size_of::<i32>());
+        if declared_size > limit {
+            return Err(IOError::create(format!(
+                "Compio RPC response frame {declared_size} exceeds maximum {limit}"
+            )));
+        }
+
+        let mut protocol = BytesMut::with_capacity(PROTOCOL_USIZE);
+        message.encode_protocol(&mut protocol);
+        let mut buffers = Vec::with_capacity(3);
+        buffers.push(protocol.freeze());
+        if let Some(header) = message.header {
+            if !header.is_empty() {
+                buffers.push(header.freeze());
+            }
+        }
+        let payload = match message.data {
+            DataSlice::Empty => bytes::Bytes::new(),
+            DataSlice::Buffer(buffer) => buffer.freeze(),
+            DataSlice::Bytes(buffer) => buffer,
+            DataSlice::MemSlice(buffer) => bytes::Bytes::copy_from_slice(buffer.as_slice()),
+            DataSlice::IOSlice(_) => {
+                return Err(IOError::create(
+                    "Compio RPC framing does not support file-backed payloads",
+                ));
+            }
+        };
+        if !payload.is_empty() {
+            buffers.push(payload);
+        }
+        Ok(buffers)
+    }
+}
+
+async fn read_exact_tracked<R: AsyncRead>(
+    reader: &mut R,
+    len: usize,
+    progress: &CompioReadProgress,
+    clean_empty_eof: bool,
+    operation: &'static str,
+    timeout: Duration,
+    close_idle: bool,
+) -> IOResult<Option<BytesMut>> {
+    let mut buffer = BytesMut::with_capacity(len);
+    while buffer.len() < len {
+        let BufResult(result, returned) = reader.append(buffer).await;
+        buffer = returned;
+        match result {
+            Ok(0) if clean_empty_eof && buffer.is_empty() => return Ok(None),
+            Ok(0) => {
+                return Err(IOError::with_msg(
+                    std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        format!(
+                            "failed to fill {len}-byte frame section after {} bytes",
+                            buffer.len()
+                        ),
+                    ),
+                    operation,
+                ));
+            }
+            Ok(read) => {
+                debug_assert!(read > 0);
+                progress.received(timeout, close_idle);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(IOError::with_msg(error, operation)),
+        }
+    }
+    Ok(Some(buffer))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CompioReadProgress, CompioRpcFrame};
+    use crate::message::Builder;
+    use bytes::BytesMut;
+    use compio::io::AsyncWriteExt;
+    use compio::net::{TcpListener, TcpStream};
+    use curvine_io::DataSlice;
+    use std::time::Duration;
+
+    fn runtime() -> compio::runtime::Runtime {
+        compio::runtime::RuntimeBuilder::new().build().unwrap()
+    }
+
+    #[test]
+    fn fragmented_large_frame_round_trips() {
+        runtime().block_on(async {
+            let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let address = listener.local_addr().unwrap();
+            let (client, (server, _)) =
+                futures::try_join!(TcpStream::connect(address), listener.accept()).unwrap();
+            let (mut client_rx, mut client_tx) = client.into_split();
+            let (mut server_rx, mut server_tx) = server.into_split();
+            let frame = CompioRpcFrame::new(2 * 1024 * 1024).unwrap();
+            let request = Builder::new_rpc(7)
+                .req_id(42)
+                .seq_id(9)
+                .header(BytesMut::from(&b"header"[..]))
+                .data(DataSlice::Buffer(BytesMut::from(
+                    &vec![0x5a; 1024 * 1024][..],
+                )))
+                .build();
+            let mut encoded = BytesMut::new();
+            request.encode(&mut encoded).unwrap();
+            client_tx.write_all(encoded.split_to(17)).await.0.unwrap();
+            client_tx.write_all(encoded).await.0.unwrap();
+
+            let received = frame
+                .read(
+                    &mut server_rx,
+                    &CompioReadProgress::new(),
+                    Duration::from_secs(2),
+                    false,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(received.req_id(), 42);
+            assert_eq!(received.seq_id(), 9);
+            assert_eq!(received.header_bytes().unwrap(), b"header");
+            assert_eq!(received.data_len(), 1024 * 1024);
+            frame
+                .write(&mut server_tx, received.success())
+                .await
+                .unwrap();
+            let response = frame
+                .read(
+                    &mut client_rx,
+                    &CompioReadProgress::new(),
+                    Duration::from_secs(2),
+                    false,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(response.req_id(), 42);
+            assert!(response.is_success());
+        });
+    }
+
+    #[test]
+    fn late_idle_read_completion_expires_before_handling() {
+        let progress = CompioReadProgress::new();
+        progress.received(Duration::ZERO, true);
+        progress.handling();
+        assert!(progress.is_expired());
+    }
+
+    #[test]
+    fn first_byte_starts_partial_frame_when_idle_close_is_disabled() {
+        let progress = CompioReadProgress::new();
+        progress.received(Duration::ZERO, false);
+        assert!(!progress.is_expired());
+
+        progress.received(Duration::ZERO, false);
+        assert!(progress.is_expired());
+    }
+
+    #[test]
+    fn frame_limit_matches_declared_protocol_length_boundary() {
+        let frame = CompioRpcFrame::new(1024).unwrap();
+        let at_limit = Builder::new_rpc(1)
+            .data(DataSlice::Buffer(BytesMut::zeroed(
+                1024 - crate::message::HEAD_SIZE as usize,
+            )))
+            .build();
+        assert!(frame.owned_segments(at_limit).is_ok());
+
+        let over_limit = Builder::new_rpc(1)
+            .data(DataSlice::Buffer(BytesMut::zeroed(
+                1025 - crate::message::HEAD_SIZE as usize,
+            )))
+            .build();
+        assert!(frame.owned_segments(over_limit).is_err());
+    }
+
+    #[test]
+    fn file_backed_response_is_rejected() {
+        let frame = CompioRpcFrame::new(1024).unwrap();
+        let message = Builder::new_rpc(1)
+            .data(DataSlice::IOSlice(curvine_sys::RawIOSlice::new(0, None, 1)))
+            .build();
+        assert!(frame.owned_segments(message).is_err());
+    }
+
+    #[test]
+    fn clean_eof_before_protocol_is_empty() {
+        runtime().block_on(async {
+            let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let address = listener.local_addr().unwrap();
+            let (client, (mut server, _)) =
+                futures::try_join!(TcpStream::connect(address), listener.accept()).unwrap();
+            drop(client);
+
+            assert!(CompioRpcFrame::new(1024)
+                .unwrap()
+                .read(
+                    &mut server,
+                    &CompioReadProgress::new(),
+                    Duration::from_secs(2),
+                    false,
+                )
+                .await
+                .unwrap()
+                .is_none());
+        });
+    }
+
+    #[test]
+    fn oversized_frame_is_rejected_after_prefix() {
+        runtime().block_on(async {
+            let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let address = listener.local_addr().unwrap();
+            let (mut client, (mut server, _)) =
+                futures::try_join!(TcpStream::connect(address), listener.accept()).unwrap();
+            let request = Builder::new_rpc(1)
+                .data(DataSlice::Buffer(BytesMut::zeroed(4096)))
+                .build();
+            let mut protocol = BytesMut::new();
+            request.encode_protocol(&mut protocol);
+            client.write_all(protocol).await.0.unwrap();
+
+            let error = CompioRpcFrame::new(1024)
+                .unwrap()
+                .read(
+                    &mut server,
+                    &CompioReadProgress::new(),
+                    Duration::from_secs(2),
+                    false,
+                )
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("exceeds maximum"));
+        });
+    }
+}

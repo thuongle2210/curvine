@@ -42,7 +42,9 @@
 //!    section is reported per inner leaf rather than at the section root.
 
 use crate::cluster_conf::ClusterConf;
-use crate::{ClientConf, FuseConf, JobConf, JournalConf, MasterConf, MdsConf, TransferConf};
+use crate::{
+    ClientConf, FuseConf, JobConf, JournalConf, MasterConf, MdsConf, TransferConf, WorkerConf,
+};
 use curvine_core_error::{err_box, try_err, CommonResult};
 
 /// Uniform validation hook over one configuration section.
@@ -68,6 +70,7 @@ impl ConfValidate for ClusterConf {
             self.mds.validate()?;
         }
         self.journal.validate()?;
+        self.worker.validate()?;
         if self.master.follower_reads_enabled || self.master.follower_worker_state_enabled {
             let contact_timeout = self.journal.follower_read_contact_timeout_ms()?;
             let election_timeout = self.journal.minimum_election_timeout_ms()?;
@@ -129,6 +132,12 @@ impl ConfValidate for JobConf {
     fn validate(&mut self) -> CommonResult<()> {
         self.init()?;
         Ok(())
+    }
+}
+
+impl ConfValidate for WorkerConf {
+    fn validate(&mut self) -> CommonResult<()> {
+        self.validate_network()
     }
 }
 

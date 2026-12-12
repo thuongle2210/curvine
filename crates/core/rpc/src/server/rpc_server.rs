@@ -15,6 +15,8 @@
 use crate::handler::{HandlerService, MessageHandler, RpcFrame};
 use crate::server::{ServerConf, ServerMonitor, ServerStateListener};
 use curvine_core_error::CommonResult;
+#[cfg(all(feature = "compio-net", target_os = "linux"))]
+use curvine_net::net::ConnState;
 use curvine_net::net::{InetAddr, NetUtils};
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use curvine_runtime::sync::StateCtl;
@@ -25,6 +27,12 @@ use std::{env, thread};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 
+#[cfg(all(feature = "compio-net", target_os = "linux"))]
+use crate::server::{
+    compio_server::{CompioServer, CompioShutdown},
+    NetworkBackend,
+};
+
 pub struct RpcServer<S> {
     rt: Arc<Runtime>,
     service: S,
@@ -32,6 +40,8 @@ pub struct RpcServer<S> {
     addr: InetAddr,
     monitor: ServerMonitor,
     stop: Arc<Notify>,
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    compio_shutdown: Arc<CompioShutdown>,
     shutdown_hook: Mutex<Vec<Box<dyn FnOnce() + Send + Sync + 'static>>>,
 }
 
@@ -53,6 +63,8 @@ where
             addr,
             monitor: ServerMonitor::new(),
             stop: Arc::new(Notify::new()),
+            #[cfg(all(feature = "compio-net", target_os = "linux"))]
+            compio_shutdown: Arc::new(CompioShutdown::new()),
             shutdown_hook: Mutex::new(vec![]),
         }
     }
@@ -67,6 +79,8 @@ where
             addr,
             monitor: ServerMonitor::new(),
             stop: Arc::new(Notify::new()),
+            #[cfg(all(feature = "compio-net", target_os = "linux"))]
+            compio_shutdown: Arc::new(CompioShutdown::new()),
             shutdown_hook: Mutex::new(vec![]),
         }
     }
@@ -139,6 +153,9 @@ where
             }
         }
 
+        #[cfg(all(feature = "compio-net", target_os = "linux"))]
+        self.compio_shutdown.wait().await;
+
         self.monitor.advance_shutdown();
 
         // Perform a cleanup operation.
@@ -150,6 +167,7 @@ where
     }
 
     pub async fn run(&self) -> CommonResult<()> {
+        self.conf.validate()?;
         let bind_addr = self.get_bind_addr();
         // Prefer a pre-bound listener from the test port reservation map.
         // This eliminates the TOCTOU race between port discovery and actual bind
@@ -162,14 +180,37 @@ where
             None => TcpListener::bind(&bind_addr).await?,
         };
         info!(
-            "Rpc server [{}] start successfully, bind address: {}, hostname: {}, thread_name: {}, io threads: {}, worker threads: {}",
+            "Rpc server [{}] start successfully, bind address: {}, hostname: {}, thread_name: {}, io threads: {}, worker threads: {}, network backend: {}",
             self.conf.name,
             bind_addr,
             self.addr.hostname,
             self.rt.thread_name(),
             self.rt.io_threads(),
-            self.rt.worker_threads()
+            self.rt.worker_threads(),
+            self.conf.network_backend
         );
+
+        #[cfg(all(feature = "compio-net", target_os = "linux"))]
+        if self.conf.network_backend == NetworkBackend::Compio {
+            if !self.service.is_stream() {
+                warn!(
+                    "Compio Phase 1 does not support concurrent service dispatch; falling back to Tokio before accepting data"
+                );
+            } else {
+                match CompioServer::start_with_shutdown(
+                    &self.conf,
+                    self.rt.clone(),
+                    self.compio_shutdown.clone(),
+                ) {
+                    Ok(server) => return self.run_compio(listener, bind_addr, server).await,
+                    Err(error) => warn!(
+                        "Compio backend startup failed before socket ownership; falling back to Tokio: {}",
+                        error
+                    ),
+                }
+            }
+        }
+
         self.monitor.advance_running();
 
         loop {
@@ -212,6 +253,48 @@ where
                         error!("Connection[{} -> {}]: {}", bind_addr, client_addr, e);
                     }
                 });
+            }
+        }
+    }
+
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    async fn run_compio(
+        &self,
+        listener: TcpListener,
+        bind_addr: String,
+        server: CompioServer<S::Item>,
+    ) -> CommonResult<()> {
+        self.monitor.advance_running();
+
+        loop {
+            let (stream, client_addr) = match listener.accept().await {
+                Ok(conn) => conn,
+                Err(error) => {
+                    error!(
+                        "Compio RPC accept error on {}: {}. Possible resource exhaustion; \
+                         check file descriptor, socket backlog, and process limits",
+                        bind_addr, error
+                    );
+                    continue;
+                }
+            };
+
+            let sock_ref = SockRef::from(&stream);
+            sock_ref.set_keepalive(true)?;
+            sock_ref.set_tcp_nodelay(true)?;
+            let local_addr = stream.local_addr()?;
+            let conn_state = self
+                .service
+                .has_conn_state()
+                .then(|| ConnState::new(client_addr.into(), local_addr.into()));
+            let handler = self.service.get_message_handler(conn_state);
+            let std_stream = stream.into_std()?;
+            std_stream.set_nonblocking(true)?;
+            if let Err(error) = server.try_attach(std_stream, handler) {
+                warn!(
+                    "drop Compio connection from {} before ownership transfer: {}",
+                    client_addr, error
+                );
             }
         }
     }

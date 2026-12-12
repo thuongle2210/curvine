@@ -248,6 +248,19 @@ data_dir = [
 ]
 log = { level = "info", log_dir = "logs", file_name = "worker.log" }
 
+# Optional Phase 1 Worker data-plane backend. Requires a Linux io_uring-capable
+# kernel and a binary built with the `compio-net` feature. Tokio remains the
+# production default. Compio uses synchronous LocalFile reads on Tokio's blocking
+# pool, so sendfile is intentionally disabled for Compio read responses.
+# network_backend = "compio"
+# compio_cpus = [0, 2, 4]
+# compio_shards = 1                 # Used only when compio_cpus is empty.
+# compio_command_capacity = 1024
+# compio_ring_capacity = 4096
+# compio_event_interval = 128
+# compio_max_connections_per_shard = 1024
+# compio_max_frame_size = 67108864
+
 # SPDK over NVMe-oF/RDMA configuration. Optional: every other optional feature
 # in this file is commented out, and these targets are placeholders, so the block
 # only becomes active when an operator fills in real subsystems.

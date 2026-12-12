@@ -296,6 +296,14 @@ impl ClusterConf {
         conf.name = format!("{}-worker", self.cluster_id);
         conf.io_threads = self.worker.io_threads;
         conf.worker_threads = self.worker.worker_threads;
+        conf.network_backend = self.worker.network_backend;
+        conf.compio_cpus = self.worker.compio_cpus.clone();
+        conf.compio_shards = self.worker.compio_shards;
+        conf.compio_command_capacity = self.worker.compio_command_capacity;
+        conf.compio_ring_capacity = self.worker.compio_ring_capacity;
+        conf.compio_event_interval = self.worker.compio_event_interval;
+        conf.compio_max_connections_per_shard = self.worker.compio_max_connections_per_shard;
+        conf.compio_max_frame_size = self.worker.compio_max_frame_size;
 
         // The raw client used by the worker does not currently implement heartbeat checks, so the default server does not actively close the connection.
         conf.close_idle = self.worker.io_close_idle;
@@ -516,6 +524,7 @@ impl Default for S3GatewayConf {
 mod tests {
     use super::ClusterConf;
     use crate::{RaftPeer, TransferMode};
+    use curvine_rpc::NetworkBackend;
     use curvine_runtime::common::Utils;
 
     // Components that can share a host must not default to the same web port;
@@ -540,6 +549,34 @@ mod tests {
             conf.s3_gateway.web_port,
             ClusterConf::DEFAULT_S3_GATEWAY_WEB_PORT
         );
+    }
+
+    #[test]
+    fn compio_network_settings_round_trip_and_reach_worker_server() {
+        let mut conf = ClusterConf::default();
+        conf.worker.network_backend = NetworkBackend::Compio;
+        conf.worker.compio_cpus = vec![2, 4];
+        conf.worker.compio_shards = 9;
+        conf.worker.compio_command_capacity = 128;
+        conf.worker.compio_ring_capacity = 512;
+        conf.worker.compio_event_interval = 16;
+        conf.worker.compio_max_connections_per_shard = 64;
+        conf.worker.compio_max_frame_size = 8 * 1024 * 1024;
+
+        let encoded = toml::to_string(&conf).unwrap();
+        let decoded: ClusterConf = toml::from_str(&encoded).unwrap();
+        assert_eq!(decoded.worker.network_backend, NetworkBackend::Compio);
+        let server = decoded.worker_server_conf();
+        assert_eq!(server.network_backend, NetworkBackend::Compio);
+        assert_eq!(server.compio_cpus, vec![2, 4]);
+        // Explicit CPUs determine the effective shard count; the fallback
+        // shard setting is still propagated for configurations without CPUs.
+        assert_eq!(server.compio_shards, 9);
+        assert_eq!(server.compio_command_capacity, 128);
+        assert_eq!(server.compio_ring_capacity, 512);
+        assert_eq!(server.compio_event_interval, 16);
+        assert_eq!(server.compio_max_connections_per_shard, 64);
+        assert_eq!(server.compio_max_frame_size, 8 * 1024 * 1024);
     }
 
     struct EnvVarsGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
