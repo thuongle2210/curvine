@@ -19,6 +19,7 @@ cosn = ["curvine-client/cosn"]
 # --fdb / --features fdb to build the test harness with the libfdb_c
 # link-time dependency.
 default = []
+compio-net = ["curvine-server/compio-net"]
 fault-injection = ["curvine-server/fault-injection", "curvine-fault/fault-injection"]
 fdb = ["curvine-server/fdb"]
 lancedb = [
@@ -44,6 +45,11 @@ harness = false
 name = "lancedb_object_store_e2e"
 path = "tests/lancedb_object_store_e2e.rs"
 required-features = ["lancedb"]
+
+[[test]]
+name = "compio_read_test"
+path = "tests/compio_read_test.rs"
+required-features = ["compio-net"]
 
 [dependencies]
 curvine-fault = { workspace = true }

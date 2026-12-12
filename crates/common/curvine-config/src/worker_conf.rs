@@ -18,6 +18,7 @@ use crate::state::StorageType;
 use crate::{ClusterConf, CompatibilityConf};
 use curvine_core_error::{err_box, CommonResult};
 use curvine_io::SpdkConf;
+use curvine_rpc::NetworkBackend;
 use curvine_runtime::common::{ByteUnit, DurationUnit, FileUtils, LogConf, Utils};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -154,6 +155,19 @@ pub struct WorkerConf {
     pub io_threads: usize,
 
     pub worker_threads: usize,
+
+    /// Worker RPC network transport. `tokio` remains the production default;
+    /// `compio` requires the `compio-net` Cargo feature and Linux io_uring.
+    pub network_backend: NetworkBackend,
+    /// Explicit Compio shard CPUs. A non-empty list determines the shard count.
+    pub compio_cpus: Vec<usize>,
+    /// Number of Compio shards when `compio_cpus` is empty.
+    pub compio_shards: usize,
+    pub compio_command_capacity: usize,
+    pub compio_ring_capacity: u32,
+    pub compio_event_interval: usize,
+    pub compio_max_connections_per_shard: usize,
+    pub compio_max_frame_size: usize,
 
     /// Async worker threads of the dedicated data-plane runtime (load / export
     /// / replication tasks). Keeping them apart from `io_threads` stops
@@ -302,6 +316,42 @@ impl WorkerConf {
     const MAX_FOLLOWER_REPORT_RETRY_TIMEOUT_MS: u64 = 300_000;
     const MAX_FOLLOWER_REPORT_RETRY_DELAY_MS: u64 = 60_000;
 
+    pub fn validate_network(&self) -> CommonResult<()> {
+        if self.network_backend != NetworkBackend::Compio {
+            return Ok(());
+        }
+        if self.io_timeout_ms() == 0 {
+            return err_box!("worker.io_timeout must be greater than zero for Compio");
+        }
+        let shard_count = if self.compio_cpus.is_empty() {
+            self.compio_shards
+        } else {
+            self.compio_cpus.len()
+        };
+        if shard_count == 0 {
+            return err_box!("worker Compio shard count must be greater than zero");
+        }
+        if self.compio_command_capacity == 0
+            || self.compio_ring_capacity == 0
+            || self.compio_event_interval == 0
+            || self.compio_max_connections_per_shard == 0
+        {
+            return err_box!(
+                "worker Compio command, ring, event, and connection limits must be greater than zero"
+            );
+        }
+        if self.compio_max_frame_size < curvine_rpc::message::PROTOCOL_USIZE
+            || self.compio_max_frame_size > curvine_rpc::message::MAX_FRAME_SIZE as usize
+        {
+            return err_box!(
+                "worker.compio_max_frame_size must be between {} and {}",
+                curvine_rpc::message::PROTOCOL_USIZE,
+                curvine_rpc::message::MAX_FRAME_SIZE
+            );
+        }
+        Ok(())
+    }
+
     pub fn io_slow_us(&self) -> u64 {
         let dur = DurationUnit::from_str(&self.io_slow_threshold).unwrap();
         dur.as_millis() * 1000
@@ -408,6 +458,14 @@ impl Default for WorkerConf {
             io_slow_threshold: "100ms".to_string(),
             io_threads: 32,
             worker_threads: Utils::worker_threads(32),
+            network_backend: NetworkBackend::Tokio,
+            compio_cpus: Vec::new(),
+            compio_shards: 1,
+            compio_command_capacity: 1024,
+            compio_ring_capacity: 4096,
+            compio_event_interval: 128,
+            compio_max_connections_per_shard: 1024,
+            compio_max_frame_size: curvine_rpc::message::MAX_FRAME_SIZE as usize,
             transfer_io_threads: 0,
             transfer_blocking_threads: Utils::worker_threads(64),
             io_timeout: "10m".to_string(),

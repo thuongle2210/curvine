@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::server::NetworkBackend;
 use curvine_net::net::{InetAddr, NetUtils};
 use curvine_runtime::runtime::Runtime;
 use curvine_sys::pipe::PipePool;
@@ -24,6 +25,19 @@ pub struct ServerConf {
 
     pub io_threads: usize,
     pub worker_threads: usize,
+
+    /// Optional network implementation. Tokio remains the production default.
+    pub network_backend: NetworkBackend,
+    /// Explicit Compio owner CPUs. When empty, `compio_shards` CPUs are selected
+    /// from the process affinity mask.
+    pub compio_cpus: Vec<usize>,
+    /// Number of Compio shards when `compio_cpus` is empty.
+    pub compio_shards: usize,
+    pub compio_command_capacity: usize,
+    pub compio_ring_capacity: u32,
+    pub compio_event_interval: usize,
+    pub compio_max_connections_per_shard: usize,
+    pub compio_max_frame_size: usize,
 
     pub hostname: String,
     pub port: u16,
@@ -57,6 +71,14 @@ impl ServerConf {
             name: "rpc-server".to_string(),
             io_threads: 32,
             worker_threads: cpus * 2,
+            network_backend: NetworkBackend::Tokio,
+            compio_cpus: Vec::new(),
+            compio_shards: 1,
+            compio_command_capacity: 1024,
+            compio_ring_capacity: 4096,
+            compio_event_interval: 128,
+            compio_max_connections_per_shard: 1024,
+            compio_max_frame_size: crate::message::MAX_FRAME_SIZE as usize,
             hostname: hostname.into(),
             port,
             buffer_size: 128 * 1024,
@@ -84,6 +106,42 @@ impl ServerConf {
 
     pub fn create_runtime(&self) -> Runtime {
         Runtime::new(&self.name, self.io_threads, self.worker_threads)
+    }
+
+    pub fn validate(&self) -> curvine_io::IOResult<()> {
+        self.network_backend.validate()?;
+        if self.network_backend == NetworkBackend::Compio {
+            if self.timeout_ms == 0 {
+                return err_box!("Compio RPC timeout_ms must be greater than zero");
+            }
+            let shard_count = if self.compio_cpus.is_empty() {
+                self.compio_shards
+            } else {
+                self.compio_cpus.len()
+            };
+            if shard_count == 0 {
+                return err_box!("Compio shard count must be greater than zero");
+            }
+            if self.compio_command_capacity == 0
+                || self.compio_ring_capacity == 0
+                || self.compio_event_interval == 0
+                || self.compio_max_connections_per_shard == 0
+            {
+                return err_box!(
+                    "Compio command, ring, event, and connection limits must be greater than zero"
+                );
+            }
+            if self.compio_max_frame_size < crate::message::PROTOCOL_USIZE
+                || self.compio_max_frame_size > crate::message::MAX_FRAME_SIZE as usize
+            {
+                return err_box!(
+                    "Compio maximum frame size must be between {} and {}",
+                    crate::message::PROTOCOL_USIZE,
+                    crate::message::MAX_FRAME_SIZE
+                );
+            }
+        }
+        Ok(())
     }
 
     pub fn bind_addr(&self) -> InetAddr {

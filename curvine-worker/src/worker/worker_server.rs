@@ -26,6 +26,7 @@ use curvine_model::{BlockReportInfo, CompatibilityPolicy, HeartbeatStatus, Worke
 use curvine_net::net::ConnState;
 use curvine_rpc::handler::HandlerService;
 use curvine_rpc::server::{RpcServer, ServerStateListener};
+use curvine_rpc::NetworkBackend;
 use curvine_runtime::common::Utils;
 use curvine_runtime::common::{LocalTime, Logger};
 use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime, Runtime};
@@ -52,6 +53,7 @@ pub struct WorkerService {
     replication_manager: Arc<WorkerReplicationManager>,
     report_blocks: Arc<DashMap<i64, BlockReportInfo>>,
     fault_http: FaultHttpControl,
+    read_enable_send_file: bool,
     /// Compatibility policy applied to client peers on data-plane connections.
     /// Built once from `worker.compatibility` config (diagnose by default) and
     /// shared by every per-connection `WorkerHandler` through an `Arc`, so
@@ -119,6 +121,11 @@ impl WorkerService {
             replication_manager,
             report_blocks,
             fault_http,
+            // Compio responses are owned memory buffers. Keep synchronous
+            // LocalFile reads and read-ahead, but never create an IOSlice that
+            // the Compio network writer cannot own.
+            read_enable_send_file: conf.worker.enable_send_file
+                && conf.worker.network_backend != NetworkBackend::Compio,
             compatibility_policy: Arc::new(conf.worker.compatibility.to_policy()),
         };
         Ok(ws)
@@ -152,6 +159,7 @@ impl HandlerService for WorkerService {
             rt: self.rt.clone(),
             replication_handler: WorkerReplicationHandler::new(&self.replication_manager),
             compatibility_policy: self.compatibility_policy.clone(),
+            read_enable_send_file: self.read_enable_send_file,
             client_addr,
         }
     }
@@ -180,6 +188,8 @@ pub struct Worker {
 impl Worker {
     #[cfg_attr(not(feature = "spdk"), allow(unused_mut))]
     pub fn with_conf(mut conf: ClusterConf) -> CommonResult<Self> {
+        conf.worker.network_backend.validate()?;
+        conf.worker.validate_network()?;
         conf.worker.validate_follower_reports()?;
 
         Logger::init(conf.worker.log.clone());

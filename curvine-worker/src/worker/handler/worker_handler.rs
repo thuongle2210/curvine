@@ -76,6 +76,7 @@ pub struct WorkerHandler {
     /// deep copy); diagnose by default so old clients are never rejected
     /// without explicit configuration.
     pub compatibility_policy: Arc<CompatibilityPolicy>,
+    pub read_enable_send_file: bool,
     pub client_addr: String,
 }
 
@@ -366,7 +367,12 @@ impl WorkerHandler {
         if need_new_handler {
             let _ = handler.replace((
                 msg.req_id(),
-                BlockHandler::new(code, self.store.clone(), self.client_addr.clone())?,
+                BlockHandler::new(
+                    code,
+                    self.store.clone(),
+                    self.client_addr.clone(),
+                    self.read_enable_send_file,
+                )?,
             ));
         }
 

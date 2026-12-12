@@ -54,7 +54,7 @@ impl ReadHandler {
             .inc();
     }
 
-    pub fn new(store: BlockStore) -> CommonResult<Self> {
+    pub fn new(store: BlockStore, read_enable_send_file: bool) -> CommonResult<Self> {
         let metrics = Worker::get_metrics()?;
         let conf = Worker::get_conf()?;
         Ok(Self {
@@ -64,7 +64,7 @@ impl ReadHandler {
             file: None,
             last_task: None,
             io_slow_us: conf.worker.io_slow_us(),
-            enable_send_file: conf.worker.enable_send_file,
+            enable_send_file: read_enable_send_file && conf.worker.enable_send_file,
             metrics,
         })
     }
