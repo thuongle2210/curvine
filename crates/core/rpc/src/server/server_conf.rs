@@ -38,6 +38,12 @@ pub struct ServerConf {
     pub compio_event_interval: usize,
     pub compio_max_connections_per_shard: usize,
     pub compio_max_frame_size: usize,
+    /// Use the Compio network shard's io_uring ring for eligible local reads.
+    pub compio_async_read: bool,
+    /// In-flight file reads admitted by one shard.
+    pub compio_max_read_ops_per_shard: usize,
+    /// Read plus undrained response memory admitted by one shard.
+    pub compio_max_read_bytes_per_shard: usize,
 
     pub hostname: String,
     pub port: u16,
@@ -79,6 +85,9 @@ impl ServerConf {
             compio_event_interval: 128,
             compio_max_connections_per_shard: 1024,
             compio_max_frame_size: crate::message::MAX_FRAME_SIZE as usize,
+            compio_async_read: false,
+            compio_max_read_ops_per_shard: 256,
+            compio_max_read_bytes_per_shard: 256 * 1024 * 1024,
             hostname: hostname.into(),
             port,
             buffer_size: 128 * 1024,
@@ -110,6 +119,9 @@ impl ServerConf {
 
     pub fn validate(&self) -> curvine_io::IOResult<()> {
         self.network_backend.validate()?;
+        if self.compio_async_read && self.network_backend != NetworkBackend::Compio {
+            return err_box!("Compio asynchronous read requires the Compio network backend");
+        }
         if self.network_backend == NetworkBackend::Compio {
             if self.timeout_ms == 0 {
                 return err_box!("Compio RPC timeout_ms must be greater than zero");
@@ -140,6 +152,31 @@ impl ServerConf {
                     crate::message::MAX_FRAME_SIZE
                 );
             }
+            if self.compio_async_read {
+                const MIN_READ_BYTE_LIMIT: usize = 16 * 1024 * 1024;
+                let ring_file_reserve = (self.compio_ring_capacity as usize).max(2) / 2;
+                if self.compio_max_read_ops_per_shard == 0
+                    || self.compio_max_read_ops_per_shard > ring_file_reserve
+                {
+                    return err_box!(
+                        "Compio asynchronous read operation limit must be between 1 and {} (half the ring capacity)",
+                        ring_file_reserve
+                    );
+                }
+                if self.compio_max_read_ops_per_shard > tokio::sync::Semaphore::MAX_PERMITS
+                    || self.compio_max_read_bytes_per_shard > tokio::sync::Semaphore::MAX_PERMITS
+                {
+                    return err_box!(
+                        "Compio asynchronous read limits exceed Tokio semaphore capacity"
+                    );
+                }
+                if self.compio_max_read_bytes_per_shard < MIN_READ_BYTE_LIMIT {
+                    return err_box!(
+                        "Compio asynchronous read byte limit must be at least {} bytes",
+                        MIN_READ_BYTE_LIMIT
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -167,5 +204,32 @@ impl Default for ServerConf {
         let hostname = NetUtils::local_hostname();
         let port = NetUtils::get_available_port();
         Self::with_hostname(hostname, port)
+    }
+}
+
+#[cfg(all(test, feature = "compio-net", target_os = "linux"))]
+mod tests {
+    use super::ServerConf;
+    use crate::NetworkBackend;
+
+    #[test]
+    fn asynchronous_read_reserves_ring_capacity_and_backend() {
+        let mut conf = ServerConf::with_port(0);
+        conf.network_backend = NetworkBackend::Compio;
+        conf.compio_async_read = true;
+        conf.compio_ring_capacity = 16;
+        conf.compio_max_read_ops_per_shard = 8;
+        assert!(conf.validate().is_ok());
+
+        conf.compio_max_read_ops_per_shard = 9;
+        assert!(conf.validate().unwrap_err().to_string().contains("half"));
+
+        conf.compio_async_read = true;
+        conf.network_backend = NetworkBackend::Tokio;
+        assert!(conf
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("Compio network backend"));
     }
 }

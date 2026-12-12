@@ -44,6 +44,21 @@ pub trait MessageHandler: Send + Sync + 'static {
         async { panic!("Please implement the async_handle method") }
     }
 
+    /// Optional Compio-shard-local dispatch hook.
+    ///
+    /// Unlike [`Self::async_handle`], this future is deliberately not required
+    /// to be `Send`: Compio owns its proactor, file descriptors, buffers, and
+    /// completion wakeup on one OS thread. Handlers that do not implement a
+    /// shard-local path retain the existing Tokio fallback.
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    fn compio_handle(
+        &self,
+        msg: Message,
+        _io: &crate::server::CompioConnectionIo,
+    ) -> impl Future<Output = Result<crate::server::CompioDispatch, Self::Error>> {
+        async move { Ok(crate::server::CompioDispatch::Fallback(msg)) }
+    }
+
     fn get_rt(&self, _msg: &Message) -> Option<&Runtime> {
         None
     }

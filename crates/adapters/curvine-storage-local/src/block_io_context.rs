@@ -16,7 +16,8 @@ use crate::{BlockChecksum, ChecksumBuilder};
 use bytes::BytesMut;
 use curvine_core_error::{err_box, try_err};
 use curvine_io::DataSlice;
-use curvine_io::{BlockIO, IOError, IOResult, LocalFile};
+use curvine_io::{BlockIO, CacheManager, IOError, IOResult, LocalFile, ReadAheadTask};
+use std::fs::File;
 
 fn absolute_offset(device_base: i64, block_off: i64) -> IOResult<i64> {
     device_base
@@ -231,6 +232,35 @@ impl BlockWriteContext {
     }
 }
 
+/// A validated local-file positional read whose logical cursor is committed
+/// only after its asynchronous completion succeeds.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PositionalReadPlan {
+    previous_block_pos: i64,
+    block_start: i64,
+    device_offset: u64,
+    read_len: usize,
+    next_block_pos: i64,
+}
+
+impl PositionalReadPlan {
+    pub fn block_start(&self) -> i64 {
+        self.block_start
+    }
+
+    pub fn device_offset(&self) -> u64 {
+        self.device_offset
+    }
+
+    pub fn read_len(&self) -> usize {
+        self.read_len
+    }
+
+    pub fn next_block_pos(&self) -> i64 {
+        self.next_block_pos
+    }
+}
+
 /// Block-relative read session produced by layout.
 pub struct BlockReadContext {
     device: Box<dyn BlockIO>,
@@ -330,6 +360,111 @@ impl BlockReadContext {
     /// True when a read failed because chunk data did not match its CRC.
     pub fn checksum_mismatch(&self) -> bool {
         self.checksum_mismatch
+    }
+
+    /// The conservative first async-read eligibility set: a regular local file
+    /// with no checksum widening and no sparse logical tail.
+    pub fn supports_positional_read(&self) -> bool {
+        self.checksum.is_none()
+            && self.physical_len == self.block_size
+            && self.device_base >= 0
+            && self.device.as_local().is_some()
+    }
+
+    pub fn local_file_seed(&self) -> IOResult<Option<File>> {
+        self.device
+            .as_local()
+            .map(LocalFile::clone_file)
+            .transpose()
+    }
+
+    /// Validate and describe a read without changing the logical cursor or the
+    /// underlying device cursor. The plan is committed only after the CQE and
+    /// exact-length check succeed.
+    pub fn prepare_positional_read(
+        &self,
+        block_off: Option<i64>,
+        len: i32,
+    ) -> IOResult<PositionalReadPlan> {
+        if !self.supports_positional_read() {
+            return err_box!(
+                "Block {} is not eligible for positional async read",
+                self.path()
+            );
+        }
+        if len <= 0 {
+            return err_box!("Read length must be greater than zero");
+        }
+        let block_start = block_off.unwrap_or(self.block_pos);
+        if block_start < 0 || block_start > self.block_size {
+            return err_box!(
+                "Invalid seek offset: {}, block length: {}",
+                block_start,
+                self.block_size
+            );
+        }
+        let remaining = self.block_size - block_start;
+        let read_len = (len as i64).min(remaining);
+        if read_len <= 0 {
+            return err_box!(
+                "offset exceeds block length, length={}, offset={}",
+                self.block_size,
+                block_start
+            );
+        }
+        let next_block_pos = block_start
+            .checked_add(read_len)
+            .ok_or_else(|| IOError::from("block read position overflow"))?;
+        let absolute = self
+            .device_base
+            .checked_add(block_start)
+            .ok_or_else(|| IOError::from("absolute block read offset overflow"))?;
+        let device_offset = u64::try_from(absolute)
+            .map_err(|_| IOError::from("absolute block read offset is negative"))?;
+        Ok(PositionalReadPlan {
+            previous_block_pos: self.block_pos,
+            block_start,
+            device_offset,
+            read_len: read_len as usize,
+            next_block_pos,
+        })
+    }
+
+    pub fn commit_positional_read(
+        &mut self,
+        plan: &PositionalReadPlan,
+        got: usize,
+    ) -> IOResult<()> {
+        if self.block_pos != plan.previous_block_pos {
+            return err_box!(
+                "Block read cursor changed during asynchronous read: expected {}, actual {}",
+                plan.previous_block_pos,
+                self.block_pos
+            );
+        }
+        if got != plan.read_len {
+            return err_box!(
+                "short physical positional read: expected {}, got {}, block {} range [{}, {})",
+                plan.read_len,
+                got,
+                self.path(),
+                plan.block_start,
+                plan.next_block_pos
+            );
+        }
+        self.block_pos = plan.next_block_pos;
+        Ok(())
+    }
+
+    pub fn read_ahead_at(
+        &self,
+        os_cache: &CacheManager,
+        plan: &PositionalReadPlan,
+        last_task: Option<ReadAheadTask>,
+    ) -> Option<ReadAheadTask> {
+        self.device
+            .as_local()
+            .and_then(|file| file.read_ahead_at(os_cache, plan.device_offset as i64, last_task))
     }
 
     pub fn path(&self) -> &str {
@@ -734,6 +869,50 @@ mod tests {
         assert_eq!(bytes, b"cccc");
 
         let _ = remove_file(&path);
+        Ok(())
+    }
+
+    #[test]
+    fn positional_read_plan_commits_only_after_exact_completion(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let path = Utils::test_file();
+        ensure_parent(&path)?;
+        LocalFile::write_string(&path, "AAAAbbbbccccDDDD", true)?;
+
+        let device = shared_read_device(&path)?;
+        let mut ctx = BlockReadContext::new(device, 4, 8, 0)?;
+        assert!(ctx.supports_positional_read());
+        let plan = ctx.prepare_positional_read(Some(4), 4)?;
+        assert_eq!(plan.block_start(), 4);
+        assert_eq!(plan.device_offset(), 8);
+        assert_eq!(plan.read_len(), 4);
+        assert_eq!(ctx.block_pos(), 0, "prepare must not move logical cursor");
+
+        assert!(ctx.commit_positional_read(&plan, 3).is_err());
+        assert_eq!(ctx.block_pos(), 0, "failed CQE must not move cursor");
+        ctx.commit_positional_read(&plan, 4)?;
+        assert_eq!(ctx.block_pos(), 8);
+
+        let _ = remove_file(&path);
+        Ok(())
+    }
+
+    #[test]
+    fn positional_read_rejects_sparse_and_verified_sessions(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let path = Utils::test_file();
+        ensure_parent(&path)?;
+        LocalFile::write_string(&path, "ABCDEF", true)?;
+        let sparse = BlockReadContext::with_physical(shared_read_device(&path)?, 0, 10, 6, 0)?;
+        assert!(!sparse.supports_positional_read());
+        assert!(sparse.prepare_positional_read(None, 2).is_err());
+
+        let (verified_path, verified) = verified_reader(b"0123456789", 10, 0)?;
+        assert!(!verified.supports_positional_read());
+        assert!(verified.prepare_positional_read(None, 2).is_err());
+
+        let _ = remove_file(&path);
+        let _ = remove_file(&verified_path);
         Ok(())
     }
 

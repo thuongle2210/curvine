@@ -24,6 +24,14 @@ pub use self::rpc_server::RpcServer;
 #[cfg(all(feature = "compio-net", target_os = "linux"))]
 mod compio_frame;
 #[cfg(all(feature = "compio-net", target_os = "linux"))]
+mod compio_read;
+#[cfg(all(feature = "compio-net", target_os = "linux"))]
+pub use self::compio_read::{
+    CompioConnectionIo, CompioDispatch, CompioReadBytes, CompioReadError, CompioReadGuard,
+    CompioResponse,
+};
+
+#[cfg(all(feature = "compio-net", target_os = "linux"))]
 mod compio_server;
 
 mod server_monitor;

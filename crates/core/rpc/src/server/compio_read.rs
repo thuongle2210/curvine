@@ -1,0 +1,619 @@
+// Copyright 2025 OPPO.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use crate::message::Message;
+use bytes::BytesMut;
+use compio::buf::{BufResult, IntoInner, IoBuf, IoBufMut, SetLen};
+use compio::driver::{op::BufResultExt, op::ReadAt, ToSharedFd};
+use compio::io::AsyncReadAt;
+use compio::runtime::fd::AsyncFd;
+use compio::runtime::{CancelToken, FutureExt};
+use curvine_io::{IOError, IOResult};
+use std::cell::{Cell, RefCell};
+use std::fmt::{Display, Formatter};
+use std::io;
+use std::mem::MaybeUninit;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Instant;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+/// Per-shard bounds shared by all Compio connections attached to one ring.
+pub(super) struct CompioShardReadAdmission {
+    operations: Arc<Semaphore>,
+    bytes: Arc<Semaphore>,
+    max_bytes: usize,
+}
+
+impl CompioShardReadAdmission {
+    pub(super) fn new(max_operations: usize, max_bytes: usize) -> Rc<Self> {
+        Rc::new(Self {
+            operations: Arc::new(Semaphore::new(max_operations)),
+            bytes: Arc::new(Semaphore::new(max_bytes)),
+            max_bytes,
+        })
+    }
+
+    pub(super) fn close(&self) {
+        self.operations.close();
+        self.bytes.close();
+    }
+
+    fn read_limit(&self) -> usize {
+        self.max_bytes
+    }
+}
+
+/// Cancellation registry for submitted file operations on one shard.
+///
+/// Each read gets its own `CancelToken`; retaining a single token for all
+/// operations would accumulate Compio weak cancellation entries for the
+/// lifetime of the shard. The active set is bounded by file-read admission.
+pub(super) struct CompioShardReadCancellation {
+    active: RefCell<Vec<CancelToken>>,
+    cancelled: Cell<bool>,
+}
+
+impl CompioShardReadCancellation {
+    pub(super) fn new() -> Rc<Self> {
+        Rc::new(Self {
+            active: RefCell::new(Vec::new()),
+            cancelled: Cell::new(false),
+        })
+    }
+
+    pub(super) fn cancel_all(self: &Rc<Self>) {
+        self.cancelled.set(true);
+        for token in self.active.borrow_mut().drain(..) {
+            token.cancel();
+        }
+    }
+
+    fn begin(self: &Rc<Self>) -> Result<CompioReadCancellation, CompioReadError> {
+        if self.cancelled.get() {
+            return Err(CompioReadError::cancelled(
+                "Compio read shard is shutting down",
+            ));
+        }
+        let token = CancelToken::new();
+        self.active.borrow_mut().push(token.clone());
+        Ok(CompioReadCancellation {
+            shard: self.clone(),
+            token,
+        })
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.get()
+    }
+}
+
+struct CompioReadCancellation {
+    shard: Rc<CompioShardReadCancellation>,
+    token: CancelToken,
+}
+
+impl Drop for CompioReadCancellation {
+    fn drop(&mut self) {
+        self.shard
+            .active
+            .borrow_mut()
+            .retain(|token| token != &self.token);
+    }
+}
+
+/// The shard-local I/O state owned by one Compio connection.
+///
+/// This type is intentionally `!Send`: it is created after a socket enters its
+/// shard and must never cross a Tokio or OS-thread boundary.
+pub struct CompioConnectionIo {
+    file: RefCell<Option<CompioLocalFile>>,
+    admission: Option<Rc<CompioShardReadAdmission>>,
+    cancellation: Rc<CompioShardReadCancellation>,
+}
+
+impl CompioConnectionIo {
+    pub(super) fn new(
+        admission: Option<Rc<CompioShardReadAdmission>>,
+        cancellation: Rc<CompioShardReadCancellation>,
+    ) -> Self {
+        Self {
+            file: RefCell::new(None),
+            admission,
+            cancellation,
+        }
+    }
+
+    /// Retire the Compio-owned descriptor when the RPC read session changes.
+    pub fn clear_file(&self) {
+        self.file.borrow_mut().take();
+    }
+
+    /// Read an exact positional range on this shard's io_uring instance.
+    ///
+    /// `seed` is accepted only for the first operation of a read session. The
+    /// owned descriptor remains connection-local and is reused thereafter.
+    pub async fn read_local_file(
+        &self,
+        seed: Option<std::fs::File>,
+        offset: u64,
+        len: usize,
+    ) -> Result<CompioReadBytes, CompioReadError> {
+        if self.cancellation.is_cancelled() {
+            return Err(CompioReadError::cancelled(
+                "Compio read shard is shutting down",
+            ));
+        }
+        let admission = self.admission.as_ref().ok_or_else(|| {
+            CompioReadError::ordinary(IOError::create(
+                "Compio same-shard read is not enabled for this shard",
+            ))
+        })?;
+        if len > admission.read_limit() {
+            return Err(CompioReadError::ordinary(IOError::create(format!(
+                "Compio read length {len} exceeds the per-shard byte budget"
+            ))));
+        }
+
+        let operation = admission
+            .operations
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| CompioReadError::cancelled("Compio read admission closed"))?;
+        let byte_count = u32::try_from(len).map_err(|_| {
+            CompioReadError::ordinary(IOError::create(
+                "Compio read length exceeds admission range",
+            ))
+        })?;
+        let byte = admission
+            .bytes
+            .clone()
+            .acquire_many_owned(byte_count)
+            .await
+            .map_err(|_| CompioReadError::cancelled("Compio read byte admission closed"))?;
+        if self.cancellation.is_cancelled() {
+            return Err(CompioReadError::cancelled(
+                "Compio read shard is shutting down",
+            ));
+        }
+
+        let cancellation = self.cancellation.begin()?;
+        let file = self.file_for_read(seed)?;
+        let admitted = AdmittedReadBuffer::new(len, operation, byte);
+        let started = Instant::now();
+        let read = file
+            .read_exact(admitted, offset)
+            .with_cancel(cancellation.token.clone())
+            .fail_fast();
+        match read.await {
+            Ok(Ok(buffer)) => Ok(buffer.into_read_bytes(started.elapsed().as_micros() as u64)),
+            Ok(Err(error)) => Err(CompioReadError::ordinary(IOError::with_msg(
+                error,
+                "Compio positional file read",
+            ))),
+            Err(_) => Err(CompioReadError::cancelled(
+                "Compio positional file read was cancelled",
+            )),
+        }
+    }
+
+    fn file_for_read(
+        &self,
+        seed: Option<std::fs::File>,
+    ) -> Result<CompioLocalFile, CompioReadError> {
+        if let Some(seed) = seed {
+            let file = CompioLocalFile::new(seed).map_err(CompioReadError::ordinary)?;
+            self.file.borrow_mut().replace(file.clone());
+            return Ok(file);
+        }
+        self.file.borrow().clone().ok_or_else(|| {
+            CompioReadError::ordinary(IOError::create(
+                "Compio read session has no attached local file",
+            ))
+        })
+    }
+}
+
+#[derive(Clone)]
+struct CompioLocalFile {
+    inner: AsyncFd<std::fs::File>,
+}
+
+impl CompioLocalFile {
+    fn new(file: std::fs::File) -> IOResult<Self> {
+        AsyncFd::new(file)
+            .map(|inner| Self { inner })
+            .map_err(|error| IOError::with_msg(error, "attach local file to Compio shard"))
+    }
+
+    async fn read_exact(
+        &self,
+        mut buffer: AdmittedReadBuffer,
+        offset: u64,
+    ) -> io::Result<AdmittedReadBuffer> {
+        let len = buffer.capacity();
+        let mut read = 0usize;
+        while read < len {
+            let position = offset.checked_add(read as u64).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "Compio read offset overflow")
+            })?;
+            let slice = buffer.slice(read..len);
+            let BufResult(result, returned) = self.read_at(slice, position).await;
+            buffer = returned.into_inner();
+            let completed = result?;
+            if completed == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "Compio positional file read reached EOF",
+                ));
+            }
+            read += completed;
+        }
+        Ok(buffer)
+    }
+}
+
+impl AsyncReadAt for CompioLocalFile {
+    async fn read_at<T: IoBufMut>(&self, buffer: T, pos: u64) -> BufResult<usize, T> {
+        let fd = self.inner.to_shared_fd();
+        let operation = ReadAt::new(fd, pos, buffer);
+        let result = compio::runtime::submit(operation).await.into_inner();
+        unsafe { result.map_advanced() }
+    }
+}
+
+struct AdmittedReadBuffer {
+    bytes: BytesMut,
+    target_len: usize,
+    _operation: OwnedSemaphorePermit,
+    byte: Option<OwnedSemaphorePermit>,
+}
+
+impl AdmittedReadBuffer {
+    fn new(len: usize, operation: OwnedSemaphorePermit, byte: OwnedSemaphorePermit) -> Self {
+        Self {
+            bytes: BytesMut::with_capacity(len),
+            target_len: len,
+            _operation: operation,
+            byte: Some(byte),
+        }
+    }
+
+    fn capacity(&self) -> usize {
+        self.target_len
+    }
+
+    fn into_read_bytes(mut self, used_us: u64) -> CompioReadBytes {
+        CompioReadBytes {
+            bytes: self.bytes,
+            byte: self.byte.take().expect("read byte permit must exist"),
+            used_us,
+        }
+    }
+}
+
+impl IoBuf for AdmittedReadBuffer {
+    fn as_init(&self) -> &[u8] {
+        self.bytes.as_ref()
+    }
+}
+
+impl IoBufMut for AdmittedReadBuffer {
+    fn as_uninit(&mut self) -> &mut [MaybeUninit<u8>] {
+        IoBufMut::as_uninit(&mut self.bytes)
+    }
+}
+
+impl SetLen for AdmittedReadBuffer {
+    unsafe fn set_len(&mut self, len: usize) {
+        unsafe { self.bytes.set_len(len) }
+    }
+}
+
+/// A completed read buffer whose byte permit remains live until network send.
+pub struct CompioReadBytes {
+    bytes: BytesMut,
+    byte: OwnedSemaphorePermit,
+    used_us: u64,
+}
+
+impl CompioReadBytes {
+    pub fn into_parts(self) -> (BytesMut, CompioReadGuard, u64) {
+        (
+            self.bytes,
+            CompioReadGuard { _byte: self.byte },
+            self.used_us,
+        )
+    }
+}
+
+/// Holds the per-shard byte charge through Compio response serialization/send.
+pub struct CompioReadGuard {
+    _byte: OwnedSemaphorePermit,
+}
+
+/// Result returned by the shard-local Worker handler hook.
+pub enum CompioDispatch {
+    /// Execute the existing synchronous dispatch path with the unchanged
+    /// request.
+    Fallback(Message),
+    /// A same-shard read completed and owns any response-byte admission.
+    Handled(CompioResponse),
+    /// Cancellation/shutdown or an ownership invariant failure; close the
+    /// connection instead of creating an ordinary protocol response.
+    Abort(IOError),
+}
+
+/// A normal Compio response plus optional byte admission.
+pub struct CompioResponse {
+    message: Message,
+    byte_guard: Option<CompioReadGuard>,
+}
+
+impl CompioResponse {
+    pub fn from_message(message: Message) -> Self {
+        Self {
+            message,
+            byte_guard: None,
+        }
+    }
+
+    pub fn with_read_guard(message: Message, byte_guard: CompioReadGuard) -> Self {
+        Self {
+            message,
+            byte_guard: Some(byte_guard),
+        }
+    }
+
+    pub(crate) fn into_parts(mut self) -> (Message, Option<CompioReadGuard>) {
+        (
+            std::mem::replace(&mut self.message, Message::empty()),
+            self.byte_guard.take(),
+        )
+    }
+
+    pub(crate) fn from_parts(message: Message, byte_guard: Option<CompioReadGuard>) -> Self {
+        Self {
+            message,
+            byte_guard,
+        }
+    }
+
+    pub(crate) fn not_empty(&self) -> bool {
+        self.message.not_empty()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CompioReadErrorKind {
+    Ordinary,
+    Cancelled,
+}
+
+/// Error from admission, attachment, or positional file completion.
+#[derive(Debug)]
+pub struct CompioReadError {
+    kind: CompioReadErrorKind,
+    error: IOError,
+}
+
+impl CompioReadError {
+    fn ordinary(error: impl Into<IOError>) -> Self {
+        Self {
+            kind: CompioReadErrorKind::Ordinary,
+            error: error.into(),
+        }
+    }
+
+    fn cancelled(message: impl Into<String>) -> Self {
+        Self {
+            kind: CompioReadErrorKind::Cancelled,
+            error: IOError::create(message.into()),
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.kind == CompioReadErrorKind::Cancelled
+    }
+
+    pub fn into_io(self) -> IOError {
+        self.error
+    }
+}
+
+impl Display for CompioReadError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        Display::fmt(&self.error, f)
+    }
+}
+
+impl std::error::Error for CompioReadError {}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CompioConnectionIo, CompioLocalFile, CompioShardReadAdmission, CompioShardReadCancellation,
+    };
+    use compio::io::AsyncReadAt;
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::sync::Arc;
+
+    #[test]
+    fn admission_closes_waiters_and_preserves_limit() {
+        let admission = CompioShardReadAdmission::new(2, 1024);
+        assert_eq!(admission.read_limit(), 1024);
+        admission.close();
+        assert!(admission.operations.is_closed());
+        assert!(admission.bytes.is_closed());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn local_file_seed_uses_positional_reads_without_moving_source_cursor() {
+        let path = curvine_runtime::common::Utils::test_file();
+        if let Some(parent) = std::path::Path::new(&path).parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let mut source = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        source.write_all(b"0123456789").unwrap();
+        source.seek(SeekFrom::Start(4)).unwrap();
+        let cloned = source.try_clone().unwrap();
+        let cursor_before = source.stream_position().unwrap();
+
+        let runtime = compio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async move {
+            let file = CompioLocalFile::new(cloned).unwrap();
+            let buffer = bytes::BytesMut::with_capacity(3);
+            let super::BufResult(result, buffer) = file.read_at(buffer, 7).await;
+            assert_eq!(result.unwrap(), 3);
+            assert_eq!(&buffer[..], b"789");
+        });
+
+        assert_eq!(source.stream_position().unwrap(), cursor_before);
+        let mut check = [0u8; 2];
+        source.read_exact(&mut check).unwrap();
+        assert_eq!(&check, b"45");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn completed_response_holds_byte_admission_until_drop() {
+        let path = curvine_runtime::common::Utils::test_file();
+        if let Some(parent) = std::path::Path::new(&path).parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&path, b"abcdef").unwrap();
+        let seed = std::fs::File::open(&path).unwrap();
+        let runtime = compio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async move {
+            let admission = CompioShardReadAdmission::new(1, 4);
+            let cancellation = CompioShardReadCancellation::new();
+            let io = CompioConnectionIo::new(Some(admission.clone()), cancellation.clone());
+            let oversized = match io.read_local_file(None, 0, 5).await {
+                Ok(_) => panic!("oversized read unexpectedly succeeded"),
+                Err(error) => error,
+            };
+            assert!(!oversized.is_cancelled());
+            assert_eq!(admission.bytes.available_permits(), 4);
+
+            let thread = std::thread::current().id();
+            let read = io.read_local_file(Some(seed), 2, 4).await.unwrap();
+            assert_eq!(std::thread::current().id(), thread);
+            assert_eq!(admission.operations.available_permits(), 1);
+            assert!(cancellation.active.borrow().is_empty());
+            assert_eq!(admission.bytes.available_permits(), 0);
+            let (bytes, guard, _used_us) = read.into_parts();
+            assert_eq!(&bytes[..], b"cdef");
+            assert_eq!(admission.bytes.available_permits(), 0);
+            drop(guard);
+            assert_eq!(admission.bytes.available_permits(), 4);
+        });
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn second_read_waits_for_response_byte_budget() {
+        let path = curvine_runtime::common::Utils::test_file();
+        if let Some(parent) = std::path::Path::new(&path).parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&path, b"abcdefgh").unwrap();
+        let runtime = compio::runtime::Runtime::new().unwrap();
+        let read_path = path.clone();
+        runtime.block_on(async move {
+            let admission = CompioShardReadAdmission::new(2, 4);
+            let cancellation = CompioShardReadCancellation::new();
+            let first = CompioConnectionIo::new(Some(admission.clone()), cancellation.clone());
+            let second = CompioConnectionIo::new(Some(admission.clone()), cancellation);
+            let first_read = first
+                .read_local_file(Some(std::fs::File::open(&read_path).unwrap()), 0, 4)
+                .await
+                .unwrap();
+            let (_, first_guard, _) = first_read.into_parts();
+
+            let second_future =
+                second.read_local_file(Some(std::fs::File::open(&read_path).unwrap()), 4, 4);
+            futures::pin_mut!(second_future);
+            assert!(matches!(
+                futures::poll!(second_future.as_mut()),
+                std::task::Poll::Pending
+            ));
+
+            drop(first_guard);
+            let second_read = second_future.await.unwrap();
+            let (bytes, second_guard, _) = second_read.into_parts();
+            assert_eq!(&bytes[..], b"efgh");
+            drop(second_guard);
+            assert_eq!(admission.bytes.available_permits(), 4);
+        });
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn cancelled_token_releases_operation_and_byte_admission() {
+        let path = curvine_runtime::common::Utils::test_file();
+        if let Some(parent) = std::path::Path::new(&path).parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&path, b"abcd").unwrap();
+        let seed = std::fs::File::open(&path).unwrap();
+        let runtime = compio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async move {
+            let admission = CompioShardReadAdmission::new(1, 4);
+            let cancellation = CompioShardReadCancellation::new();
+            let io = CompioConnectionIo::new(Some(admission.clone()), cancellation.clone());
+            cancellation.cancel_all();
+            let error = match io.read_local_file(Some(seed), 0, 4).await {
+                Ok(_) => panic!("cancelled read unexpectedly succeeded"),
+                Err(error) => error,
+            };
+            assert!(error.is_cancelled());
+            assert_eq!(admission.operations.available_permits(), 1);
+            assert_eq!(admission.bytes.available_permits(), 4);
+        });
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn closed_admission_reports_cancellation() {
+        let runtime = compio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async move {
+            let admission = CompioShardReadAdmission::new(1, 32);
+            admission.close();
+            let io = CompioConnectionIo::new(Some(admission), CompioShardReadCancellation::new());
+            let error = match io.read_local_file(None, 0, 4).await {
+                Ok(_) => panic!("closed admission unexpectedly accepted a read"),
+                Err(error) => error,
+            };
+            assert!(error.is_cancelled());
+        });
+    }
+
+    #[test]
+    fn read_admission_semaphores_are_shared() {
+        let admission = CompioShardReadAdmission::new(1, 4096);
+        assert!(Arc::ptr_eq(
+            &admission.operations,
+            &admission.operations.clone()
+        ));
+        assert!(Arc::ptr_eq(&admission.bytes, &admission.bytes.clone()));
+    }
+}

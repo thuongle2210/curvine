@@ -13,10 +13,14 @@
 // limitations under the License.
 
 use super::compio_frame::{CompioReadProgress, CompioRpcFrame, ReceiveTimeoutKind};
+use super::compio_read::{
+    CompioConnectionIo, CompioDispatch, CompioResponse, CompioShardReadAdmission,
+    CompioShardReadCancellation,
+};
 use crate::handler::MessageHandler;
 use crate::message::{Builder, Message, MAX_FRAME_SIZE};
 use crate::server::ServerConf;
-use compio::driver::ProactorBuilder;
+use compio::driver::{op::OpCodeFlag, ProactorBuilder};
 use compio::runtime::RuntimeBuilder;
 use curvine_core_error::CommonErrorExt;
 use curvine_io::{IOError, IOResult};
@@ -110,6 +114,9 @@ struct ShardConfig {
     max_frame_size: usize,
     close_idle: bool,
     timeout: Duration,
+    async_read: bool,
+    max_read_ops: usize,
+    max_read_bytes: usize,
 }
 
 struct CompioShard<M> {
@@ -284,6 +291,9 @@ impl<M: MessageHandler> CompioServer<M> {
                     max_frame_size: conf.compio_max_frame_size,
                     close_idle: conf.close_idle,
                     timeout: Duration::from_millis(conf.timeout_ms),
+                    async_read: conf.compio_async_read,
+                    max_read_ops: conf.compio_max_read_ops_per_shard,
+                    max_read_bytes: conf.compio_max_read_bytes_per_shard,
                 },
                 rt.clone(),
             ) {
@@ -457,12 +467,13 @@ fn shard_main<M: MessageHandler>(
         .capacity(config.ring_capacity)
         .coop_taskrun(true)
         .taskrun_flag(true)
-        // Compio may need a driver fallback for an io_uring opcode rejected by
-        // seccomp or an older kernel. Keep one driver-owned fallback worker per
-        // shard so such a request returns an error or completes instead of
-        // panicking the process. Curvine LocalFile work is never submitted to
-        // this pool; it still uses the Tokio spawn_blocking bridge.
+        // Compio may need a driver fallback for an unrelated io_uring opcode
+        // rejected by seccomp or an older kernel. Keep one driver-owned fallback
+        // worker per shard. Eligible same-shard file reads must never use it.
         .thread_pool_limit(1);
+    if config.async_read {
+        proactor.detect_opcode_support(OpCodeFlag::Read);
+    }
     let mut cpus = std::collections::HashSet::new();
     cpus.insert(config.cpu);
     let runtime = match RuntimeBuilder::new()
@@ -481,14 +492,35 @@ fn shard_main<M: MessageHandler>(
             return Ok(());
         }
     };
+    if config.async_read && !runtime.driver_type().is_iouring() {
+        let _ = started.send(Err(IOError::create(
+            "Compio asynchronous read requires the io_uring driver",
+        )));
+        return Ok(());
+    }
+    if config.async_read {
+        log::info!(
+            "Compio shard {} started for asynchronous file reads: driver={:?}, read_ops={}, read_bytes={}",
+            config.shard_id,
+            runtime.driver_type(),
+            config.max_read_ops,
+            config.max_read_bytes
+        );
+    }
     let _ = started.send(Ok(()));
     let registry = Rc::new(ConnectionRegistry::new());
     runtime.block_on(async move {
+        let admission = config
+            .async_read
+            .then(|| CompioShardReadAdmission::new(config.max_read_ops, config.max_read_bytes));
+        let cancellation = CompioShardReadCancellation::new();
         while let Ok(command) = receiver.recv_async().await {
             match command {
                 ShardCommand::Attach(attachment) => {
                     let registry = registry.clone();
                     let rt = rt.clone();
+                    let admission = admission.clone();
+                    let cancellation = cancellation.clone();
                     compio::runtime::spawn(async move {
                         let stream = match compio::net::TcpStream::from_std(attachment.stream) {
                             Ok(stream) => stream,
@@ -503,9 +535,8 @@ fn shard_main<M: MessageHandler>(
                             stream,
                             Arc::new(attachment.handler),
                             rt,
-                            config.max_frame_size,
-                            config.close_idle,
-                            config.timeout,
+                            CompioConnectionIo::new(admission, cancellation),
+                            config,
                         )
                         .await
                         {
@@ -515,6 +546,10 @@ fn shard_main<M: MessageHandler>(
                     .detach();
                 }
                 ShardCommand::Shutdown => {
+                    if let Some(admission) = &admission {
+                        admission.close();
+                    }
+                    cancellation.cancel_all();
                     registry.shutdown_all();
                     // Waking reads and writes with SHUT_RDWR lets detached
                     // connection tasks observe the close and release their
@@ -589,24 +624,15 @@ async fn connection_loop<M: MessageHandler>(
     stream: compio::net::TcpStream,
     handler: Arc<M>,
     rt: Arc<Runtime>,
-    max_frame_size: usize,
-    close_idle: bool,
-    timeout: Duration,
+    compio_io: CompioConnectionIo,
+    config: ShardConfig,
 ) -> IOResult<()> {
     use futures::future::{select, Either};
 
     let fd = stream.as_raw_fd();
     let progress = CompioReadProgress::new();
-    let operation = request_loop(
-        stream,
-        handler,
-        rt,
-        max_frame_size,
-        progress.clone(),
-        timeout,
-        close_idle,
-    );
-    let watchdog = receive_watchdog(fd, progress, close_idle, timeout);
+    let operation = request_loop(stream, handler, rt, &compio_io, config, progress.clone());
+    let watchdog = receive_watchdog(fd, progress, config.close_idle, config.timeout);
     futures::pin_mut!(operation);
     futures::pin_mut!(watchdog);
 
@@ -620,7 +646,8 @@ async fn connection_loop<M: MessageHandler>(
             match kind {
                 ReceiveTimeoutKind::Idle => Ok(()),
                 ReceiveTimeoutKind::PartialFrame => Err(IOError::create(format!(
-                    "Compio frame receive timed out after {timeout:?} with a partial frame"
+                    "Compio frame receive timed out after {:?} with a partial frame",
+                    config.timeout
                 ))),
             }
         }
@@ -631,16 +658,15 @@ async fn request_loop<M: MessageHandler>(
     stream: compio::net::TcpStream,
     handler: Arc<M>,
     rt: Arc<Runtime>,
-    max_frame_size: usize,
+    compio_io: &CompioConnectionIo,
+    config: ShardConfig,
     progress: CompioReadProgress,
-    timeout: Duration,
-    close_idle: bool,
 ) -> IOResult<()> {
-    let frame = CompioRpcFrame::new(max_frame_size)?;
+    let frame = CompioRpcFrame::new(config.max_frame_size)?;
     let (mut reader, mut writer) = stream.into_split();
     loop {
         let Some(mut request) = frame
-            .read(&mut reader, &progress, timeout, close_idle)
+            .read(&mut reader, &progress, config.timeout, config.close_idle)
             .await?
         else {
             return Ok(());
@@ -654,9 +680,14 @@ async fn request_loop<M: MessageHandler>(
             continue;
         }
         request.set_time();
-        let response = dispatch(&rt, &handler, request, max_frame_size).await?;
+        let response =
+            dispatch_compio(&rt, &handler, compio_io, request, config.max_frame_size).await?;
         if response.not_empty() {
-            frame.write(&mut writer, response).await?;
+            let (message, byte_guard) = response.into_parts();
+            let result = frame.write(&mut writer, message).await;
+            // The guard must remain alive for the complete network write future.
+            drop(byte_guard);
+            result?;
         }
         // The next frame starts with a fresh idle interval after handler and
         // response work completes, matching the Tokio StreamHandler contract.
@@ -682,6 +713,44 @@ async fn receive_watchdog(
             return kind;
         }
     }
+}
+
+async fn dispatch_compio<M: MessageHandler>(
+    rt: &Arc<Runtime>,
+    handler: &Arc<M>,
+    compio_io: &CompioConnectionIo,
+    request: Message,
+    max_frame_size: usize,
+) -> IOResult<CompioResponse> {
+    let protocol = request.protocol;
+    let response = match handler.compio_handle(request, compio_io).await {
+        Ok(CompioDispatch::Fallback(request)) => {
+            CompioResponse::from_message(dispatch(rt, handler, request, max_frame_size).await?)
+        }
+        Ok(CompioDispatch::Handled(response)) => response,
+        Ok(CompioDispatch::Abort(error)) => return Err(error),
+        Err(error) => {
+            CompioResponse::from_message(Builder::protocol(protocol).build().error_ext(&error))
+        }
+    };
+
+    let (message, byte_guard) = response.into_parts();
+    let response_limit = max_frame_size.min(MAX_FRAME_SIZE as usize);
+    let declared_size = message
+        .total_len()
+        .saturating_sub(std::mem::size_of::<i32>());
+    let message = if declared_size > response_limit {
+        let error = CommonErrorExt::from(format!(
+            "request({}) response frame is {} bytes, over the {} byte limit",
+            message.req_id(),
+            declared_size,
+            response_limit
+        ));
+        message.error_ext(&error)
+    } else {
+        message
+    };
+    Ok(CompioResponse::from_parts(message, byte_guard))
 }
 
 async fn dispatch<M: MessageHandler>(
@@ -978,6 +1047,9 @@ mod tests {
         let port = NetUtils::hold_available_port();
         let mut conf = server_conf();
         conf.port = port;
+        conf.compio_async_read = true;
+        conf.compio_max_read_ops_per_shard = 8;
+        conf.compio_max_read_bytes_per_shard = 32 * 1024 * 1024;
         let (executed_tx, _executed_rx) = mpsc::channel();
         let server = crate::server::RpcServer::with_rt(
             rt.clone(),

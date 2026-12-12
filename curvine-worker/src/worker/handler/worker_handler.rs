@@ -26,10 +26,14 @@ use curvine_model::{
 use curvine_proto::*;
 use curvine_rpc::handler::MessageHandler;
 use curvine_rpc::message::{Builder, Message, RequestStatus, ResponseStatus};
+#[cfg(all(feature = "compio-net", target_os = "linux"))]
+use curvine_rpc::server::{CompioConnectionIo, CompioDispatch, CompioResponse};
 use curvine_runtime::common::SerdeUtils;
 use curvine_runtime::runtime::Runtime;
 use curvine_runtime::sync::FastMutex;
 use log::info;
+#[cfg(all(feature = "compio-net", target_os = "linux"))]
+use std::future::Future;
 use std::sync::Arc;
 
 /// Connection-level peer metadata for a data connection, resolved exactly once
@@ -77,6 +81,7 @@ pub struct WorkerHandler {
     /// without explicit configuration.
     pub compatibility_policy: Arc<CompatibilityPolicy>,
     pub read_enable_send_file: bool,
+    pub compio_async_read: bool,
     pub client_addr: String,
 }
 
@@ -84,17 +89,7 @@ impl MessageHandler for WorkerHandler {
     type Error = FsError;
 
     fn handle(&self, msg: &Message) -> FsResult<Message> {
-        crate::fault_point! {
-            sync,
-            name: "worker.rpc.before_dispatch",
-            description: "Before a Worker RPC is dispatched to its business handler",
-            context: {
-                "req_id" => msg.req_id(),
-                "rpc_code" => msg.code() as i32,
-                "request_status" => i8::from(msg.request_status()),
-            },
-            return_error: |fault| Err(FsError::common(fault.message)),
-        }
+        Self::before_dispatch(msg)?;
 
         let code = RpcCode::from(msg.code());
         // Record the client's component info on this connection (best-effort;
@@ -140,9 +135,114 @@ impl MessageHandler for WorkerHandler {
             }
         }
     }
+
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    #[allow(clippy::manual_async_fn)]
+    fn compio_handle(
+        &self,
+        msg: Message,
+        io: &CompioConnectionIo,
+    ) -> impl Future<Output = FsResult<CompioDispatch>> {
+        async move {
+            if RpcCode::from(msg.code()) != RpcCode::ReadBlock || !self.compio_async_read {
+                return Ok(CompioDispatch::Fallback(msg));
+            }
+            if msg.request_status() != RequestStatus::Running {
+                io.clear_file();
+                return Ok(CompioDispatch::Fallback(msg));
+            }
+
+            let eligible = {
+                let handler = self.handler.lock();
+                matches!(
+                    handler.as_ref(),
+                    Some((_, BlockHandler::Reader(reader)))
+                        if reader.compio_read_eligible(&msg)
+                )
+            };
+            if !eligible {
+                // A req-id mismatch retires the prior Worker handler; also retire
+                // its shard-local descriptor. Other ineligible sessions were
+                // cleared on Open and remain on the synchronous path.
+                io.clear_file();
+                return Ok(CompioDispatch::Fallback(msg));
+            }
+
+            // A handled request bypasses `handle`, so preserve its fault and
+            // dispatch boundary exactly once before mutating the read session.
+            Self::before_dispatch(&msg)?;
+            let mut plan = {
+                let mut handler = self.handler.lock();
+                let h = self.get_handler(&msg, &mut handler)?;
+                let BlockHandler::Reader(reader) = h else {
+                    return err_box!("Compio read dispatch selected a non-reader handler");
+                };
+                reader.prepare_compio_read(&msg)?
+            }
+            .ok_or_else(|| FsError::common("Compio read plan disappeared after eligibility"))?;
+
+            let read = io
+                .read_local_file(
+                    plan.file_seed.take(),
+                    plan.positional.device_offset(),
+                    plan.positional.read_len(),
+                )
+                .await;
+            let read = match read {
+                Ok(read) => read,
+                Err(error) if error.is_cancelled() => {
+                    return Ok(CompioDispatch::Abort(error.into_io()));
+                }
+                Err(error) => {
+                    let error = error.into_io();
+                    {
+                        let handler = self.handler.lock();
+                        if let Some((_, BlockHandler::Reader(reader))) = handler.as_ref() {
+                            reader.record_compio_read_error(&plan, &error);
+                        }
+                    }
+                    return Err(FsError::from(error));
+                }
+            };
+            let (bytes, guard, used_us) = read.into_parts();
+            let response = {
+                let mut handler = self.handler.lock();
+                let h = self.get_handler(&msg, &mut handler)?;
+                let BlockHandler::Reader(reader) = h else {
+                    return err_box!("Compio read completion selected a non-reader handler");
+                };
+                match reader.finish_compio_read(&msg, &plan, bytes, used_us) {
+                    Ok(response) => response,
+                    Err(error) => {
+                        reader.record_compio_read_error(&plan, &error);
+                        return Err(error);
+                    }
+                }
+            };
+            Ok(CompioDispatch::Handled(CompioResponse::with_read_guard(
+                response, guard,
+            )))
+        }
+    }
 }
 
 impl WorkerHandler {
+    #[allow(unused_variables)]
+    fn before_dispatch(msg: &Message) -> FsResult<()> {
+        crate::fault_point! {
+            sync,
+            name: "worker.rpc.before_dispatch",
+            description: "Before a Worker RPC is dispatched to its business handler",
+            context: {
+                "req_id" => msg.req_id(),
+                "rpc_code" => msg.code() as i32,
+                "request_status" => i8::from(msg.request_status()),
+            },
+            return_error: |fault| Err(FsError::common(fault.message)),
+        }
+        Ok(())
+    }
+
     /// Whether the RPC code belongs to the block data plane (the only codes
     /// whose open frames carry peer metadata). Transfer/task control RPCs are
     /// excluded so they never resolve the connection peer.
@@ -372,6 +472,7 @@ impl WorkerHandler {
                     self.store.clone(),
                     self.client_addr.clone(),
                     self.read_enable_send_file,
+                    self.compio_async_read,
                 )?,
             ));
         }

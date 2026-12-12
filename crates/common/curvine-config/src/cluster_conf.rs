@@ -304,6 +304,10 @@ impl ClusterConf {
         conf.compio_event_interval = self.worker.compio_event_interval;
         conf.compio_max_connections_per_shard = self.worker.compio_max_connections_per_shard;
         conf.compio_max_frame_size = self.worker.compio_max_frame_size;
+        conf.compio_async_read = self.worker.compio_async_read;
+        conf.compio_max_read_ops_per_shard = self.worker.compio_max_read_ops_per_shard;
+        conf.compio_max_read_bytes_per_shard =
+            self.worker.compio_max_read_bytes_per_shard().unwrap_or(0);
 
         // The raw client used by the worker does not currently implement heartbeat checks, so the default server does not actively close the connection.
         conf.close_idle = self.worker.io_close_idle;
@@ -562,6 +566,9 @@ mod tests {
         conf.worker.compio_event_interval = 16;
         conf.worker.compio_max_connections_per_shard = 64;
         conf.worker.compio_max_frame_size = 8 * 1024 * 1024;
+        conf.worker.compio_async_read = true;
+        conf.worker.compio_max_read_ops_per_shard = 16;
+        conf.worker.compio_max_read_bytes_per_shard = "128MB".to_string();
 
         let encoded = toml::to_string(&conf).unwrap();
         let decoded: ClusterConf = toml::from_str(&encoded).unwrap();
@@ -577,6 +584,9 @@ mod tests {
         assert_eq!(server.compio_event_interval, 16);
         assert_eq!(server.compio_max_connections_per_shard, 64);
         assert_eq!(server.compio_max_frame_size, 8 * 1024 * 1024);
+        assert!(server.compio_async_read);
+        assert_eq!(server.compio_max_read_ops_per_shard, 16);
+        assert_eq!(server.compio_max_read_bytes_per_shard, 128 * 1024 * 1024);
     }
 
     struct EnvVarsGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);

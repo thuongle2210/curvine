@@ -168,6 +168,15 @@ pub struct WorkerConf {
     pub compio_event_interval: usize,
     pub compio_max_connections_per_shard: usize,
     pub compio_max_frame_size: usize,
+    /// Submit eligible local-file read data operations on the owning Compio
+    /// shard. Disabled by default; synchronous LocalFile reads remain the
+    /// production reference and fallback path.
+    pub compio_async_read: bool,
+    /// Maximum simultaneous asynchronous read operations on one shard.
+    pub compio_max_read_ops_per_shard: usize,
+    /// Byte admission budget for read buffers and completed responses on one
+    /// shard. The limit remains charged until the RPC response write finishes.
+    pub compio_max_read_bytes_per_shard: String,
 
     /// Async worker threads of the dedicated data-plane runtime (load / export
     /// / replication tasks). Keeping them apart from `io_threads` stops
@@ -317,6 +326,9 @@ impl WorkerConf {
     const MAX_FOLLOWER_REPORT_RETRY_DELAY_MS: u64 = 60_000;
 
     pub fn validate_network(&self) -> CommonResult<()> {
+        if self.compio_async_read && self.network_backend != NetworkBackend::Compio {
+            return err_box!("worker.compio_async_read requires network_backend = compio");
+        }
         if self.network_backend != NetworkBackend::Compio {
             return Ok(());
         }
@@ -349,7 +361,31 @@ impl WorkerConf {
                 curvine_rpc::message::MAX_FRAME_SIZE
             );
         }
+        if self.compio_async_read {
+            if self.compio_max_read_ops_per_shard == 0 {
+                return err_box!("worker.compio_max_read_ops_per_shard must be greater than zero");
+            }
+            let byte_limit = self.compio_max_read_bytes_per_shard()?;
+            if byte_limit == 0 {
+                return err_box!(
+                    "worker.compio_max_read_bytes_per_shard must be greater than zero"
+                );
+            }
+            const MAX_READ_CHUNK: usize = 16 * 1024 * 1024;
+            if byte_limit < MAX_READ_CHUNK {
+                return err_box!("worker.compio_max_read_bytes_per_shard must be at least 16MB");
+            }
+        }
         Ok(())
+    }
+
+    pub fn compio_max_read_bytes_per_shard(&self) -> CommonResult<usize> {
+        let bytes = ByteUnit::from_str(&self.compio_max_read_bytes_per_shard)?.as_byte();
+        usize::try_from(bytes).map_err(|_| {
+            curvine_core_error::CommonError::from(
+                "worker.compio_max_read_bytes_per_shard does not fit in usize",
+            )
+        })
     }
 
     pub fn io_slow_us(&self) -> u64 {
@@ -466,6 +502,9 @@ impl Default for WorkerConf {
             compio_event_interval: 128,
             compio_max_connections_per_shard: 1024,
             compio_max_frame_size: curvine_rpc::message::MAX_FRAME_SIZE as usize,
+            compio_async_read: false,
+            compio_max_read_ops_per_shard: 256,
+            compio_max_read_bytes_per_shard: "256MB".to_string(),
             transfer_io_threads: 0,
             transfer_blocking_threads: Utils::worker_threads(64),
             io_timeout: "10m".to_string(),
@@ -530,6 +569,50 @@ mod tests {
         // 128KB write chunk at 100ms is ~1.25MB/s: clearly abnormal on any local
         // disk, while 300ms would only fire on an almost hung device.
         assert_eq!(WorkerConf::default().io_slow_us(), 100_000);
+    }
+
+    #[test]
+    fn compio_async_read_is_opt_in_with_bounded_defaults() {
+        let conf = WorkerConf::default();
+        assert!(!conf.compio_async_read);
+        assert!(conf.compio_max_read_ops_per_shard > 0);
+        assert_eq!(
+            conf.compio_max_read_bytes_per_shard().unwrap(),
+            256 * 1024 * 1024
+        );
+    }
+
+    #[test]
+    fn compio_async_read_validates_byte_and_operation_limits() {
+        let mut conf = WorkerConf {
+            network_backend: curvine_rpc::NetworkBackend::Compio,
+            compio_async_read: true,
+            ..WorkerConf::default()
+        };
+        assert!(conf.validate_network().is_ok());
+
+        conf.network_backend = curvine_rpc::NetworkBackend::Tokio;
+        assert!(conf
+            .validate_network()
+            .unwrap_err()
+            .to_string()
+            .contains("network_backend = compio"));
+        conf.network_backend = curvine_rpc::NetworkBackend::Compio;
+
+        conf.compio_max_read_ops_per_shard = 0;
+        assert!(conf
+            .validate_network()
+            .unwrap_err()
+            .to_string()
+            .contains("compio_max_read_ops_per_shard"));
+
+        conf.compio_max_read_ops_per_shard = 8;
+        conf.compio_max_read_bytes_per_shard = "1MB".to_string();
+        assert!(conf
+            .validate_network()
+            .unwrap_err()
+            .to_string()
+            .contains("at least 16MB"));
     }
 
     #[test]

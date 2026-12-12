@@ -33,6 +33,12 @@ pub struct WorkerMetrics {
     pub(crate) read_count: Counter,
     pub(crate) read_blocks: CounterVec,
     pub(crate) read_error_count: CounterVec,
+    pub(crate) compio_read_sessions: Counter,
+    pub(crate) compio_sync_read_fallbacks: Counter,
+    pub(crate) compio_read_count: Counter,
+    pub(crate) compio_read_bytes: Counter,
+    pub(crate) compio_read_time_us: Counter,
+    pub(crate) compio_read_error_count: Counter,
     pub(crate) checksum_invalidated_count: Counter,
     pub(crate) truncated_invalidated_count: Counter,
 
@@ -96,6 +102,30 @@ impl WorkerMetrics {
                 "Reads that failed with an IO error",
                 &["dir_id"],
             )?,
+            compio_read_sessions: m::new_counter(
+                "compio_read_sessions",
+                "Read sessions eligible for same-shard Compio I/O",
+            )?,
+            compio_sync_read_fallbacks: m::new_counter(
+                "compio_sync_read_fallbacks",
+                "Compio read sessions that retained the synchronous fallback",
+            )?,
+            compio_read_count: m::new_counter(
+                "compio_read_count",
+                "Running reads completed through same-shard Compio I/O",
+            )?,
+            compio_read_bytes: m::new_counter(
+                "compio_read_bytes",
+                "Bytes read through same-shard Compio I/O",
+            )?,
+            compio_read_time_us: m::new_counter(
+                "compio_read_time_us",
+                "Storage completion time for same-shard Compio reads in microseconds",
+            )?,
+            compio_read_error_count: m::new_counter(
+                "compio_read_error_count",
+                "Same-shard Compio file read or completion errors",
+            )?,
             checksum_invalidated_count: m::new_counter(
                 "checksum_invalidated_count",
                 "Blocks removed after failing checksum verification",
@@ -149,6 +179,32 @@ impl WorkerMetrics {
         };
 
         Ok(wm)
+    }
+
+    /// Number of completed Running requests that used the same-shard Compio
+    /// data path. Exposed for local qualification and E2E assertions.
+    pub fn compio_read_count(&self) -> i64 {
+        self.compio_read_count.get()
+    }
+
+    pub fn compio_read_session_count(&self) -> i64 {
+        self.compio_read_sessions.get()
+    }
+
+    pub fn compio_sync_read_fallback_count(&self) -> i64 {
+        self.compio_sync_read_fallbacks.get()
+    }
+
+    pub fn compio_read_bytes(&self) -> i64 {
+        self.compio_read_bytes.get()
+    }
+
+    pub fn compio_read_time_us(&self) -> i64 {
+        self.compio_read_time_us.get()
+    }
+
+    pub fn compio_read_error_count(&self) -> i64 {
+        self.compio_read_error_count.get()
     }
 
     pub fn text_output(&self) -> CommonResult<String> {

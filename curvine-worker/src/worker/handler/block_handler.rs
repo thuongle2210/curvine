@@ -32,11 +32,16 @@ impl BlockHandler {
         store: BlockStore,
         client_addr: String,
         read_enable_send_file: bool,
+        compio_async_read: bool,
     ) -> CommonResult<Self> {
         let handler = match code {
             RpcCode::WriteBlock => Writer(WriteHandler::new(store, client_addr)?),
 
-            RpcCode::ReadBlock => Reader(ReadHandler::new(store, read_enable_send_file)?),
+            RpcCode::ReadBlock => Reader(ReadHandler::new(
+                store,
+                read_enable_send_file,
+                compio_async_read,
+            )?),
 
             RpcCode::WriteBlocksBatch => BatchWriter(BatchWriteHandler::new(store, client_addr)?),
 
