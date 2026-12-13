@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::message::{Message, PROTOCOL_USIZE};
+use crate::server::compio_read::CompioReadGuard;
 use crate::server::rpc_metrics::{RpcConnectionMetrics, RpcStage, RpcWriteMode};
 use bytes::BytesMut;
 use compio::buf::{BufResult, IoVectoredBuf};
@@ -305,6 +306,77 @@ impl CompioRpcFrame {
         result
     }
 
+    pub(super) async fn write_read<W: AsyncWrite>(
+        &self,
+        writer: &mut W,
+        message: Message,
+        guard: &mut CompioReadGuard,
+    ) -> IOResult<()> {
+        if !message.header_bytes().unwrap_or_default().is_empty()
+            || !matches!(message.data, DataSlice::Buffer(_))
+        {
+            return self.write(writer, message).await;
+        }
+
+        let bytes = message.data_len();
+        let sampled = self
+            .metrics
+            .as_ref()
+            .is_some_and(|metrics| metrics.sample_message(&message));
+        let serialize = self
+            .metrics
+            .as_ref()
+            .filter(|_| sampled)
+            .map(|metrics| metrics.timer(RpcStage::ResponseSerialize));
+        let limit = self
+            .max_frame_size
+            .min(crate::message::MAX_FRAME_SIZE as usize);
+        let declared_size = message
+            .total_len()
+            .saturating_sub(std::mem::size_of::<i32>());
+        if declared_size > limit {
+            drop(serialize);
+            return Err(IOError::create(format!(
+                "Compio RPC response frame {declared_size} exceeds maximum {limit}"
+            )));
+        }
+
+        let mut frame = guard.take_frame_prefix()?;
+        frame.clear();
+        message.encode_protocol(&mut frame);
+        let payload = match message.data {
+            DataSlice::Buffer(payload) => payload,
+            _ => unreachable!("read response was checked before protocol encoding"),
+        };
+        if let Err(payload) = frame.try_unsplit(payload) {
+            drop(serialize);
+            return Err(IOError::create(format!(
+                "Compio read response lost contiguous frame ownership: prefix={} payload={} capacity={}",
+                frame.len(),
+                payload.len(),
+                frame.capacity()
+            )));
+        }
+        drop(serialize);
+
+        let network = self
+            .metrics
+            .as_ref()
+            .filter(|_| sampled)
+            .map(|metrics| metrics.network_timer(RpcWriteMode::Memory));
+        let BufResult(result, _) = writer.write_all(frame).await;
+        drop(network);
+        let result = result.map_err(|error| IOError::with_msg(error, "Compio write read frame"));
+        if let Some(metrics) = &self.metrics {
+            if result.is_ok() {
+                metrics.record_response_bytes(RpcWriteMode::Memory, bytes);
+            } else {
+                metrics.record_network_error();
+            }
+        }
+        result
+    }
+
     fn write_buffer(&self, message: Message) -> IOResult<CompioWriteBuffer> {
         let limit = self
             .max_frame_size
@@ -376,6 +448,9 @@ async fn read_exact_tracked<R: AsyncRead>(
 mod tests {
     use super::{CompioReadProgress, CompioRpcFrame};
     use crate::message::Builder;
+    use crate::server::compio_read::{
+        CompioConnectionIo, CompioShardReadAdmission, CompioShardReadCancellation,
+    };
     use bytes::BytesMut;
     use compio::buf::IoVectoredBuf;
     use compio::io::AsyncWriteExt;
@@ -443,6 +518,66 @@ mod tests {
             assert_eq!(response.req_id(), 42);
             assert!(response.is_success());
         });
+    }
+
+    #[test]
+    fn write_read_uses_contiguous_prefix_and_payload_without_recopying() {
+        let path = curvine_runtime::common::Utils::test_file();
+        if let Some(parent) = std::path::Path::new(&path).parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&path, b"abcdefgh").unwrap();
+        let seed = std::fs::File::open(&path).unwrap();
+        runtime().block_on(async move {
+            let admission = CompioShardReadAdmission::new(1, 4, None);
+            let io = CompioConnectionIo::new(
+                Some(admission.clone()),
+                CompioShardReadCancellation::new(),
+            );
+            let read = io.read_local_file(Some(seed), 2, 4, false).await.unwrap();
+            let (payload, mut guard, _) = read.into_parts();
+            let prefix = guard.take_frame_prefix().unwrap();
+            let payload_ptr = payload.as_ptr();
+            assert_eq!(unsafe { prefix.as_ptr().add(prefix.len()) }, payload_ptr);
+            drop(payload);
+            guard
+                .take_frame_prefix()
+                .expect_err("frame prefix can only be consumed once");
+            drop(guard);
+
+            // Re-run through the production path with a fresh contiguous read.
+            let second = io.read_local_file(None, 4, 4, false).await.unwrap();
+            let (payload, mut guard, _) = second.into_parts();
+            let request = Builder::new_rpc(7).req_id(42).seq_id(9).build();
+            let response = request.success_with_data(None, DataSlice::Buffer(payload));
+            let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let address = listener.local_addr().unwrap();
+            let (client, (mut server, _)) =
+                futures::try_join!(TcpStream::connect(address), listener.accept()).unwrap();
+            let (mut client_rx, _client_tx) = client.into_split();
+            let frame = CompioRpcFrame::new(1024).unwrap();
+
+            frame
+                .write_read(&mut server, response, &mut guard)
+                .await
+                .unwrap();
+            let received = frame
+                .read(
+                    &mut client_rx,
+                    &CompioReadProgress::new(),
+                    Duration::from_secs(2),
+                    false,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(received.req_id(), 42);
+            assert_eq!(received.data_bytes().unwrap(), b"efgh");
+            drop(guard);
+        });
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

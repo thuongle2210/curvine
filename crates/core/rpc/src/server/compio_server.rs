@@ -748,9 +748,15 @@ async fn request_loop<M: MessageHandler>(
         };
         let result = if response.not_empty() {
             let (message, byte_guard) = response.into_parts();
-            let result = frame.write(&mut writer, message).await;
-            // The guard must remain alive for the complete network write future.
-            drop(byte_guard);
+            let result = if let Some(mut guard) = byte_guard {
+                let result = frame.write_read(&mut writer, message, &mut guard).await;
+                // Keep the byte permit and frame prefix owner alive until the
+                // complete scalar socket write future finishes.
+                drop(guard);
+                result
+            } else {
+                frame.write(&mut writer, message).await
+            };
             result
         } else {
             Ok(())

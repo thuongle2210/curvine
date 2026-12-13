@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::message::Message;
+use crate::message::{Message, PROTOCOL_USIZE};
 use crate::server::rpc_metrics::{CompioReadResource, CompioShardMetrics, GaugeGuard};
 use bytes::BytesMut;
 use compio::buf::{BufResult, IntoInner, IoBuf, IoBufMut, SetLen};
@@ -315,7 +315,7 @@ impl CompioLocalFile {
             let position = offset.checked_add(read as u64).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidInput, "Compio read offset overflow")
             })?;
-            let slice = buffer.slice(read..len);
+            let slice = buffer.slice(PROTOCOL_USIZE + read..PROTOCOL_USIZE + len);
             let BufResult(result, returned) = self.read_at(slice, position).await;
             buffer = returned.into_inner();
             let completed = result?;
@@ -385,8 +385,10 @@ struct AdmittedReadBuffer {
 
 impl AdmittedReadBuffer {
     fn new(len: usize, operation: MeteredReadPermit, byte: MeteredReadPermit) -> Self {
+        let mut bytes = BytesMut::with_capacity(PROTOCOL_USIZE + len);
+        bytes.resize(PROTOCOL_USIZE, 0);
         Self {
-            bytes: BytesMut::with_capacity(len),
+            bytes,
             target_len: len,
             _operation: operation,
             byte: Some(byte),
@@ -398,8 +400,10 @@ impl AdmittedReadBuffer {
     }
 
     fn into_read_bytes(mut self, used_us: u64) -> CompioReadBytes {
+        let payload = self.bytes.split_off(PROTOCOL_USIZE);
         CompioReadBytes {
-            bytes: self.bytes,
+            bytes: payload,
+            frame_prefix: self.bytes,
             byte: self.byte.take().expect("read byte permit must exist"),
             used_us,
         }
@@ -427,6 +431,7 @@ impl SetLen for AdmittedReadBuffer {
 /// A completed read buffer whose byte permit remains live until network send.
 pub struct CompioReadBytes {
     bytes: BytesMut,
+    frame_prefix: BytesMut,
     byte: MeteredReadPermit,
     used_us: u64,
 }
@@ -435,15 +440,27 @@ impl CompioReadBytes {
     pub fn into_parts(self) -> (BytesMut, CompioReadGuard, u64) {
         (
             self.bytes,
-            CompioReadGuard { _byte: self.byte },
+            CompioReadGuard {
+                frame_prefix: Some(self.frame_prefix),
+                _byte: self.byte,
+            },
             self.used_us,
         )
     }
 }
 
-/// Holds the per-shard byte charge through Compio response serialization/send.
+/// Holds the per-shard byte charge and contiguous frame prefix through send.
 pub struct CompioReadGuard {
+    frame_prefix: Option<BytesMut>,
     _byte: MeteredReadPermit,
+}
+
+impl CompioReadGuard {
+    pub(crate) fn take_frame_prefix(&mut self) -> IOResult<BytesMut> {
+        self.frame_prefix
+            .take()
+            .ok_or_else(|| IOError::create("Compio read frame prefix was already consumed"))
+    }
 }
 
 /// Result returned by the shard-local Worker handler hook.
@@ -547,6 +564,7 @@ impl std::error::Error for CompioReadError {}
 mod tests {
     use super::{
         CompioConnectionIo, CompioLocalFile, CompioShardReadAdmission, CompioShardReadCancellation,
+        PROTOCOL_USIZE,
     };
     use compio::io::AsyncReadAt;
     use std::io::{Read, Seek, SeekFrom, Write};
@@ -593,6 +611,40 @@ mod tests {
         let mut check = [0u8; 2];
         source.read_exact(&mut check).unwrap();
         assert_eq!(&check, b"45");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn read_payload_retains_contiguous_protocol_headroom() {
+        let path = curvine_runtime::common::Utils::test_file();
+        if let Some(parent) = std::path::Path::new(&path).parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&path, b"abcdefgh").unwrap();
+        let seed = std::fs::File::open(&path).unwrap();
+        let runtime = compio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async move {
+            let admission = CompioShardReadAdmission::new(1, 4, None);
+            let io = CompioConnectionIo::new(
+                Some(admission.clone()),
+                CompioShardReadCancellation::new(),
+            );
+            let read = io.read_local_file(Some(seed), 2, 4, false).await.unwrap();
+            let (payload, mut guard, _) = read.into_parts();
+            let payload_ptr = payload.as_ptr();
+            let mut prefix = guard.take_frame_prefix().unwrap();
+            assert_eq!(prefix.len(), PROTOCOL_USIZE);
+            assert_eq!(
+                unsafe { prefix.as_ptr().add(prefix.len()) },
+                payload_ptr,
+                "protocol headroom must remain contiguous with the read payload"
+            );
+            prefix.try_unsplit(payload).unwrap();
+            assert_eq!(prefix.len(), PROTOCOL_USIZE + 4);
+            assert_eq!(&prefix[PROTOCOL_USIZE..], b"cdef");
+            drop(guard);
+            assert_eq!(admission.bytes.available_permits(), 4);
+        });
         std::fs::remove_file(path).unwrap();
     }
 
