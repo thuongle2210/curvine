@@ -328,12 +328,7 @@ impl ReadHandler {
                 used_us, self.io_slow_us, plan.path
             );
         }
-        self.metrics.read_bytes.inc_by(bytes.len() as i64);
-        self.metrics.read_time_us.inc_by(used_us as i64);
-        self.metrics.read_count.inc();
-        self.metrics.compio_read_bytes.inc_by(bytes.len() as i64);
-        self.metrics.compio_read_time_us.inc_by(used_us as i64);
-        self.metrics.compio_read_count.inc();
+        self.metrics.record_compio_read(bytes.len(), used_us);
         if msg.stage_metrics_sampled() {
             if let Some(metrics) = &self.compio_stage_metrics {
                 metrics.record_bytes(bytes.len());
@@ -410,9 +405,7 @@ impl ReadHandler {
                 file.path()
             );
         }
-        self.metrics.read_bytes.inc_by(region.len() as i64);
-        self.metrics.read_time_us.inc_by(used as i64);
-        self.metrics.read_count.inc();
+        self.metrics.record_tokio_read(region.len(), used);
         if let Some(metrics) = &stage_metrics {
             metrics.record_bytes(region.len());
         }
