@@ -30,6 +30,50 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
+// One retained slot per connection keeps reuse bounded. At the 1,024-connection
+// shard limit this can retain at most 128 MiB of payload, and the retained byte
+// permit keeps that memory inside the configured shard admission budget.
+const MAX_REUSABLE_READ_BUFFER_BYTES: usize = 128 * 1024;
+
+struct ReusableReadBuffer {
+    bytes: BytesMut,
+    byte: OwnedSemaphorePermit,
+    byte_count: usize,
+}
+
+#[derive(Default)]
+struct CompioReadBufferPool {
+    reusable: Option<ReusableReadBuffer>,
+}
+
+impl CompioReadBufferPool {
+    fn take(&mut self, len: usize) -> Option<ReusableReadBuffer> {
+        // Taking the slot also releases a mismatched retained permit before the
+        // replacement read attempts admission.
+        let reusable = self.reusable.take()?;
+        if reusable.byte_count == len && reusable.bytes.capacity() >= PROTOCOL_USIZE + len {
+            Some(reusable)
+        } else {
+            None
+        }
+    }
+
+    fn put(&mut self, mut bytes: BytesMut, byte: OwnedSemaphorePermit, byte_count: usize) {
+        if byte_count > MAX_REUSABLE_READ_BUFFER_BYTES
+            || bytes.capacity() > PROTOCOL_USIZE + MAX_REUSABLE_READ_BUFFER_BYTES
+        {
+            return;
+        }
+        bytes.clear();
+        bytes.resize(PROTOCOL_USIZE, 0);
+        self.reusable = Some(ReusableReadBuffer {
+            bytes,
+            byte,
+            byte_count,
+        });
+    }
+}
+
 /// Per-shard bounds shared by all Compio connections attached to one ring.
 pub(super) struct CompioShardReadAdmission {
     operations: Arc<Semaphore>,
@@ -126,6 +170,7 @@ impl Drop for CompioReadCancellation {
 /// shard and must never cross a Tokio or OS-thread boundary.
 pub struct CompioConnectionIo {
     file: RefCell<Option<CompioLocalFile>>,
+    read_buffers: Rc<RefCell<CompioReadBufferPool>>,
     admission: Option<Rc<CompioShardReadAdmission>>,
     cancellation: Rc<CompioShardReadCancellation>,
 }
@@ -137,6 +182,7 @@ impl CompioConnectionIo {
     ) -> Self {
         Self {
             file: RefCell::new(None),
+            read_buffers: Rc::new(RefCell::new(CompioReadBufferPool::default())),
             admission,
             cancellation,
         }
@@ -195,37 +241,59 @@ impl CompioConnectionIo {
                 .metrics
                 .as_ref()
                 .map(|metrics| metrics.active_guard(CompioReadResource::Operations, 1)),
+            1,
         );
-        let byte_count = u32::try_from(len).map_err(|_| {
-            CompioReadError::ordinary(IOError::create(
-                "Compio read length exceeds admission range",
-            ))
-        })?;
-        let byte = match admission.bytes.clone().try_acquire_many_owned(byte_count) {
-            Ok(permit) => permit,
-            Err(TryAcquireError::NoPermits) => {
-                let wait = admission
-                    .metrics
-                    .as_ref()
-                    .map(|metrics| metrics.admission_wait(CompioReadResource::Bytes));
-                let result = admission.bytes.clone().acquire_many_owned(byte_count).await;
-                drop(wait);
-                result
-                    .map_err(|_| CompioReadError::cancelled("Compio read byte admission closed"))?
-            }
-            Err(TryAcquireError::Closed) => {
-                return Err(CompioReadError::cancelled(
-                    "Compio read byte admission closed",
-                ));
-            }
+        let (bytes, byte) = if let Some(reusable) = self.read_buffers.borrow_mut().take(len) {
+            (
+                reusable.bytes,
+                MeteredReadPermit::new(
+                    reusable.byte,
+                    admission
+                        .metrics
+                        .as_ref()
+                        .map(|metrics| metrics.active_guard(CompioReadResource::Bytes, len)),
+                    reusable.byte_count,
+                ),
+            )
+        } else {
+            let byte_count = u32::try_from(len).map_err(|_| {
+                CompioReadError::ordinary(IOError::create(
+                    "Compio read length exceeds admission range",
+                ))
+            })?;
+            let byte = match admission.bytes.clone().try_acquire_many_owned(byte_count) {
+                Ok(permit) => permit,
+                Err(TryAcquireError::NoPermits) => {
+                    let wait = admission
+                        .metrics
+                        .as_ref()
+                        .map(|metrics| metrics.admission_wait(CompioReadResource::Bytes));
+                    let result = admission.bytes.clone().acquire_many_owned(byte_count).await;
+                    drop(wait);
+                    result.map_err(|_| {
+                        CompioReadError::cancelled("Compio read byte admission closed")
+                    })?
+                }
+                Err(TryAcquireError::Closed) => {
+                    return Err(CompioReadError::cancelled(
+                        "Compio read byte admission closed",
+                    ));
+                }
+            };
+            let mut bytes = BytesMut::with_capacity(PROTOCOL_USIZE + len);
+            bytes.resize(PROTOCOL_USIZE, 0);
+            (
+                bytes,
+                MeteredReadPermit::new(
+                    byte,
+                    admission
+                        .metrics
+                        .as_ref()
+                        .map(|metrics| metrics.active_guard(CompioReadResource::Bytes, len)),
+                    len,
+                ),
+            )
         };
-        let byte = MeteredReadPermit::new(
-            byte,
-            admission
-                .metrics
-                .as_ref()
-                .map(|metrics| metrics.active_guard(CompioReadResource::Bytes, len)),
-        );
         if self.cancellation.is_cancelled() {
             return Err(CompioReadError::cancelled(
                 "Compio read shard is shutting down",
@@ -234,14 +302,17 @@ impl CompioConnectionIo {
 
         let cancellation = self.cancellation.begin()?;
         let file = self.file_for_read(seed, sample_metrics)?;
-        let admitted = AdmittedReadBuffer::new(len, operation, byte);
+        let admitted = AdmittedReadBuffer::new(bytes, len, operation, byte);
         let started = Instant::now();
         let read = file
             .read_exact(admitted, offset)
             .with_cancel(cancellation.token.clone())
             .fail_fast();
         match read.await {
-            Ok(Ok(buffer)) => Ok(buffer.into_read_bytes(started.elapsed().as_micros() as u64)),
+            Ok(Ok(buffer)) => Ok(buffer.into_read_bytes(
+                started.elapsed().as_micros() as u64,
+                self.read_buffers.clone(),
+            )),
             Ok(Err(error)) => Err(CompioReadError::ordinary(IOError::with_msg(
                 error,
                 "Compio positional file read",
@@ -363,16 +434,30 @@ impl AsyncReadAt for CompioLocalFile {
 }
 
 struct MeteredReadPermit {
-    _permit: OwnedSemaphorePermit,
-    _active: Option<GaugeGuard>,
+    permit: OwnedSemaphorePermit,
+    active: Option<GaugeGuard>,
+    amount: usize,
 }
 
 impl MeteredReadPermit {
-    fn new(permit: OwnedSemaphorePermit, active: Option<GaugeGuard>) -> Self {
+    fn new(permit: OwnedSemaphorePermit, active: Option<GaugeGuard>, amount: usize) -> Self {
         Self {
-            _permit: permit,
-            _active: active,
+            permit,
+            active,
+            amount,
         }
+    }
+
+    fn into_reusable(self) -> (OwnedSemaphorePermit, usize) {
+        let Self {
+            permit,
+            active,
+            amount,
+        } = self;
+        // The semaphore permit stays charged while pooled, but the pressure
+        // gauge represents an active request and must be removed while idle.
+        drop(active);
+        (permit, amount)
     }
 }
 
@@ -384,9 +469,14 @@ struct AdmittedReadBuffer {
 }
 
 impl AdmittedReadBuffer {
-    fn new(len: usize, operation: MeteredReadPermit, byte: MeteredReadPermit) -> Self {
-        let mut bytes = BytesMut::with_capacity(PROTOCOL_USIZE + len);
-        bytes.resize(PROTOCOL_USIZE, 0);
+    fn new(
+        bytes: BytesMut,
+        len: usize,
+        operation: MeteredReadPermit,
+        byte: MeteredReadPermit,
+    ) -> Self {
+        debug_assert_eq!(bytes.len(), PROTOCOL_USIZE);
+        debug_assert!(bytes.capacity() >= PROTOCOL_USIZE + len);
         Self {
             bytes,
             target_len: len,
@@ -399,12 +489,17 @@ impl AdmittedReadBuffer {
         self.target_len
     }
 
-    fn into_read_bytes(mut self, used_us: u64) -> CompioReadBytes {
+    fn into_read_bytes(
+        mut self,
+        used_us: u64,
+        read_buffers: Rc<RefCell<CompioReadBufferPool>>,
+    ) -> CompioReadBytes {
         let payload = self.bytes.split_off(PROTOCOL_USIZE);
         CompioReadBytes {
             bytes: payload,
             frame_prefix: self.bytes,
             byte: self.byte.take().expect("read byte permit must exist"),
+            read_buffers,
             used_us,
         }
     }
@@ -433,6 +528,7 @@ pub struct CompioReadBytes {
     bytes: BytesMut,
     frame_prefix: BytesMut,
     byte: MeteredReadPermit,
+    read_buffers: Rc<RefCell<CompioReadBufferPool>>,
     used_us: u64,
 }
 
@@ -442,7 +538,8 @@ impl CompioReadBytes {
             self.bytes,
             CompioReadGuard {
                 frame_prefix: Some(self.frame_prefix),
-                _byte: self.byte,
+                byte: self.byte,
+                read_buffers: self.read_buffers,
             },
             self.used_us,
         )
@@ -452,7 +549,8 @@ impl CompioReadBytes {
 /// Holds the per-shard byte charge and contiguous frame prefix through send.
 pub struct CompioReadGuard {
     frame_prefix: Option<BytesMut>,
-    _byte: MeteredReadPermit,
+    byte: MeteredReadPermit,
+    read_buffers: Rc<RefCell<CompioReadBufferPool>>,
 }
 
 impl CompioReadGuard {
@@ -460,6 +558,23 @@ impl CompioReadGuard {
         self.frame_prefix
             .take()
             .ok_or_else(|| IOError::create("Compio read frame prefix was already consumed"))
+    }
+
+    pub(crate) fn recycle(mut self, buffer: Option<BytesMut>) {
+        let reusable = match self.frame_prefix.take() {
+            Some(mut prefix) => buffer.and_then(|payload| {
+                if prefix.try_unsplit(payload).is_ok() {
+                    Some(prefix)
+                } else {
+                    None
+                }
+            }),
+            None => buffer,
+        };
+        if let Some(bytes) = reusable {
+            let (byte, byte_count) = self.byte.into_reusable();
+            self.read_buffers.borrow_mut().put(bytes, byte, byte_count);
+        }
     }
 }
 
@@ -563,9 +678,10 @@ impl std::error::Error for CompioReadError {}
 #[cfg(test)]
 mod tests {
     use super::{
-        CompioConnectionIo, CompioLocalFile, CompioShardReadAdmission, CompioShardReadCancellation,
-        PROTOCOL_USIZE,
+        CompioConnectionIo, CompioLocalFile, CompioReadBufferPool, CompioShardReadAdmission,
+        CompioShardReadCancellation, MAX_REUSABLE_READ_BUFFER_BYTES, PROTOCOL_USIZE,
     };
+    use bytes::BytesMut;
     use compio::io::AsyncReadAt;
     use std::io::{Read, Seek, SeekFrom, Write};
     use std::sync::Arc;
@@ -643,6 +759,127 @@ mod tests {
             assert_eq!(prefix.len(), PROTOCOL_USIZE + 4);
             assert_eq!(&prefix[PROTOCOL_USIZE..], b"cdef");
             drop(guard);
+            assert_eq!(admission.bytes.available_permits(), 4);
+        });
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn recycled_read_reuses_buffer_and_byte_permit() {
+        let path = curvine_runtime::common::Utils::test_file();
+        if let Some(parent) = std::path::Path::new(&path).parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&path, b"abcdefgh").unwrap();
+        let seed = std::fs::File::open(&path).unwrap();
+        let runtime = compio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async move {
+            let admission = CompioShardReadAdmission::new(1, 4, None);
+            let io = CompioConnectionIo::new(
+                Some(admission.clone()),
+                CompioShardReadCancellation::new(),
+            );
+
+            let first = io.read_local_file(Some(seed), 0, 4, false).await.unwrap();
+            let (first_bytes, first_guard, _) = first.into_parts();
+            let first_ptr = first_bytes.as_ptr();
+            first_guard.recycle(Some(first_bytes));
+            assert_eq!(admission.bytes.available_permits(), 0);
+            assert!(io.read_buffers.borrow().reusable.is_some());
+
+            let second = io.read_local_file(None, 4, 4, false).await.unwrap();
+            let (second_bytes, second_guard, _) = second.into_parts();
+            assert_eq!(&second_bytes[..], b"efgh");
+            assert_eq!(second_bytes.as_ptr(), first_ptr);
+            assert_eq!(admission.bytes.available_permits(), 0);
+            second_guard.recycle(Some(second_bytes));
+
+            drop(io);
+            assert_eq!(admission.bytes.available_permits(), 4);
+        });
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn recycled_read_discards_mismatched_byte_permit_before_acquiring() {
+        let path = curvine_runtime::common::Utils::test_file();
+        if let Some(parent) = std::path::Path::new(&path).parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&path, b"abcdefgh").unwrap();
+        let seed = std::fs::File::open(&path).unwrap();
+        let runtime = compio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async move {
+            let admission = CompioShardReadAdmission::new(1, 6, None);
+            let io = CompioConnectionIo::new(
+                Some(admission.clone()),
+                CompioShardReadCancellation::new(),
+            );
+
+            let first = io.read_local_file(Some(seed), 0, 4, false).await.unwrap();
+            let (first_bytes, first_guard, _) = first.into_parts();
+            first_guard.recycle(Some(first_bytes));
+            assert_eq!(admission.bytes.available_permits(), 2);
+
+            let second = io.read_local_file(None, 4, 2, false).await.unwrap();
+            let (second_bytes, second_guard, _) = second.into_parts();
+            assert_eq!(&second_bytes[..], b"ef");
+            assert_eq!(admission.bytes.available_permits(), 4);
+            drop(second_guard);
+            drop(second_bytes);
+            assert_eq!(admission.bytes.available_permits(), 6);
+        });
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn oversized_recycled_buffer_is_not_retained() {
+        let admission = CompioShardReadAdmission::new(1, MAX_REUSABLE_READ_BUFFER_BYTES + 1, None);
+        let permit = admission
+            .bytes
+            .clone()
+            .try_acquire_many_owned((MAX_REUSABLE_READ_BUFFER_BYTES + 1) as u32)
+            .unwrap();
+        let mut pool = CompioReadBufferPool::default();
+        pool.put(
+            BytesMut::with_capacity(PROTOCOL_USIZE + MAX_REUSABLE_READ_BUFFER_BYTES + 1),
+            permit,
+            MAX_REUSABLE_READ_BUFFER_BYTES + 1,
+        );
+        assert!(pool.reusable.is_none());
+        assert_eq!(
+            admission.bytes.available_permits(),
+            MAX_REUSABLE_READ_BUFFER_BYTES + 1
+        );
+    }
+
+    #[test]
+    fn cancellation_does_not_consume_recycled_read_buffer() {
+        let path = curvine_runtime::common::Utils::test_file();
+        if let Some(parent) = std::path::Path::new(&path).parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&path, b"abcdefgh").unwrap();
+        let seed = std::fs::File::open(&path).unwrap();
+        let runtime = compio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async move {
+            let admission = CompioShardReadAdmission::new(1, 4, None);
+            let cancellation = CompioShardReadCancellation::new();
+            let io = CompioConnectionIo::new(Some(admission.clone()), cancellation.clone());
+
+            let first = io.read_local_file(Some(seed), 0, 4, false).await.unwrap();
+            let (first_bytes, first_guard, _) = first.into_parts();
+            first_guard.recycle(Some(first_bytes));
+            cancellation.cancel_all();
+
+            let error = match io.read_local_file(None, 4, 4, false).await {
+                Ok(_) => panic!("cancelled read unexpectedly succeeded"),
+                Err(error) => error,
+            };
+            assert!(error.is_cancelled());
+            assert!(io.read_buffers.borrow().reusable.is_some());
+            assert_eq!(admission.bytes.available_permits(), 0);
+            drop(io);
             assert_eq!(admission.bytes.available_permits(), 4);
         });
         std::fs::remove_file(path).unwrap();
