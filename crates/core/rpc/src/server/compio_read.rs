@@ -31,8 +31,9 @@ use std::time::Instant;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
 // One retained slot per connection keeps reuse bounded. At the 1,024-connection
-// shard limit this can retain at most 128 MiB of payload, and the retained byte
-// permit keeps that memory inside the configured shard admission budget.
+// shard limit and 128 KiB read threshold, this retains about 128 MiB plus one
+// protocol prefix per connection. Retained byte permits remain charged so the
+// memory stays inside the configured shard admission budget.
 const MAX_REUSABLE_READ_BUFFER_BYTES: usize = 128 * 1024;
 
 struct ReusableReadBuffer {
@@ -41,31 +42,113 @@ struct ReusableReadBuffer {
     byte_count: usize,
 }
 
+#[cfg(feature = "compio-profile")]
+#[derive(Default)]
+struct CompioReadBufferProfile {
+    lookups: Cell<u64>,
+    reuse_hits: Cell<u64>,
+    reuse_misses: Cell<u64>,
+    allocations: Cell<u64>,
+    allocated_bytes: Cell<u64>,
+    recycled: Cell<u64>,
+    recycle_rejected: Cell<u64>,
+    peak_retained_capacity: Cell<u64>,
+}
+
 #[derive(Default)]
 struct CompioReadBufferPool {
     reusable: Option<ReusableReadBuffer>,
+    #[cfg(feature = "compio-profile")]
+    profile: CompioReadBufferProfile,
+}
+
+#[cfg(feature = "compio-profile")]
+impl Drop for CompioReadBufferPool {
+    fn drop(&mut self) {
+        if self.profile.lookups.get() == 0 {
+            return;
+        }
+        log::info!(
+            "compio_read_pool_profile lookups={} reuse_hits={} reuse_misses={} allocations={} \
+             allocated_bytes={} recycled={} recycle_rejected={} peak_retained_bytes={} \
+             retained_bytes={} pool_owner_bytes={}",
+            self.profile.lookups.get(),
+            self.profile.reuse_hits.get(),
+            self.profile.reuse_misses.get(),
+            self.profile.allocations.get(),
+            self.profile.allocated_bytes.get(),
+            self.profile.recycled.get(),
+            self.profile.recycle_rejected.get(),
+            self.profile.peak_retained_capacity.get(),
+            self.reusable
+                .as_ref()
+                .map(|buffer| buffer.bytes.capacity() as u64)
+                .unwrap_or(0),
+            std::mem::size_of::<CompioReadBufferPool>(),
+        );
+    }
 }
 
 impl CompioReadBufferPool {
     fn take(&mut self, len: usize) -> Option<ReusableReadBuffer> {
+        #[cfg(feature = "compio-profile")]
+        self.profile.lookups.set(self.profile.lookups.get() + 1);
         // Taking the slot also releases a mismatched retained permit before the
         // replacement read attempts admission.
-        let reusable = self.reusable.take()?;
+        let Some(reusable) = self.reusable.take() else {
+            #[cfg(feature = "compio-profile")]
+            self.profile
+                .reuse_misses
+                .set(self.profile.reuse_misses.get() + 1);
+            return None;
+        };
         if reusable.byte_count == len && reusable.bytes.capacity() >= PROTOCOL_USIZE + len {
+            #[cfg(feature = "compio-profile")]
+            self.profile
+                .reuse_hits
+                .set(self.profile.reuse_hits.get() + 1);
             Some(reusable)
         } else {
+            #[cfg(feature = "compio-profile")]
+            self.profile
+                .reuse_misses
+                .set(self.profile.reuse_misses.get() + 1);
             None
         }
+    }
+
+    #[cfg(feature = "compio-profile")]
+    fn record_allocation(&self, capacity: usize) {
+        self.profile
+            .allocations
+            .set(self.profile.allocations.get() + 1);
+        self.profile
+            .allocated_bytes
+            .set(self.profile.allocated_bytes.get() + capacity as u64);
     }
 
     fn put(&mut self, mut bytes: BytesMut, byte: OwnedSemaphorePermit, byte_count: usize) {
         if byte_count > MAX_REUSABLE_READ_BUFFER_BYTES
             || bytes.capacity() > PROTOCOL_USIZE + MAX_REUSABLE_READ_BUFFER_BYTES
         {
+            #[cfg(feature = "compio-profile")]
+            self.profile
+                .recycle_rejected
+                .set(self.profile.recycle_rejected.get() + 1);
             return;
         }
         bytes.clear();
         bytes.resize(PROTOCOL_USIZE, 0);
+        #[cfg(feature = "compio-profile")]
+        {
+            self.profile.recycled.set(self.profile.recycled.get() + 1);
+            self.profile.peak_retained_capacity.set(
+                self.profile
+                    .peak_retained_capacity
+                    .get()
+                    .max(bytes.capacity() as u64),
+            );
+        }
         self.reusable = Some(ReusableReadBuffer {
             bytes,
             byte,
@@ -243,7 +326,8 @@ impl CompioConnectionIo {
                 .map(|metrics| metrics.active_guard(CompioReadResource::Operations, 1)),
             1,
         );
-        let (bytes, byte) = if let Some(reusable) = self.read_buffers.borrow_mut().take(len) {
+        let reusable = self.read_buffers.borrow_mut().take(len);
+        let (bytes, byte) = if let Some(reusable) = reusable {
             (
                 reusable.bytes,
                 MeteredReadPermit::new(
@@ -280,7 +364,10 @@ impl CompioConnectionIo {
                     ));
                 }
             };
-            let mut bytes = BytesMut::with_capacity(PROTOCOL_USIZE + len);
+            let capacity = PROTOCOL_USIZE + len;
+            #[cfg(feature = "compio-profile")]
+            self.read_buffers.borrow().record_allocation(capacity);
+            let mut bytes = BytesMut::with_capacity(capacity);
             bytes.resize(PROTOCOL_USIZE, 0);
             (
                 bytes,
@@ -793,6 +880,18 @@ mod tests {
             assert_eq!(second_bytes.as_ptr(), first_ptr);
             assert_eq!(admission.bytes.available_permits(), 0);
             second_guard.recycle(Some(second_bytes));
+            #[cfg(feature = "compio-profile")]
+            {
+                let pool = io.read_buffers.borrow();
+                assert_eq!(pool.profile.lookups.get(), 2);
+                assert_eq!(pool.profile.reuse_hits.get(), 1);
+                assert_eq!(pool.profile.reuse_misses.get(), 1);
+                assert_eq!(pool.profile.allocations.get(), 1);
+                assert!(pool.profile.allocated_bytes.get() >= (PROTOCOL_USIZE + 4) as u64);
+                assert_eq!(pool.profile.recycled.get(), 2);
+                assert_eq!(pool.profile.recycle_rejected.get(), 0);
+                assert!(pool.profile.peak_retained_capacity.get() >= PROTOCOL_USIZE as u64 + 4);
+            }
 
             drop(io);
             assert_eq!(admission.bytes.available_permits(), 4);
@@ -847,6 +946,8 @@ mod tests {
             MAX_REUSABLE_READ_BUFFER_BYTES + 1,
         );
         assert!(pool.reusable.is_none());
+        #[cfg(feature = "compio-profile")]
+        assert_eq!(pool.profile.recycle_rejected.get(), 1);
         assert_eq!(
             admission.bytes.available_permits(),
             MAX_REUSABLE_READ_BUFFER_BYTES + 1
