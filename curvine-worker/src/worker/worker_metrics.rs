@@ -16,7 +16,8 @@ use crate::worker::block::BlockStore;
 use crate::worker::storage::Dataset;
 use curvine_core_error::CommonResult;
 use curvine_metrics::{
-    Counter, CounterVec, Gauge, GaugeVec, Histogram, HistogramVec, Metrics, Metrics as m,
+    Counter, CounterSum, CounterVec, Gauge, GaugeVec, Histogram, HistogramVec, Metrics,
+    Metrics as m,
 };
 use std::fmt::{Debug, Formatter};
 use std::time::Instant;
@@ -111,9 +112,12 @@ pub struct WorkerMetrics {
     pub(crate) slow_write_count: CounterVec,
     pub(crate) write_error_count: CounterVec,
 
-    pub(crate) read_bytes: Counter,
-    pub(crate) read_time_us: Counter,
-    pub(crate) read_count: Counter,
+    pub(crate) read_bytes: CounterSum,
+    pub(crate) read_time_us: CounterSum,
+    pub(crate) read_count: CounterSum,
+    tokio_read_bytes: Counter,
+    tokio_read_time_us: Counter,
+    tokio_read_count: Counter,
     pub(crate) read_blocks: CounterVec,
     pub(crate) read_error_count: CounterVec,
     pub(crate) compio_read_sessions: Counter,
@@ -149,6 +153,48 @@ pub struct WorkerMetrics {
 
 impl WorkerMetrics {
     pub fn new(store: BlockStore, io_stage_metrics_enabled: bool) -> CommonResult<Self> {
+        let tokio_read_bytes = Counter::new(
+            "tokio_read_bytes_source",
+            "Unexported Tokio Worker read byte source",
+        )?;
+        let tokio_read_time_us = Counter::new(
+            "tokio_read_time_us_source",
+            "Unexported Tokio Worker read time source",
+        )?;
+        let tokio_read_count = Counter::new(
+            "tokio_read_count_source",
+            "Unexported Tokio Worker read count source",
+        )?;
+        let compio_read_count = m::new_counter(
+            "compio_read_count",
+            "Running reads completed through same-shard Compio I/O",
+        )?;
+        let compio_read_bytes = m::new_counter(
+            "compio_read_bytes",
+            "Bytes read through same-shard Compio I/O",
+        )?;
+        let compio_read_time_us = m::new_counter(
+            "compio_read_time_us",
+            "Storage completion time for same-shard Compio reads in microseconds",
+        )?;
+        let read_count = m::new_counter_sum(
+            "read_count",
+            "Number of reads",
+            tokio_read_count.clone(),
+            compio_read_count.clone(),
+        )?;
+        let read_bytes = m::new_counter_sum(
+            "read_bytes",
+            "worker read total bytes",
+            tokio_read_bytes.clone(),
+            compio_read_bytes.clone(),
+        )?;
+        let read_time_us = m::new_counter_sum(
+            "read_time_us",
+            "Microseconds spent read",
+            tokio_read_time_us.clone(),
+            compio_read_time_us.clone(),
+        )?;
         let wm = Self {
             store,
 
@@ -179,9 +225,12 @@ impl WorkerMetrics {
                 &["dir_id"],
             )?,
 
-            read_bytes: m::new_counter("read_bytes", "worker read total bytes")?,
-            read_time_us: m::new_counter("read_time_us", "Microseconds spent read")?,
-            read_count: m::new_counter("read_count", "Number of reads")?,
+            read_bytes,
+            read_time_us,
+            read_count,
+            tokio_read_bytes,
+            tokio_read_time_us,
+            tokio_read_count,
             read_blocks: m::new_counter_vec("read_blocks", "read_blocks", &["type"])?,
             read_error_count: m::new_counter_vec(
                 "read_error_count",
@@ -196,18 +245,9 @@ impl WorkerMetrics {
                 "compio_sync_read_fallbacks",
                 "Compio read sessions that retained the synchronous fallback",
             )?,
-            compio_read_count: m::new_counter(
-                "compio_read_count",
-                "Running reads completed through same-shard Compio I/O",
-            )?,
-            compio_read_bytes: m::new_counter(
-                "compio_read_bytes",
-                "Bytes read through same-shard Compio I/O",
-            )?,
-            compio_read_time_us: m::new_counter(
-                "compio_read_time_us",
-                "Storage completion time for same-shard Compio reads in microseconds",
-            )?,
+            compio_read_count,
+            compio_read_bytes,
+            compio_read_time_us,
             compio_read_error_count: m::new_counter(
                 "compio_read_error_count",
                 "Same-shard Compio file read or completion errors",
@@ -287,6 +327,19 @@ impl WorkerMetrics {
         Ok(wm)
     }
 
+    pub(crate) fn record_tokio_read(&self, bytes: usize, used_us: u64) {
+        self.tokio_read_bytes.inc_by(bytes as i64);
+        self.tokio_read_time_us.inc_by(used_us as i64);
+        self.tokio_read_count.inc();
+    }
+
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    pub(crate) fn record_compio_read(&self, bytes: usize, used_us: u64) {
+        self.compio_read_bytes.inc_by(bytes as i64);
+        self.compio_read_time_us.inc_by(used_us as i64);
+        self.compio_read_count.inc();
+    }
+
     pub(crate) fn read_stage_metrics(&self, path: &'static str) -> Option<WorkerReadStageMetrics> {
         if !self.io_stage_metrics_enabled {
             return None;
@@ -300,6 +353,20 @@ impl WorkerMetrics {
                 .with_label_values(&[path, WorkerReadStage::ResponseBuild.as_str()]),
             bytes: bytes.with_label_values(&[path]),
         })
+    }
+
+    /// Exact generic totals exported as scrape-time sums of Tokio and Compio
+    /// source counters.
+    pub fn read_count(&self) -> i64 {
+        self.read_count.get()
+    }
+
+    pub fn read_bytes(&self) -> i64 {
+        self.read_bytes.get()
+    }
+
+    pub fn read_time_us(&self) -> i64 {
+        self.read_time_us.get()
     }
 
     /// Number of completed Running requests that used the same-shard Compio

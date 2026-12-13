@@ -24,6 +24,19 @@ use curvine_runtime::runtime::RpcRuntime;
 use curvine_server::worker::Worker;
 use curvine_tests::Testing;
 
+fn exported_counter(text: &str, name: &str) -> i64 {
+    text.lines()
+        .find_map(|line| {
+            let mut fields = line.split_whitespace();
+            if fields.next() == Some(name) {
+                fields.next().and_then(|value| value.parse::<f64>().ok())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| panic!("metric {name} was not exported")) as i64
+}
+
 #[test]
 fn tokio_client_reads_through_compio_worker_with_same_shard_local_file_io() -> CommonResult<()> {
     let testing = Testing::builder()
@@ -85,7 +98,12 @@ fn tokio_client_reads_through_compio_worker_with_same_shard_local_file_io() -> C
         second_concurrent?;
 
         let metrics = Worker::get_metrics()?;
+        let reads_before = metrics.read_count();
+        let read_bytes_before = metrics.read_bytes();
+        let read_time_before = metrics.read_time_us();
         let compio_reads_before = metrics.compio_read_count();
+        let compio_bytes_before = metrics.compio_read_bytes();
+        let compio_time_before = metrics.compio_read_time_us();
         let compio_sessions_before = metrics.compio_read_session_count();
         let compio_fallbacks_before = metrics.compio_sync_read_fallback_count();
 
@@ -123,10 +141,48 @@ fn tokio_client_reads_through_compio_worker_with_same_shard_local_file_io() -> C
             compio_fallbacks_before,
             "eligible local-file session unexpectedly used the synchronous fallback"
         );
+        assert_eq!(
+            metrics.read_count() - reads_before,
+            metrics.compio_read_count() - compio_reads_before,
+            "generic Compio read count was not derived exactly once"
+        );
+        assert_eq!(
+            metrics.read_bytes() - read_bytes_before,
+            metrics.compio_read_bytes() - compio_bytes_before,
+            "generic Compio read bytes were not derived exactly once"
+        );
+        assert_eq!(
+            metrics.read_time_us() - read_time_before,
+            metrics.compio_read_time_us() - compio_time_before,
+            "generic Compio read time was not derived exactly once"
+        );
+        let first_scrape = metrics.text_output()?;
+        let repeated_scrape = metrics.text_output()?;
+        for name in ["read_count", "read_bytes", "read_time_us"] {
+            assert_eq!(
+                exported_counter(&first_scrape, name),
+                exported_counter(&repeated_scrape, name),
+                "repeated scrape mutated {name}"
+            );
+        }
+        assert_eq!(
+            exported_counter(&first_scrape, "read_count"),
+            metrics.read_count()
+        );
+        assert_eq!(
+            exported_counter(&first_scrape, "read_bytes"),
+            metrics.read_bytes()
+        );
+        assert_eq!(
+            exported_counter(&first_scrape, "read_time_us"),
+            metrics.read_time_us()
+        );
 
         // Extend only the logical file length. The physical Worker bytes do not
         // cover the tail, so this must use the established sparse-tail fallback.
         let async_reads_before_sparse = metrics.compio_read_count();
+        let reads_before_sparse = metrics.read_count();
+        let read_bytes_before_sparse = metrics.read_bytes();
         let fallbacks_before_sparse = metrics.compio_sync_read_fallback_count();
         let sparse_len = expected.len() + 12_345;
         fs.resize(&path, FileAllocOpts::with_truncate(sparse_len as i64))
@@ -145,6 +201,15 @@ fn tokio_client_reads_through_compio_worker_with_same_shard_local_file_io() -> C
             metrics.compio_read_count(),
             async_reads_before_sparse,
             "sparse fallback submitted a same-shard READ"
+        );
+        assert!(
+            metrics.read_count() > reads_before_sparse,
+            "Tokio fallback did not update the generic read source"
+        );
+        assert_eq!(
+            metrics.read_bytes() - read_bytes_before_sparse,
+            sparse.len() as i64,
+            "Tokio fallback bytes were not represented by the generic total"
         );
         Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
     })?;

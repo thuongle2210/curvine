@@ -35,6 +35,60 @@ pub type GaugeVec = GenericGaugeVec<AtomicI64>;
 pub type Histogram = prometheus::Histogram;
 pub type HistogramVec = prometheus::HistogramVec;
 
+/// A registered counter whose value is derived from two exact source counters.
+///
+/// The sources are updated independently on the hot path. Collection creates a
+/// fresh Prometheus counter carrying their sum, so scraping never mutates either
+/// source and repeated scrapes do not add values a second time.
+#[derive(Clone, Debug)]
+pub struct CounterSum {
+    first: Counter,
+    second: Counter,
+    descriptor: Counter,
+    name: String,
+    help: String,
+}
+
+impl CounterSum {
+    pub fn new<S1, S2>(name: S1, help: S2, first: Counter, second: Counter) -> CommonResult<Self>
+    where
+        S1: Into<String>,
+        S2: Into<String>,
+    {
+        let name = name.into();
+        let help = help.into();
+        let descriptor = Counter::new(name.clone(), help.clone())?;
+        Ok(Self {
+            first,
+            second,
+            descriptor,
+            name,
+            help,
+        })
+    }
+
+    #[inline]
+    pub fn get(&self) -> i64 {
+        self.first
+            .get()
+            .checked_add(self.second.get())
+            .expect("derived counter sources exceeded i64")
+    }
+}
+
+impl Collector for CounterSum {
+    fn desc(&self) -> Vec<&prometheus::core::Desc> {
+        self.descriptor.desc()
+    }
+
+    fn collect(&self) -> Vec<MetricFamily> {
+        let output = Counter::new(self.name.clone(), self.help.clone())
+            .expect("validated CounterSum descriptor must remain constructible");
+        output.inc_by(self.get());
+        output.collect()
+    }
+}
+
 type MetricsMap = DashMap<String, Metrics, BuildHasherDefault<FxHasher>>;
 
 static METRICS_MAP: Lazy<MetricsMap> = Lazy::new(MetricsMap::default);
@@ -42,6 +96,7 @@ static METRICS_MAP: Lazy<MetricsMap> = Lazy::new(MetricsMap::default);
 #[derive(Clone)]
 pub enum Metrics {
     Counter(Counter),
+    CounterSum(CounterSum),
     CounterVec(CounterVec),
     Gauge(Gauge),
     GaugeVec(GaugeVec),
@@ -53,6 +108,7 @@ impl Metrics {
     pub fn boxed(&self) -> Box<dyn Collector> {
         match self {
             Metrics::Counter(v) => Box::new(v.clone()),
+            Metrics::CounterSum(v) => Box::new(v.clone()),
             Metrics::CounterVec(v) => Box::new(v.clone()),
             Metrics::Gauge(v) => Box::new(v.clone()),
             Metrics::GaugeVec(v) => Box::new(v.clone()),
@@ -64,6 +120,7 @@ impl Metrics {
     pub fn get_name(&self) -> &str {
         match self {
             Metrics::Counter(v) => &v.desc()[0].fq_name,
+            Metrics::CounterSum(v) => &v.desc()[0].fq_name,
             Metrics::CounterVec(v) => &v.desc()[0].fq_name,
             Metrics::Gauge(v) => &v.desc()[0].fq_name,
             Metrics::GaugeVec(v) => &v.desc()[0].fq_name,
@@ -98,6 +155,21 @@ impl Metrics {
     pub fn new_counter<T: Into<String>>(name: T, help: T) -> CommonResult<Counter> {
         let c = Counter::new(name, help)?;
         Self::register(Self::Counter(c.clone()))?;
+        Ok(c)
+    }
+
+    pub fn new_counter_sum<S1, S2>(
+        name: S1,
+        help: S2,
+        first: Counter,
+        second: Counter,
+    ) -> CommonResult<CounterSum>
+    where
+        S1: Into<String>,
+        S2: Into<String>,
+    {
+        let c = CounterSum::new(name, help, first, second)?;
+        Self::register(Self::CounterSum(c.clone()))?;
         Ok(c)
     }
 
@@ -259,7 +331,85 @@ impl Drop for MetricTimerVec {
 
 #[cfg(test)]
 mod test {
-    use crate::Metrics;
+    use crate::{Counter, CounterSum, MetricFamilyType, Metrics};
+    use prometheus::Registry;
+
+    #[test]
+    fn counter_sum_collects_without_mutating_sources() {
+        let first = Counter::new("counter_sum_first_source", "first source").unwrap();
+        let second = Counter::new("counter_sum_second_source", "second source").unwrap();
+        let sum = CounterSum::new(
+            "counter_sum_derived_test",
+            "derived source sum",
+            first.clone(),
+            second.clone(),
+        )
+        .unwrap();
+        let registry = Registry::new();
+        registry.register(Box::new(sum.clone())).unwrap();
+
+        first.inc_by(7);
+        second.inc_by(11);
+        assert_eq!(sum.get(), 18);
+
+        let families = registry.gather();
+        let family = families
+            .iter()
+            .find(|family| family.get_name() == "counter_sum_derived_test")
+            .unwrap();
+        assert_eq!(family.get_field_type(), MetricFamilyType::COUNTER);
+        assert_eq!(family.get_metric()[0].get_counter().get_value(), 18.0);
+        assert_eq!(first.get(), 7);
+        assert_eq!(second.get(), 11);
+
+        let repeated = registry.gather();
+        let repeated_family = repeated
+            .iter()
+            .find(|family| family.get_name() == "counter_sum_derived_test")
+            .unwrap();
+        assert_eq!(
+            repeated_family.get_metric()[0].get_counter().get_value(),
+            18.0
+        );
+        assert_eq!(first.get(), 7);
+        assert_eq!(second.get(), 11);
+    }
+
+    #[test]
+    fn counter_sum_preserves_concurrent_source_totals() {
+        let first = Counter::new("counter_sum_concurrent_first", "first source").unwrap();
+        let second = Counter::new("counter_sum_concurrent_second", "second source").unwrap();
+        let sum = CounterSum::new(
+            "counter_sum_concurrent_total",
+            "derived concurrent source sum",
+            first.clone(),
+            second.clone(),
+        )
+        .unwrap();
+
+        let mut threads = Vec::new();
+        for _ in 0..4 {
+            let first = first.clone();
+            threads.push(std::thread::spawn(move || {
+                for _ in 0..1_000 {
+                    first.inc();
+                }
+            }));
+            let second = second.clone();
+            threads.push(std::thread::spawn(move || {
+                for _ in 0..1_000 {
+                    second.inc();
+                }
+            }));
+        }
+        for thread in threads {
+            thread.join().unwrap();
+        }
+
+        assert_eq!(first.get(), 4_000);
+        assert_eq!(second.get(), 4_000);
+        assert_eq!(sum.get(), 8_000);
+    }
 
     #[test]
     fn sample() {
