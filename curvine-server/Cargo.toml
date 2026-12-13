@@ -15,6 +15,7 @@ description = "Curvine master and worker server."
 # rejects `kv_backend = "fdb"` at startup when compiled without it.
 default = []
 compio-net = ["curvine-worker/compio-net"]
+compio-profile = ["curvine-worker/compio-profile"]
 fdb = ["curvine-mds/fdb"]
 jni = ["curvine-data-transfer/opendal-hdfs"]
 spdk = [

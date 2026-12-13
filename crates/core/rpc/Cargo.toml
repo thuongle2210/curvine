@@ -10,6 +10,7 @@ description = "Curvine RPC primitives."
 [features]
 default = []
 compio-net = ["dep:compio", "dep:compio-buf", "dep:flume"]
+compio-profile = []
 
 [dependencies]
 curvine-io = { workspace = true }
