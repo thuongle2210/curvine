@@ -13,10 +13,15 @@
 // limitations under the License.
 
 use crate::message::{Message, PROTOCOL_USIZE};
+use crate::server::compio_read::CompioReadGuard;
 use crate::server::rpc_metrics::{RpcConnectionMetrics, RpcStage, RpcWriteMode};
 use bytes::BytesMut;
-use compio::buf::BufResult;
-use compio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use compio::buf::{BufResult, IoVectoredBuf};
+#[cfg(feature = "compio-profile")]
+use compio::buf::{IntoInner, IoBuf};
+#[cfg(not(feature = "compio-profile"))]
+use compio::io::AsyncWriteExt;
+use compio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use curvine_io::{DataSlice, IOError, IOResult};
 use std::cell::Cell;
 use std::rc::Rc;
@@ -106,6 +111,27 @@ impl CompioReadProgress {
     }
 }
 
+/// One encoded response owned for the complete Compio vectored-write future.
+///
+/// The protocol prefix has fixed size, so keeping it inline avoids allocating a
+/// `BytesMut` and a `Vec` for every response. The message owns the header and
+/// payload until the Compio write completion returns.
+struct CompioWriteBuffer {
+    protocol: [u8; PROTOCOL_USIZE],
+    message: Message,
+}
+
+impl IoVectoredBuf for CompioWriteBuffer {
+    #[allow(refining_impl_trait)]
+    fn iter_slice(&self) -> impl Iterator<Item = &[u8]> + '_ {
+        let header = self.message.header_bytes().unwrap_or_default();
+        let payload = self.message.data.as_slice();
+        std::iter::once(self.protocol.as_slice())
+            .chain((!header.is_empty()).then_some(header))
+            .chain((!payload.is_empty()).then_some(payload))
+    }
+}
+
 /// Owned ORPC framing for one Compio TCP connection.
 ///
 /// Phase 1 intentionally supports memory-backed responses only. A file-backed
@@ -115,6 +141,94 @@ impl CompioReadProgress {
 pub(super) struct CompioRpcFrame {
     max_frame_size: usize,
     metrics: Option<RpcConnectionMetrics>,
+    #[cfg(feature = "compio-profile")]
+    profile: CompioFrameProfile,
+}
+
+#[cfg(feature = "compio-profile")]
+#[derive(Default)]
+struct CompioFrameProfile {
+    vector_writes: Cell<u64>,
+    direct_writes: Cell<u64>,
+    response_bytes: Cell<u64>,
+    prepare_ns: Cell<u64>,
+    network_ns: Cell<u64>,
+    vector_calls: Cell<u64>,
+    partial_vector_writes: Cell<u64>,
+    scalar_calls: Cell<u64>,
+    partial_scalar_writes: Cell<u64>,
+    max_segments: Cell<u64>,
+}
+
+#[cfg(feature = "compio-profile")]
+impl CompioFrameProfile {
+    fn record_prepare(
+        &self,
+        elapsed_ns: u64,
+        response_bytes: usize,
+        segments: usize,
+        direct: bool,
+    ) {
+        if direct {
+            self.direct_writes.set(self.direct_writes.get() + 1);
+        } else {
+            self.vector_writes.set(self.vector_writes.get() + 1);
+        }
+        self.response_bytes
+            .set(self.response_bytes.get() + response_bytes as u64);
+        self.prepare_ns.set(self.prepare_ns.get() + elapsed_ns);
+        self.max_segments
+            .set(self.max_segments.get().max(segments as u64));
+    }
+
+    fn record_network(&self, elapsed_ns: u64) {
+        self.network_ns.set(self.network_ns.get() + elapsed_ns);
+    }
+
+    fn record_vector_call(&self, partial: bool) {
+        self.vector_calls.set(self.vector_calls.get() + 1);
+        if partial {
+            self.partial_vector_writes
+                .set(self.partial_vector_writes.get() + 1);
+        }
+    }
+
+    fn record_scalar_call(&self, partial: bool) {
+        self.scalar_calls.set(self.scalar_calls.get() + 1);
+        if partial {
+            self.partial_scalar_writes
+                .set(self.partial_scalar_writes.get() + 1);
+        }
+    }
+}
+
+#[cfg(feature = "compio-profile")]
+impl Drop for CompioRpcFrame {
+    fn drop(&mut self) {
+        let writes = self.profile.vector_writes.get() + self.profile.direct_writes.get();
+        if writes == 0 {
+            return;
+        }
+        log::info!(
+            "compio_frame_profile writes={} direct_writes={} vector_writes={} response_bytes={} \
+             prepare_ns={} network_ns={} scalar_calls={} partial_scalar_writes={} \
+             vector_calls={} partial_vector_writes={} max_segments={} \
+             scalar_buffer_bytes={} vector_owner_bytes={}",
+            writes,
+            self.profile.direct_writes.get(),
+            self.profile.vector_writes.get(),
+            self.profile.response_bytes.get(),
+            self.profile.prepare_ns.get(),
+            self.profile.network_ns.get(),
+            self.profile.scalar_calls.get(),
+            self.profile.partial_scalar_writes.get(),
+            self.profile.vector_calls.get(),
+            self.profile.partial_vector_writes.get(),
+            self.profile.max_segments.get(),
+            std::mem::size_of::<BytesMut>(),
+            std::mem::size_of::<CompioWriteBuffer>(),
+        );
+    }
 }
 
 impl CompioRpcFrame {
@@ -135,6 +249,8 @@ impl CompioRpcFrame {
         Ok(Self {
             max_frame_size,
             metrics,
+            #[cfg(feature = "compio-profile")]
+            profile: CompioFrameProfile::default(),
         })
     }
 
@@ -254,7 +370,9 @@ impl CompioRpcFrame {
             .as_ref()
             .filter(|_| sampled)
             .map(|metrics| metrics.timer(RpcStage::ResponseSerialize));
-        let buffers = match self.owned_segments(message) {
+        #[cfg(feature = "compio-profile")]
+        let prepare_started = Instant::now();
+        let buffers = match self.write_buffer(message) {
             Ok(buffers) => buffers,
             Err(error) => {
                 drop(serialize);
@@ -265,12 +383,29 @@ impl CompioRpcFrame {
             }
         };
         drop(serialize);
+        #[cfg(feature = "compio-profile")]
+        self.profile.record_prepare(
+            prepare_started.elapsed().as_nanos() as u64,
+            bytes,
+            buffers.iter_slice().count(),
+            false,
+        );
         let network = self
             .metrics
             .as_ref()
             .filter(|_| sampled)
             .map(|metrics| metrics.network_timer(mode));
+        #[cfg(not(feature = "compio-profile"))]
         let BufResult(result, _) = writer.write_vectored_all(buffers).await;
+        #[cfg(feature = "compio-profile")]
+        let (result, network_ns) = {
+            let started = Instant::now();
+            let BufResult(result, _) =
+                write_vectored_profiled(writer, buffers, &self.profile).await;
+            (result, started.elapsed().as_nanos() as u64)
+        };
+        #[cfg(feature = "compio-profile")]
+        self.profile.record_network(network_ns);
         drop(network);
         let result = result.map_err(|error| IOError::with_msg(error, "Compio write RPC frame"));
         if let Some(metrics) = &self.metrics {
@@ -283,7 +418,92 @@ impl CompioRpcFrame {
         result
     }
 
-    fn owned_segments(&self, message: Message) -> IOResult<Vec<bytes::Bytes>> {
+    pub(super) async fn write_read<W: AsyncWrite>(
+        &self,
+        writer: &mut W,
+        message: Message,
+        guard: &mut CompioReadGuard,
+    ) -> IOResult<()> {
+        if !message.header_bytes().unwrap_or_default().is_empty()
+            || !matches!(message.data, DataSlice::Buffer(_))
+        {
+            return self.write(writer, message).await;
+        }
+
+        let bytes = message.data_len();
+        let sampled = self
+            .metrics
+            .as_ref()
+            .is_some_and(|metrics| metrics.sample_message(&message));
+        let serialize = self
+            .metrics
+            .as_ref()
+            .filter(|_| sampled)
+            .map(|metrics| metrics.timer(RpcStage::ResponseSerialize));
+        #[cfg(feature = "compio-profile")]
+        let prepare_started = Instant::now();
+        let limit = self
+            .max_frame_size
+            .min(crate::message::MAX_FRAME_SIZE as usize);
+        let declared_size = message
+            .total_len()
+            .saturating_sub(std::mem::size_of::<i32>());
+        if declared_size > limit {
+            drop(serialize);
+            return Err(IOError::create(format!(
+                "Compio RPC response frame {declared_size} exceeds maximum {limit}"
+            )));
+        }
+
+        let mut frame = guard.take_frame_prefix()?;
+        frame.clear();
+        message.encode_protocol(&mut frame);
+        let payload = match message.data {
+            DataSlice::Buffer(payload) => payload,
+            _ => unreachable!("read response was checked before protocol encoding"),
+        };
+        if let Err(payload) = frame.try_unsplit(payload) {
+            drop(serialize);
+            return Err(IOError::create(format!(
+                "Compio read response lost contiguous frame ownership: prefix={} payload={} capacity={}",
+                frame.len(),
+                payload.len(),
+                frame.capacity()
+            )));
+        }
+        drop(serialize);
+        #[cfg(feature = "compio-profile")]
+        self.profile
+            .record_prepare(prepare_started.elapsed().as_nanos() as u64, bytes, 1, true);
+
+        let network = self
+            .metrics
+            .as_ref()
+            .filter(|_| sampled)
+            .map(|metrics| metrics.network_timer(RpcWriteMode::Memory));
+        #[cfg(not(feature = "compio-profile"))]
+        let BufResult(result, _) = writer.write_all(frame).await;
+        #[cfg(feature = "compio-profile")]
+        let (result, network_ns) = {
+            let started = Instant::now();
+            let BufResult(result, _) = write_scalar_profiled(writer, frame, &self.profile).await;
+            (result, started.elapsed().as_nanos() as u64)
+        };
+        #[cfg(feature = "compio-profile")]
+        self.profile.record_network(network_ns);
+        drop(network);
+        let result = result.map_err(|error| IOError::with_msg(error, "Compio write read frame"));
+        if let Some(metrics) = &self.metrics {
+            if result.is_ok() {
+                metrics.record_response_bytes(RpcWriteMode::Memory, bytes);
+            } else {
+                metrics.record_network_error();
+            }
+        }
+        result
+    }
+
+    fn write_buffer(&self, message: Message) -> IOResult<CompioWriteBuffer> {
         let limit = self
             .max_frame_size
             .min(crate::message::MAX_FRAME_SIZE as usize);
@@ -295,32 +515,86 @@ impl CompioRpcFrame {
                 "Compio RPC response frame {declared_size} exceeds maximum {limit}"
             )));
         }
+        if matches!(message.data, DataSlice::IOSlice(_)) {
+            return Err(IOError::create(
+                "Compio RPC framing does not support file-backed payloads",
+            ));
+        }
 
-        let mut protocol = BytesMut::with_capacity(PROTOCOL_USIZE);
-        message.encode_protocol(&mut protocol);
-        let mut buffers = Vec::with_capacity(3);
-        buffers.push(protocol.freeze());
-        if let Some(header) = message.header {
-            if !header.is_empty() {
-                buffers.push(header.freeze());
-            }
-        }
-        let payload = match message.data {
-            DataSlice::Empty => bytes::Bytes::new(),
-            DataSlice::Buffer(buffer) => buffer.freeze(),
-            DataSlice::Bytes(buffer) => buffer,
-            DataSlice::MemSlice(buffer) => bytes::Bytes::copy_from_slice(buffer.as_slice()),
-            DataSlice::IOSlice(_) => {
-                return Err(IOError::create(
-                    "Compio RPC framing does not support file-backed payloads",
-                ));
-            }
-        };
-        if !payload.is_empty() {
-            buffers.push(payload);
-        }
-        Ok(buffers)
+        let mut protocol = [0; PROTOCOL_USIZE];
+        message.encode_protocol(&mut protocol.as_mut_slice());
+        Ok(CompioWriteBuffer { protocol, message })
     }
+}
+
+#[cfg(feature = "compio-profile")]
+async fn write_vectored_profiled<W: AsyncWrite>(
+    writer: &mut W,
+    mut buffer: CompioWriteBuffer,
+    profile: &CompioFrameProfile,
+) -> BufResult<(), CompioWriteBuffer> {
+    let len = buffer.total_len();
+    let mut needle = 0;
+    while needle < len {
+        let remaining = len - needle;
+        let BufResult(result, returned) = writer.write_vectored(buffer.slice(needle)).await;
+        buffer = returned.into_inner();
+        match result {
+            Ok(0) => {
+                return BufResult(
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "profiled Compio write made no progress",
+                    )),
+                    buffer,
+                );
+            }
+            Ok(written) => {
+                profile.record_vector_call(written < remaining);
+                needle += written;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                profile.record_vector_call(false);
+            }
+            Err(error) => return BufResult(Err(error), buffer),
+        }
+    }
+    BufResult(Ok(()), buffer)
+}
+
+#[cfg(feature = "compio-profile")]
+async fn write_scalar_profiled<W: AsyncWrite>(
+    writer: &mut W,
+    mut buffer: BytesMut,
+    profile: &CompioFrameProfile,
+) -> BufResult<(), BytesMut> {
+    let len = buffer.len();
+    let mut needle = 0;
+    while needle < len {
+        let remaining = len - needle;
+        let BufResult(result, returned) = writer.write(buffer.slice(needle..)).await;
+        buffer = returned.into_inner();
+        match result {
+            Ok(0) => {
+                return BufResult(
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "profiled Compio read write made no progress",
+                    )),
+                    buffer,
+                );
+            }
+            Ok(written) => {
+                profile.record_scalar_call(written < remaining);
+                needle += written;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                profile.record_scalar_call(false);
+            }
+            Err(error) => return BufResult(Err(error), buffer),
+        }
+    }
+    BufResult(Ok(()), buffer)
 }
 
 async fn read_exact_tracked<R: AsyncRead>(
@@ -370,7 +644,11 @@ async fn read_exact_tracked<R: AsyncRead>(
 mod tests {
     use super::{CompioReadProgress, CompioRpcFrame};
     use crate::message::Builder;
+    use crate::server::compio_read::{
+        CompioConnectionIo, CompioShardReadAdmission, CompioShardReadCancellation,
+    };
     use bytes::BytesMut;
+    use compio::buf::IoVectoredBuf;
     use compio::io::AsyncWriteExt;
     use compio::net::{TcpListener, TcpStream};
     use curvine_io::DataSlice;
@@ -439,6 +717,66 @@ mod tests {
     }
 
     #[test]
+    fn write_read_uses_contiguous_prefix_and_payload_without_recopying() {
+        let path = curvine_runtime::common::Utils::test_file();
+        if let Some(parent) = std::path::Path::new(&path).parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&path, b"abcdefgh").unwrap();
+        let seed = std::fs::File::open(&path).unwrap();
+        runtime().block_on(async move {
+            let admission = CompioShardReadAdmission::new(1, 4, None);
+            let io = CompioConnectionIo::new(
+                Some(admission.clone()),
+                CompioShardReadCancellation::new(),
+            );
+            let read = io.read_local_file(Some(seed), 2, 4, false).await.unwrap();
+            let (payload, mut guard, _) = read.into_parts();
+            let prefix = guard.take_frame_prefix().unwrap();
+            let payload_ptr = payload.as_ptr();
+            assert_eq!(unsafe { prefix.as_ptr().add(prefix.len()) }, payload_ptr);
+            drop(payload);
+            guard
+                .take_frame_prefix()
+                .expect_err("frame prefix can only be consumed once");
+            drop(guard);
+
+            // Re-run through the production path with a fresh contiguous read.
+            let second = io.read_local_file(None, 4, 4, false).await.unwrap();
+            let (payload, mut guard, _) = second.into_parts();
+            let request = Builder::new_rpc(7).req_id(42).seq_id(9).build();
+            let response = request.success_with_data(None, DataSlice::Buffer(payload));
+            let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let address = listener.local_addr().unwrap();
+            let (client, (mut server, _)) =
+                futures::try_join!(TcpStream::connect(address), listener.accept()).unwrap();
+            let (mut client_rx, _client_tx) = client.into_split();
+            let frame = CompioRpcFrame::new(1024).unwrap();
+
+            frame
+                .write_read(&mut server, response, &mut guard)
+                .await
+                .unwrap();
+            let received = frame
+                .read(
+                    &mut client_rx,
+                    &CompioReadProgress::new(),
+                    Duration::from_secs(2),
+                    false,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(received.req_id(), 42);
+            assert_eq!(received.data_bytes().unwrap(), b"efgh");
+            drop(guard);
+        });
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn late_idle_read_completion_expires_before_handling() {
         let progress = CompioReadProgress::new();
         progress.received(Duration::ZERO, true);
@@ -457,6 +795,42 @@ mod tests {
     }
 
     #[test]
+    fn write_buffer_keeps_header_and_payload_backing_storage() {
+        let frame = CompioRpcFrame::new(1024).unwrap();
+        let header = BytesMut::from(&b"header"[..]);
+        let payload = BytesMut::from(&b"payload"[..]);
+        let header_ptr = header.as_ptr();
+        let payload_ptr = payload.as_ptr();
+        let message = Builder::new_rpc(1)
+            .header(header)
+            .data(DataSlice::Buffer(payload))
+            .build();
+
+        let write_buffer = frame.write_buffer(message).unwrap();
+        let segments: Vec<_> = write_buffer.iter_slice().collect();
+        assert_eq!(segments.len(), 3);
+        assert_eq!(segments[0].len(), crate::message::PROTOCOL_USIZE);
+        assert_eq!(segments[1], b"header");
+        assert_eq!(segments[2], b"payload");
+        assert_eq!(segments[1].as_ptr(), header_ptr);
+        assert_eq!(segments[2].as_ptr(), payload_ptr);
+    }
+
+    #[test]
+    fn write_buffer_sends_memory_slice_without_recopying() {
+        let frame = CompioRpcFrame::new(1024).unwrap();
+        let data = DataSlice::mem_slice(b"payload");
+        let payload_ptr = data.as_ptr();
+        let message = Builder::new_rpc(1).data(data).build();
+
+        let write_buffer = frame.write_buffer(message).unwrap();
+        let segments: Vec<_> = write_buffer.iter_slice().collect();
+        assert_eq!(segments.len(), 2);
+        assert_eq!(segments[1], b"payload");
+        assert_eq!(segments[1].as_ptr(), payload_ptr);
+    }
+
+    #[test]
     fn frame_limit_matches_declared_protocol_length_boundary() {
         let frame = CompioRpcFrame::new(1024).unwrap();
         let at_limit = Builder::new_rpc(1)
@@ -464,14 +838,14 @@ mod tests {
                 1024 - crate::message::HEAD_SIZE as usize,
             )))
             .build();
-        assert!(frame.owned_segments(at_limit).is_ok());
+        assert!(frame.write_buffer(at_limit).is_ok());
 
         let over_limit = Builder::new_rpc(1)
             .data(DataSlice::Buffer(BytesMut::zeroed(
                 1025 - crate::message::HEAD_SIZE as usize,
             )))
             .build();
-        assert!(frame.owned_segments(over_limit).is_err());
+        assert!(frame.write_buffer(over_limit).is_err());
     }
 
     #[test]
@@ -480,7 +854,7 @@ mod tests {
         let message = Builder::new_rpc(1)
             .data(DataSlice::IOSlice(curvine_sys::RawIOSlice::new(0, None, 1)))
             .build();
-        assert!(frame.owned_segments(message).is_err());
+        assert!(frame.write_buffer(message).is_err());
     }
 
     #[test]
