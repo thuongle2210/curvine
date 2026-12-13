@@ -15,7 +15,7 @@
 use crate::message::{Message, PROTOCOL_USIZE};
 use crate::server::rpc_metrics::{RpcConnectionMetrics, RpcStage, RpcWriteMode};
 use bytes::BytesMut;
-use compio::buf::BufResult;
+use compio::buf::{BufResult, IoVectoredBuf};
 use compio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use curvine_io::{DataSlice, IOError, IOResult};
 use std::cell::Cell;
@@ -103,6 +103,28 @@ impl CompioReadProgress {
             }
             ReceiveState::Waiting(_) | ReceiveState::Reading(_) | ReceiveState::Handling => None,
         }
+    }
+}
+
+/// One encoded response owned for the complete Compio vectored-write future.
+///
+/// The protocol prefix has fixed size, so keeping it inline avoids allocating a
+/// `BytesMut` and a `Vec` for every response. The message owns the header and
+/// payload until the Compio write completion returns.
+struct CompioWriteBuffer {
+    protocol: [u8; PROTOCOL_USIZE],
+    message: Message,
+}
+
+impl IoVectoredBuf for CompioWriteBuffer {
+    fn iter_slice(&self) -> impl Iterator<Item = &[u8]> {
+        [
+            self.protocol.as_slice(),
+            self.message.header_bytes().unwrap_or_default(),
+            self.message.data.as_slice(),
+        ]
+        .into_iter()
+        .filter(|slice| !slice.is_empty())
     }
 }
 
@@ -254,7 +276,7 @@ impl CompioRpcFrame {
             .as_ref()
             .filter(|_| sampled)
             .map(|metrics| metrics.timer(RpcStage::ResponseSerialize));
-        let buffers = match self.owned_segments(message) {
+        let buffers = match self.write_buffer(message) {
             Ok(buffers) => buffers,
             Err(error) => {
                 drop(serialize);
@@ -283,7 +305,7 @@ impl CompioRpcFrame {
         result
     }
 
-    fn owned_segments(&self, message: Message) -> IOResult<Vec<bytes::Bytes>> {
+    fn write_buffer(&self, message: Message) -> IOResult<CompioWriteBuffer> {
         let limit = self
             .max_frame_size
             .min(crate::message::MAX_FRAME_SIZE as usize);
@@ -295,31 +317,15 @@ impl CompioRpcFrame {
                 "Compio RPC response frame {declared_size} exceeds maximum {limit}"
             )));
         }
+        if matches!(message.data, DataSlice::IOSlice(_)) {
+            return Err(IOError::create(
+                "Compio RPC framing does not support file-backed payloads",
+            ));
+        }
 
-        let mut protocol = BytesMut::with_capacity(PROTOCOL_USIZE);
-        message.encode_protocol(&mut protocol);
-        let mut buffers = Vec::with_capacity(3);
-        buffers.push(protocol.freeze());
-        if let Some(header) = message.header {
-            if !header.is_empty() {
-                buffers.push(header.freeze());
-            }
-        }
-        let payload = match message.data {
-            DataSlice::Empty => bytes::Bytes::new(),
-            DataSlice::Buffer(buffer) => buffer.freeze(),
-            DataSlice::Bytes(buffer) => buffer,
-            DataSlice::MemSlice(buffer) => bytes::Bytes::copy_from_slice(buffer.as_slice()),
-            DataSlice::IOSlice(_) => {
-                return Err(IOError::create(
-                    "Compio RPC framing does not support file-backed payloads",
-                ));
-            }
-        };
-        if !payload.is_empty() {
-            buffers.push(payload);
-        }
-        Ok(buffers)
+        let mut protocol = [0; PROTOCOL_USIZE];
+        message.encode_protocol(&mut protocol.as_mut_slice());
+        Ok(CompioWriteBuffer { protocol, message })
     }
 }
 
@@ -371,6 +377,7 @@ mod tests {
     use super::{CompioReadProgress, CompioRpcFrame};
     use crate::message::Builder;
     use bytes::BytesMut;
+    use compio::buf::IoVectoredBuf;
     use compio::io::AsyncWriteExt;
     use compio::net::{TcpListener, TcpStream};
     use curvine_io::DataSlice;
@@ -457,6 +464,42 @@ mod tests {
     }
 
     #[test]
+    fn write_buffer_keeps_header_and_payload_backing_storage() {
+        let frame = CompioRpcFrame::new(1024).unwrap();
+        let header = BytesMut::from(&b"header"[..]);
+        let payload = BytesMut::from(&b"payload"[..]);
+        let header_ptr = header.as_ptr();
+        let payload_ptr = payload.as_ptr();
+        let message = Builder::new_rpc(1)
+            .header(header)
+            .data(DataSlice::Buffer(payload))
+            .build();
+
+        let write_buffer = frame.write_buffer(message).unwrap();
+        let segments: Vec<_> = write_buffer.iter_slice().collect();
+        assert_eq!(segments.len(), 3);
+        assert_eq!(segments[0].len(), crate::message::PROTOCOL_USIZE);
+        assert_eq!(segments[1], b"header");
+        assert_eq!(segments[2], b"payload");
+        assert_eq!(segments[1].as_ptr(), header_ptr);
+        assert_eq!(segments[2].as_ptr(), payload_ptr);
+    }
+
+    #[test]
+    fn write_buffer_sends_memory_slice_without_recopying() {
+        let frame = CompioRpcFrame::new(1024).unwrap();
+        let data = DataSlice::mem_slice(b"payload");
+        let payload_ptr = data.as_ptr();
+        let message = Builder::new_rpc(1).data(data).build();
+
+        let write_buffer = frame.write_buffer(message).unwrap();
+        let segments: Vec<_> = write_buffer.iter_slice().collect();
+        assert_eq!(segments.len(), 2);
+        assert_eq!(segments[1], b"payload");
+        assert_eq!(segments[1].as_ptr(), payload_ptr);
+    }
+
+    #[test]
     fn frame_limit_matches_declared_protocol_length_boundary() {
         let frame = CompioRpcFrame::new(1024).unwrap();
         let at_limit = Builder::new_rpc(1)
@@ -464,14 +507,14 @@ mod tests {
                 1024 - crate::message::HEAD_SIZE as usize,
             )))
             .build();
-        assert!(frame.owned_segments(at_limit).is_ok());
+        assert!(frame.write_buffer(at_limit).is_ok());
 
         let over_limit = Builder::new_rpc(1)
             .data(DataSlice::Buffer(BytesMut::zeroed(
                 1025 - crate::message::HEAD_SIZE as usize,
             )))
             .build();
-        assert!(frame.owned_segments(over_limit).is_err());
+        assert!(frame.write_buffer(over_limit).is_err());
     }
 
     #[test]
@@ -480,7 +523,7 @@ mod tests {
         let message = Builder::new_rpc(1)
             .data(DataSlice::IOSlice(curvine_sys::RawIOSlice::new(0, None, 1)))
             .build();
-        assert!(frame.owned_segments(message).is_err());
+        assert!(frame.write_buffer(message).is_err());
     }
 
     #[test]
