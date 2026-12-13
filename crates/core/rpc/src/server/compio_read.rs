@@ -22,13 +22,15 @@ use compio::runtime::fd::AsyncFd;
 use compio::runtime::{CancelToken, FutureExt};
 use curvine_io::{IOError, IOResult};
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::fmt::{Display, Formatter};
+use std::future::Future;
 use std::io;
 use std::mem::MaybeUninit;
+use std::pin::Pin;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
 use std::time::Instant;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
 // One retained slot per connection keeps reuse bounded. At the 1,024-connection
 // shard limit and 128 KiB read threshold, this retains about 128 MiB plus one
@@ -36,9 +38,290 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 // memory stays inside the configured shard admission budget.
 const MAX_REUSABLE_READ_BUFFER_BYTES: usize = 128 * 1024;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LocalAdmissionTryError {
+    NoPermits,
+    Closed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LocalAdmissionAcquireError {
+    Closed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LocalAdmissionWaiterState {
+    Waiting,
+    Granted,
+    Closed,
+    Cancelled,
+    Completed,
+}
+
+struct LocalAdmissionWaiter {
+    amount: usize,
+    state: Cell<LocalAdmissionWaiterState>,
+    waker: RefCell<Option<Waker>>,
+}
+
+/// A single-threaded admission resource owned by one Compio shard.
+///
+/// The uncontended fast path uses `Cell` counters only. A FIFO waiter queue is
+/// allocated lazily and consulted only while the resource is contended. Permit
+/// drop, waiter cancellation, and closure all restore or reject capacity on the
+/// same shard thread.
+struct LocalAdmissionResource {
+    max: usize,
+    available: Cell<usize>,
+    waiting: Cell<usize>,
+    closed: Cell<bool>,
+    waiters: RefCell<VecDeque<Rc<LocalAdmissionWaiter>>>,
+}
+
+impl LocalAdmissionResource {
+    fn new(max: usize) -> Rc<Self> {
+        Rc::new(Self {
+            max,
+            available: Cell::new(max),
+            waiting: Cell::new(0),
+            closed: Cell::new(false),
+            waiters: RefCell::new(VecDeque::new()),
+        })
+    }
+
+    fn try_acquire(
+        self: &Rc<Self>,
+        amount: usize,
+    ) -> Result<LocalAdmissionPermit, LocalAdmissionTryError> {
+        if self.closed.get() {
+            return Err(LocalAdmissionTryError::Closed);
+        }
+        if amount == 0 || (self.waiting.get() == 0 && amount <= self.available.get()) {
+            self.available.set(self.available.get() - amount);
+            return Ok(LocalAdmissionPermit {
+                resource: self.clone(),
+                amount,
+            });
+        }
+        Err(LocalAdmissionTryError::NoPermits)
+    }
+
+    fn acquire(self: &Rc<Self>, amount: usize) -> LocalAdmissionAcquire {
+        LocalAdmissionAcquire {
+            resource: self.clone(),
+            amount,
+            waiter: None,
+            completed: false,
+        }
+    }
+
+    fn release(&self, amount: usize) {
+        let available = self
+            .available
+            .get()
+            .checked_add(amount)
+            .expect("Compio local admission balance overflow");
+        assert!(
+            available <= self.max,
+            "Compio local admission released more than its capacity"
+        );
+        self.available.set(available);
+        if self.waiting.get() != 0 {
+            self.grant_waiters();
+        }
+    }
+
+    fn grant_waiters(&self) {
+        let mut wakers = Vec::new();
+        {
+            let mut waiters = self.waiters.borrow_mut();
+            while let Some(waiter) = waiters.front() {
+                if waiter.state.get() == LocalAdmissionWaiterState::Cancelled {
+                    let waiter = waiters.pop_front().expect("front waiter must exist");
+                    self.waiting.set(self.waiting.get() - 1);
+                    drop(waiter);
+                    continue;
+                }
+                debug_assert_eq!(waiter.state.get(), LocalAdmissionWaiterState::Waiting);
+                if waiter.amount > self.available.get() {
+                    break;
+                }
+                let waiter = waiters.pop_front().expect("front waiter must exist");
+                self.available.set(self.available.get() - waiter.amount);
+                waiter.state.set(LocalAdmissionWaiterState::Granted);
+                self.waiting.set(self.waiting.get() - 1);
+                let waker = waiter.waker.borrow_mut().take();
+                if let Some(waker) = waker {
+                    wakers.push(waker);
+                }
+            }
+        }
+        for waker in wakers {
+            waker.wake();
+        }
+    }
+
+    fn cancel_waiter(&self, waiter: &Rc<LocalAdmissionWaiter>) {
+        match waiter.state.get() {
+            LocalAdmissionWaiterState::Waiting => {
+                waiter.state.set(LocalAdmissionWaiterState::Cancelled);
+                let removed = {
+                    let mut waiters = self.waiters.borrow_mut();
+                    waiters
+                        .iter()
+                        .position(|queued| Rc::ptr_eq(queued, waiter))
+                        .and_then(|position| waiters.remove(position))
+                };
+                if removed.is_some() {
+                    self.waiting.set(self.waiting.get() - 1);
+                    self.grant_waiters();
+                }
+            }
+            LocalAdmissionWaiterState::Granted => {
+                waiter.state.set(LocalAdmissionWaiterState::Cancelled);
+                self.release(waiter.amount);
+            }
+            LocalAdmissionWaiterState::Closed
+            | LocalAdmissionWaiterState::Cancelled
+            | LocalAdmissionWaiterState::Completed => {}
+        }
+    }
+
+    fn close(&self) {
+        if self.closed.replace(true) {
+            return;
+        }
+        let mut wakers = Vec::new();
+        {
+            let mut waiters = self.waiters.borrow_mut();
+            self.waiting.set(0);
+            for waiter in waiters.drain(..) {
+                waiter.state.set(LocalAdmissionWaiterState::Closed);
+                let waker = waiter.waker.borrow_mut().take();
+                if let Some(waker) = waker {
+                    wakers.push(waker);
+                }
+            }
+        }
+        for waker in wakers {
+            waker.wake();
+        }
+    }
+
+    #[cfg(test)]
+    fn is_closed(&self) -> bool {
+        self.closed.get()
+    }
+
+    #[cfg(test)]
+    fn available_permits(&self) -> usize {
+        self.available.get()
+    }
+}
+
+struct LocalAdmissionPermit {
+    resource: Rc<LocalAdmissionResource>,
+    amount: usize,
+}
+
+impl Drop for LocalAdmissionPermit {
+    fn drop(&mut self) {
+        self.resource.release(self.amount);
+    }
+}
+
+struct LocalAdmissionAcquire {
+    resource: Rc<LocalAdmissionResource>,
+    amount: usize,
+    waiter: Option<Rc<LocalAdmissionWaiter>>,
+    completed: bool,
+}
+
+impl Future for LocalAdmissionAcquire {
+    type Output = Result<LocalAdmissionPermit, LocalAdmissionAcquireError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        if this.completed {
+            panic!("Compio local admission future polled after completion");
+        }
+
+        if let Some(waiter) = this.waiter.as_ref() {
+            match waiter.state.get() {
+                LocalAdmissionWaiterState::Waiting => {
+                    let mut waker = waiter.waker.borrow_mut();
+                    if waker
+                        .as_ref()
+                        .is_none_or(|saved| !saved.will_wake(cx.waker()))
+                    {
+                        *waker = Some(cx.waker().clone());
+                    }
+                    return Poll::Pending;
+                }
+                LocalAdmissionWaiterState::Granted => {
+                    waiter.state.set(LocalAdmissionWaiterState::Completed);
+                    let permit = LocalAdmissionPermit {
+                        resource: this.resource.clone(),
+                        amount: this.amount,
+                    };
+                    this.completed = true;
+                    return Poll::Ready(Ok(permit));
+                }
+                LocalAdmissionWaiterState::Closed => {
+                    waiter.state.set(LocalAdmissionWaiterState::Completed);
+                    this.completed = true;
+                    return Poll::Ready(Err(LocalAdmissionAcquireError::Closed));
+                }
+                LocalAdmissionWaiterState::Cancelled | LocalAdmissionWaiterState::Completed => {
+                    unreachable!("owned Compio admission waiter changed state unexpectedly")
+                }
+            }
+        }
+
+        match this.resource.try_acquire(this.amount) {
+            Ok(permit) => {
+                this.completed = true;
+                Poll::Ready(Ok(permit))
+            }
+            Err(LocalAdmissionTryError::Closed) => {
+                this.completed = true;
+                Poll::Ready(Err(LocalAdmissionAcquireError::Closed))
+            }
+            Err(LocalAdmissionTryError::NoPermits) => {
+                let waiter = Rc::new(LocalAdmissionWaiter {
+                    amount: this.amount,
+                    state: Cell::new(LocalAdmissionWaiterState::Waiting),
+                    waker: RefCell::new(Some(cx.waker().clone())),
+                });
+                let mut waiters = this.resource.waiters.borrow_mut();
+                if this.resource.closed.get() {
+                    this.completed = true;
+                    return Poll::Ready(Err(LocalAdmissionAcquireError::Closed));
+                }
+                waiters.push_back(waiter.clone());
+                this.resource.waiting.set(this.resource.waiting.get() + 1);
+                drop(waiters);
+                this.waiter = Some(waiter);
+                Poll::Pending
+            }
+        }
+    }
+}
+
+impl Drop for LocalAdmissionAcquire {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        if let Some(waiter) = self.waiter.take() {
+            self.resource.cancel_waiter(&waiter);
+        }
+    }
+}
+
 struct ReusableReadBuffer {
     bytes: BytesMut,
-    byte: OwnedSemaphorePermit,
+    byte: LocalAdmissionPermit,
     byte_count: usize,
 }
 
@@ -127,7 +410,7 @@ impl CompioReadBufferPool {
             .set(self.profile.allocated_bytes.get() + capacity as u64);
     }
 
-    fn put(&mut self, mut bytes: BytesMut, byte: OwnedSemaphorePermit, byte_count: usize) {
+    fn put(&mut self, mut bytes: BytesMut, byte: LocalAdmissionPermit, byte_count: usize) {
         if byte_count > MAX_REUSABLE_READ_BUFFER_BYTES
             || bytes.capacity() > PROTOCOL_USIZE + MAX_REUSABLE_READ_BUFFER_BYTES
         {
@@ -158,9 +441,12 @@ impl CompioReadBufferPool {
 }
 
 /// Per-shard bounds shared by all Compio connections attached to one ring.
+///
+/// The resources are intentionally `!Send`: all Compio connections for this
+/// admission object execute on one pinned runtime thread.
 pub(super) struct CompioShardReadAdmission {
-    operations: Arc<Semaphore>,
-    bytes: Arc<Semaphore>,
+    operations: Rc<LocalAdmissionResource>,
+    bytes: Rc<LocalAdmissionResource>,
     max_bytes: usize,
     metrics: Option<CompioShardMetrics>,
 }
@@ -172,8 +458,8 @@ impl CompioShardReadAdmission {
         metrics: Option<CompioShardMetrics>,
     ) -> Rc<Self> {
         Rc::new(Self {
-            operations: Arc::new(Semaphore::new(max_operations)),
-            bytes: Arc::new(Semaphore::new(max_bytes)),
+            operations: LocalAdmissionResource::new(max_operations),
+            bytes: LocalAdmissionResource::new(max_bytes),
             max_bytes,
             metrics,
         })
@@ -303,18 +589,18 @@ impl CompioConnectionIo {
             ))));
         }
 
-        let operation = match admission.operations.clone().try_acquire_owned() {
+        let operation = match admission.operations.try_acquire(1) {
             Ok(permit) => permit,
-            Err(TryAcquireError::NoPermits) => {
+            Err(LocalAdmissionTryError::NoPermits) => {
                 let wait = admission
                     .metrics
                     .as_ref()
                     .map(|metrics| metrics.admission_wait(CompioReadResource::Operations));
-                let result = admission.operations.clone().acquire_owned().await;
+                let result = admission.operations.acquire(1).await;
                 drop(wait);
                 result.map_err(|_| CompioReadError::cancelled("Compio read admission closed"))?
             }
-            Err(TryAcquireError::Closed) => {
+            Err(LocalAdmissionTryError::Closed) => {
                 return Err(CompioReadError::cancelled("Compio read admission closed"));
             }
         };
@@ -345,20 +631,20 @@ impl CompioConnectionIo {
                     "Compio read length exceeds admission range",
                 ))
             })?;
-            let byte = match admission.bytes.clone().try_acquire_many_owned(byte_count) {
+            let byte = match admission.bytes.try_acquire(byte_count as usize) {
                 Ok(permit) => permit,
-                Err(TryAcquireError::NoPermits) => {
+                Err(LocalAdmissionTryError::NoPermits) => {
                     let wait = admission
                         .metrics
                         .as_ref()
                         .map(|metrics| metrics.admission_wait(CompioReadResource::Bytes));
-                    let result = admission.bytes.clone().acquire_many_owned(byte_count).await;
+                    let result = admission.bytes.acquire(byte_count as usize).await;
                     drop(wait);
                     result.map_err(|_| {
                         CompioReadError::cancelled("Compio read byte admission closed")
                     })?
                 }
-                Err(TryAcquireError::Closed) => {
+                Err(LocalAdmissionTryError::Closed) => {
                     return Err(CompioReadError::cancelled(
                         "Compio read byte admission closed",
                     ));
@@ -521,13 +807,13 @@ impl AsyncReadAt for CompioLocalFile {
 }
 
 struct MeteredReadPermit {
-    permit: OwnedSemaphorePermit,
+    permit: LocalAdmissionPermit,
     active: Option<GaugeGuard>,
     amount: usize,
 }
 
 impl MeteredReadPermit {
-    fn new(permit: OwnedSemaphorePermit, active: Option<GaugeGuard>, amount: usize) -> Self {
+    fn new(permit: LocalAdmissionPermit, active: Option<GaugeGuard>, amount: usize) -> Self {
         Self {
             permit,
             active,
@@ -535,7 +821,7 @@ impl MeteredReadPermit {
         }
     }
 
-    fn into_reusable(self) -> (OwnedSemaphorePermit, usize) {
+    fn into_reusable(self) -> (LocalAdmissionPermit, usize) {
         let Self {
             permit,
             active,
@@ -766,12 +1052,13 @@ impl std::error::Error for CompioReadError {}
 mod tests {
     use super::{
         CompioConnectionIo, CompioLocalFile, CompioReadBufferPool, CompioShardReadAdmission,
-        CompioShardReadCancellation, MAX_REUSABLE_READ_BUFFER_BYTES, PROTOCOL_USIZE,
+        CompioShardReadCancellation, LocalAdmissionResource, LocalAdmissionTryError,
+        MAX_REUSABLE_READ_BUFFER_BYTES, PROTOCOL_USIZE,
     };
     use bytes::BytesMut;
     use compio::io::AsyncReadAt;
     use std::io::{Read, Seek, SeekFrom, Write};
-    use std::sync::Arc;
+    use std::rc::Rc;
 
     #[test]
     fn admission_closes_waiters_and_preserves_limit() {
@@ -780,6 +1067,185 @@ mod tests {
         admission.close();
         assert!(admission.operations.is_closed());
         assert!(admission.bytes.is_closed());
+    }
+
+    #[test]
+    fn local_admission_enforces_257th_operation_wait() {
+        let runtime = compio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let resource = LocalAdmissionResource::new(256);
+            let held: Vec<_> = (0..256).map(|_| resource.try_acquire(1).unwrap()).collect();
+            let mut next = Box::pin(resource.acquire(1));
+
+            assert!(matches!(
+                futures::poll!(next.as_mut()),
+                std::task::Poll::Pending
+            ));
+            assert_eq!(resource.available_permits(), 0);
+            assert_eq!(resource.waiting.get(), 1);
+
+            drop(held);
+            let permit = match futures::poll!(next.as_mut()) {
+                std::task::Poll::Ready(Ok(permit)) => permit,
+                _ => panic!("257th operation did not receive released capacity"),
+            };
+            drop(permit);
+            assert_eq!(resource.available_permits(), 256);
+            assert_eq!(resource.waiting.get(), 0);
+        });
+    }
+
+    #[test]
+    fn local_admission_preserves_fifo_and_combined_capacity() {
+        let runtime = compio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let resource = LocalAdmissionResource::new(3);
+            let first_held = resource.try_acquire(1).unwrap();
+            let second_held = resource.try_acquire(2).unwrap();
+            let mut large_waiter = Box::pin(resource.acquire(3));
+            let mut small_waiter = Box::pin(resource.acquire(1));
+
+            assert!(matches!(
+                futures::poll!(large_waiter.as_mut()),
+                std::task::Poll::Pending
+            ));
+            assert!(matches!(
+                futures::poll!(small_waiter.as_mut()),
+                std::task::Poll::Pending
+            ));
+            let zero_permit = resource.try_acquire(0).unwrap();
+            drop(zero_permit);
+
+            drop(first_held);
+            assert!(matches!(
+                futures::poll!(large_waiter.as_mut()),
+                std::task::Poll::Pending
+            ));
+            assert!(matches!(
+                futures::poll!(small_waiter.as_mut()),
+                std::task::Poll::Pending
+            ));
+
+            drop(second_held);
+            let large_permit = match futures::poll!(large_waiter.as_mut()) {
+                std::task::Poll::Ready(Ok(permit)) => permit,
+                _ => panic!("first waiter was not granted capacity"),
+            };
+            assert!(matches!(
+                futures::poll!(small_waiter.as_mut()),
+                std::task::Poll::Pending
+            ));
+
+            drop(large_permit);
+            let small_permit = match futures::poll!(small_waiter.as_mut()) {
+                std::task::Poll::Ready(Ok(permit)) => permit,
+                _ => panic!("second waiter was not granted after the first released"),
+            };
+            drop(small_permit);
+            assert_eq!(resource.available_permits(), 3);
+        });
+    }
+
+    #[test]
+    fn cancelled_local_waiters_restore_their_queue_and_capacity() {
+        let runtime = compio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let resource = LocalAdmissionResource::new(1);
+            let held = resource.try_acquire(1).unwrap();
+            let mut cancelled = Box::pin(resource.acquire(1));
+            let mut next = Box::pin(resource.acquire(1));
+
+            assert!(matches!(
+                futures::poll!(cancelled.as_mut()),
+                std::task::Poll::Pending
+            ));
+            assert!(matches!(
+                futures::poll!(next.as_mut()),
+                std::task::Poll::Pending
+            ));
+            drop(cancelled);
+            drop(held);
+
+            let permit = match futures::poll!(next.as_mut()) {
+                std::task::Poll::Ready(Ok(permit)) => permit,
+                _ => panic!("remaining waiter did not receive cancelled capacity"),
+            };
+            drop(permit);
+            assert_eq!(resource.available_permits(), 1);
+
+            let held = resource.try_acquire(1).unwrap();
+            let mut granted_then_cancelled = Box::pin(resource.acquire(1));
+            assert!(matches!(
+                futures::poll!(granted_then_cancelled.as_mut()),
+                std::task::Poll::Pending
+            ));
+            drop(held);
+            assert_eq!(resource.available_permits(), 0);
+            drop(granted_then_cancelled);
+            assert_eq!(resource.available_permits(), 1);
+        });
+    }
+
+    #[test]
+    fn repeated_local_waiter_cancellation_does_not_leak() {
+        let runtime = compio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let resource = LocalAdmissionResource::new(1);
+            let held = resource.try_acquire(1).unwrap();
+
+            for _ in 0..1_000 {
+                let mut waiter = Box::pin(resource.acquire(1));
+                assert!(matches!(
+                    futures::poll!(waiter.as_mut()),
+                    std::task::Poll::Pending
+                ));
+                drop(waiter);
+            }
+
+            assert_eq!(resource.available_permits(), 0);
+            assert_eq!(resource.waiting.get(), 0);
+            assert!(resource.waiters.borrow().is_empty());
+            drop(held);
+            assert_eq!(resource.available_permits(), 1);
+        });
+    }
+
+    #[test]
+    fn closing_local_admission_wakes_and_rejects_waiters() {
+        let runtime = compio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let resource = LocalAdmissionResource::new(1);
+            let held = resource.try_acquire(1).unwrap();
+            let mut first = Box::pin(resource.acquire(1));
+            let mut second = Box::pin(resource.acquire(1));
+
+            assert!(matches!(
+                futures::poll!(first.as_mut()),
+                std::task::Poll::Pending
+            ));
+            assert!(matches!(
+                futures::poll!(second.as_mut()),
+                std::task::Poll::Pending
+            ));
+
+            resource.close();
+            assert!(matches!(
+                futures::poll!(first.as_mut()),
+                std::task::Poll::Ready(Err(_))
+            ));
+            assert!(matches!(
+                futures::poll!(second.as_mut()),
+                std::task::Poll::Ready(Err(_))
+            ));
+            assert!(matches!(
+                resource.try_acquire(1),
+                Err(LocalAdmissionTryError::Closed)
+            ));
+
+            drop(held);
+            assert!(resource.is_closed());
+            assert_eq!(resource.available_permits(), 1);
+        });
     }
 
     #[test]
@@ -936,8 +1402,7 @@ mod tests {
         let admission = CompioShardReadAdmission::new(1, MAX_REUSABLE_READ_BUFFER_BYTES + 1, None);
         let permit = admission
             .bytes
-            .clone()
-            .try_acquire_many_owned((MAX_REUSABLE_READ_BUFFER_BYTES + 1) as u32)
+            .try_acquire(MAX_REUSABLE_READ_BUFFER_BYTES + 1)
             .unwrap();
         let mut pool = CompioReadBufferPool::default();
         pool.put(
@@ -1100,12 +1565,12 @@ mod tests {
     }
 
     #[test]
-    fn read_admission_semaphores_are_shared() {
+    fn read_admission_resources_are_shard_local() {
         let admission = CompioShardReadAdmission::new(1, 4096, None);
-        assert!(Arc::ptr_eq(
+        assert!(Rc::ptr_eq(
             &admission.operations,
             &admission.operations.clone()
         ));
-        assert!(Arc::ptr_eq(&admission.bytes, &admission.bytes.clone()));
+        assert!(Rc::ptr_eq(&admission.bytes, &admission.bytes.clone()));
     }
 }
