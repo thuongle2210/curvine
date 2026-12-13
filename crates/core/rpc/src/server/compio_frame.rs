@@ -132,6 +132,18 @@ impl IoVectoredBuf for CompioWriteBuffer {
     }
 }
 
+impl CompioWriteBuffer {
+    fn into_reusable_buffer(mut self) -> Option<BytesMut> {
+        match std::mem::replace(&mut self.message.data, DataSlice::Empty) {
+            DataSlice::Buffer(buffer) => Some(buffer),
+            data => {
+                self.message.data = data;
+                None
+            }
+        }
+    }
+}
+
 /// Owned ORPC framing for one Compio TCP connection.
 ///
 /// Phase 1 intentionally supports memory-backed responses only. A file-backed
@@ -354,7 +366,7 @@ impl CompioRpcFrame {
         &self,
         writer: &mut W,
         message: Message,
-    ) -> IOResult<()> {
+    ) -> (IOResult<()>, Option<BytesMut>) {
         let mode = if message.data.is_empty() {
             RpcWriteMode::Empty
         } else {
@@ -379,7 +391,7 @@ impl CompioRpcFrame {
                 if let Some(metrics) = &self.metrics {
                     metrics.record_network_error();
                 }
-                return Err(error);
+                return (Err(error), None);
             }
         };
         drop(serialize);
@@ -396,13 +408,13 @@ impl CompioRpcFrame {
             .filter(|_| sampled)
             .map(|metrics| metrics.network_timer(mode));
         #[cfg(not(feature = "compio-profile"))]
-        let BufResult(result, _) = writer.write_vectored_all(buffers).await;
+        let BufResult(result, buffers) = writer.write_vectored_all(buffers).await;
         #[cfg(feature = "compio-profile")]
-        let (result, network_ns) = {
+        let (result, buffers, network_ns) = {
             let started = Instant::now();
-            let BufResult(result, _) =
+            let BufResult(result, buffers) =
                 write_vectored_profiled(writer, buffers, &self.profile).await;
-            (result, started.elapsed().as_nanos() as u64)
+            (result, buffers, started.elapsed().as_nanos() as u64)
         };
         #[cfg(feature = "compio-profile")]
         self.profile.record_network(network_ns);
@@ -415,7 +427,7 @@ impl CompioRpcFrame {
                 metrics.record_network_error();
             }
         }
-        result
+        (result, buffers.into_reusable_buffer())
     }
 
     pub(super) async fn write_read<W: AsyncWrite>(
@@ -423,7 +435,7 @@ impl CompioRpcFrame {
         writer: &mut W,
         message: Message,
         guard: &mut CompioReadGuard,
-    ) -> IOResult<()> {
+    ) -> (IOResult<()>, Option<BytesMut>) {
         if !message.header_bytes().unwrap_or_default().is_empty()
             || !matches!(message.data, DataSlice::Buffer(_))
         {
@@ -450,12 +462,21 @@ impl CompioRpcFrame {
             .saturating_sub(std::mem::size_of::<i32>());
         if declared_size > limit {
             drop(serialize);
-            return Err(IOError::create(format!(
-                "Compio RPC response frame {declared_size} exceeds maximum {limit}"
-            )));
+            return (
+                Err(IOError::create(format!(
+                    "Compio RPC response frame {declared_size} exceeds maximum {limit}"
+                ))),
+                None,
+            );
         }
 
-        let mut frame = guard.take_frame_prefix()?;
+        let mut frame = match guard.take_frame_prefix() {
+            Ok(frame) => frame,
+            Err(error) => {
+                drop(serialize);
+                return (Err(error), None);
+            }
+        };
         frame.clear();
         message.encode_protocol(&mut frame);
         let payload = match message.data {
@@ -464,12 +485,15 @@ impl CompioRpcFrame {
         };
         if let Err(payload) = frame.try_unsplit(payload) {
             drop(serialize);
-            return Err(IOError::create(format!(
-                "Compio read response lost contiguous frame ownership: prefix={} payload={} capacity={}",
-                frame.len(),
-                payload.len(),
-                frame.capacity()
-            )));
+            return (
+                Err(IOError::create(format!(
+                    "Compio read response lost contiguous frame ownership: prefix={} payload={} capacity={}",
+                    frame.len(),
+                    payload.len(),
+                    frame.capacity()
+                ))),
+                None,
+            );
         }
         drop(serialize);
         #[cfg(feature = "compio-profile")]
@@ -482,12 +506,13 @@ impl CompioRpcFrame {
             .filter(|_| sampled)
             .map(|metrics| metrics.network_timer(RpcWriteMode::Memory));
         #[cfg(not(feature = "compio-profile"))]
-        let BufResult(result, _) = writer.write_all(frame).await;
+        let BufResult(result, frame) = writer.write_all(frame).await;
         #[cfg(feature = "compio-profile")]
-        let (result, network_ns) = {
+        let (result, frame, network_ns) = {
             let started = Instant::now();
-            let BufResult(result, _) = write_scalar_profiled(writer, frame, &self.profile).await;
-            (result, started.elapsed().as_nanos() as u64)
+            let BufResult(result, frame) =
+                write_scalar_profiled(writer, frame, &self.profile).await;
+            (result, frame, started.elapsed().as_nanos() as u64)
         };
         #[cfg(feature = "compio-profile")]
         self.profile.record_network(network_ns);
@@ -500,7 +525,7 @@ impl CompioRpcFrame {
                 metrics.record_network_error();
             }
         }
-        result
+        (result, Some(frame))
     }
 
     fn write_buffer(&self, message: Message) -> IOResult<CompioWriteBuffer> {
@@ -697,10 +722,9 @@ mod tests {
             assert_eq!(received.seq_id(), 9);
             assert_eq!(received.header_bytes().unwrap(), b"header");
             assert_eq!(received.data_len(), 1024 * 1024);
-            frame
-                .write(&mut server_tx, received.success())
-                .await
-                .unwrap();
+            let (result, reusable) = frame.write(&mut server_tx, received.success()).await;
+            result.unwrap();
+            assert!(reusable.is_none());
             let response = frame
                 .read(
                     &mut client_rx,
@@ -755,10 +779,11 @@ mod tests {
             let (mut client_rx, _client_tx) = client.into_split();
             let frame = CompioRpcFrame::new(1024).unwrap();
 
-            frame
-                .write_read(&mut server, response, &mut guard)
-                .await
-                .unwrap();
+            let (result, reusable) = frame.write_read(&mut server, response, &mut guard).await;
+            result.unwrap();
+            let reusable = reusable.expect("contiguous read write must return its frame buffer");
+            assert_eq!(reusable.len(), crate::message::PROTOCOL_USIZE + 4);
+            guard.recycle(Some(reusable));
             let received = frame
                 .read(
                     &mut client_rx,
@@ -771,7 +796,6 @@ mod tests {
                 .unwrap();
             assert_eq!(received.req_id(), 42);
             assert_eq!(received.data_bytes().unwrap(), b"efgh");
-            drop(guard);
         });
         std::fs::remove_file(path).unwrap();
     }
@@ -828,6 +852,40 @@ mod tests {
         assert_eq!(segments.len(), 2);
         assert_eq!(segments[1], b"payload");
         assert_eq!(segments[1].as_ptr(), payload_ptr);
+    }
+
+    #[test]
+    fn write_returns_payload_buffer_without_copying() {
+        runtime().block_on(async {
+            let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let address = listener.local_addr().unwrap();
+            let (client, (mut server, _)) =
+                futures::try_join!(TcpStream::connect(address), listener.accept()).unwrap();
+            let (mut client_rx, _client_tx) = client.into_split();
+            let frame = CompioRpcFrame::new(1024).unwrap();
+            let payload = BytesMut::from(&b"payload"[..]);
+            let payload_ptr = payload.as_ptr();
+            let message = Builder::new_rpc(1).data(DataSlice::Buffer(payload)).build();
+
+            let (result, reusable) = frame.write(&mut server, message).await;
+            result.unwrap();
+            let reusable = reusable.expect("memory response must return its owned payload");
+            assert_eq!(reusable.as_ptr(), payload_ptr);
+
+            let response = frame
+                .read(
+                    &mut client_rx,
+                    &CompioReadProgress::new(),
+                    Duration::from_secs(2),
+                    false,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(response.data_bytes().unwrap(), b"payload");
+        });
     }
 
     #[test]
