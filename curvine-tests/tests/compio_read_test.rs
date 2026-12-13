@@ -18,12 +18,14 @@ use bytes::BytesMut;
 use curvine_config::ClusterConf;
 use curvine_core_error::CommonResult;
 use curvine_fs_api::{Path, Reader, Writer};
+use curvine_model::FileAllocOpts;
 use curvine_rpc::NetworkBackend;
 use curvine_runtime::runtime::RpcRuntime;
+use curvine_server::worker::Worker;
 use curvine_tests::Testing;
 
 #[test]
-fn tokio_client_reads_through_compio_worker_with_sync_local_file_io() -> CommonResult<()> {
+fn tokio_client_reads_through_compio_worker_with_same_shard_local_file_io() -> CommonResult<()> {
     let testing = Testing::builder()
         .workers(1)
         .mutate_conf(|conf: &mut ClusterConf| {
@@ -33,6 +35,9 @@ fn tokio_client_reads_through_compio_worker_with_sync_local_file_io() -> CommonR
             conf.worker.compio_command_capacity = 16;
             conf.worker.compio_event_interval = 32;
             conf.worker.compio_max_connections_per_shard = 32;
+            conf.worker.compio_async_read = true;
+            conf.worker.compio_max_read_ops_per_shard = 8;
+            conf.worker.compio_max_read_bytes_per_shard = "64MB".to_string();
             // The Compio response frame only owns memory buffers. Keep this on
             // so the test also verifies that WorkerService disables sendfile
             // for this backend without changing the operator's preference.
@@ -56,7 +61,44 @@ fn tokio_client_reads_through_compio_worker_with_sync_local_file_io() -> CommonR
         writer.write(&expected).await?;
         writer.complete().await?;
 
+        let (first_concurrent, second_concurrent) = futures::join!(
+            async {
+                let mut reader = fs.open(&path).await?;
+                reader.seek(123_451).await?;
+                let mut bytes = vec![0; 8193];
+                reader.read_full(&mut bytes).await?;
+                assert_eq!(bytes, expected[123_451..131_644]);
+                reader.complete().await?;
+                Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+            },
+            async {
+                let mut reader = fs.open(&path).await?;
+                reader.seek(655_337).await?;
+                let mut bytes = vec![0; 9991];
+                reader.read_full(&mut bytes).await?;
+                assert_eq!(bytes, expected[655_337..665_328]);
+                reader.complete().await?;
+                Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+            }
+        );
+        first_concurrent?;
+        second_concurrent?;
+
+        let metrics = Worker::get_metrics()?;
+        let compio_reads_before = metrics.compio_read_count();
+        let compio_sessions_before = metrics.compio_read_session_count();
+        let compio_fallbacks_before = metrics.compio_sync_read_fallback_count();
+
         let mut reader = fs.open(&path).await?;
+        // Exercise explicit offsets and backward seeks through the same session.
+        for (offset, len) in [(700_003, 3211), (17, 4093), (511_711, 9000)] {
+            reader.seek(offset as i64).await?;
+            let mut random = vec![0u8; len];
+            assert_eq!(reader.read_full(&mut random).await?, len);
+            assert_eq!(random, expected[offset..offset + len]);
+        }
+        reader.seek(0).await?;
+
         let mut actual = Vec::with_capacity(expected.len());
         let mut buffer = BytesMut::zeroed(48 * 1024);
         loop {
@@ -68,6 +110,42 @@ fn tokio_client_reads_through_compio_worker_with_sync_local_file_io() -> CommonR
         }
         reader.complete().await?;
         assert_eq!(actual, expected);
+        assert!(
+            metrics.compio_read_session_count() > compio_sessions_before,
+            "test did not establish an eligible Compio read session"
+        );
+        assert!(
+            metrics.compio_read_count() > compio_reads_before,
+            "test completed without the same-shard READ path"
+        );
+        assert_eq!(
+            metrics.compio_sync_read_fallback_count(),
+            compio_fallbacks_before,
+            "eligible local-file session unexpectedly used the synchronous fallback"
+        );
+
+        // Extend only the logical file length. The physical Worker bytes do not
+        // cover the tail, so this must use the established sparse-tail fallback.
+        let async_reads_before_sparse = metrics.compio_read_count();
+        let fallbacks_before_sparse = metrics.compio_sync_read_fallback_count();
+        let sparse_len = expected.len() + 12_345;
+        fs.resize(&path, FileAllocOpts::with_truncate(sparse_len as i64))
+            .await?;
+        let mut sparse_reader = fs.open(&path).await?;
+        sparse_reader.seek(expected.len() as i64).await?;
+        let mut sparse = vec![0xff; sparse_len - expected.len()];
+        assert_eq!(sparse_reader.read_full(&mut sparse).await?, sparse.len());
+        assert!(sparse.iter().all(|byte| *byte == 0));
+        sparse_reader.complete().await?;
+        assert!(
+            metrics.compio_sync_read_fallback_count() > fallbacks_before_sparse,
+            "sparse session was not classified as synchronous fallback"
+        );
+        assert_eq!(
+            metrics.compio_read_count(),
+            async_reads_before_sparse,
+            "sparse fallback submitted a same-shard READ"
+        );
         Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
     })?;
     drop(cluster);

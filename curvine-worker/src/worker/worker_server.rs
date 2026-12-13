@@ -54,6 +54,7 @@ pub struct WorkerService {
     report_blocks: Arc<DashMap<i64, BlockReportInfo>>,
     fault_http: FaultHttpControl,
     read_enable_send_file: bool,
+    compio_async_read: bool,
     /// Compatibility policy applied to client peers on data-plane connections.
     /// Built once from `worker.compatibility` config (diagnose by default) and
     /// shared by every per-connection `WorkerHandler` through an `Arc`, so
@@ -126,6 +127,8 @@ impl WorkerService {
             // the Compio network writer cannot own.
             read_enable_send_file: conf.worker.enable_send_file
                 && conf.worker.network_backend != NetworkBackend::Compio,
+            compio_async_read: conf.worker.compio_async_read
+                && conf.worker.network_backend == NetworkBackend::Compio,
             compatibility_policy: Arc::new(conf.worker.compatibility.to_policy()),
         };
         Ok(ws)
@@ -160,6 +163,7 @@ impl HandlerService for WorkerService {
             replication_handler: WorkerReplicationHandler::new(&self.replication_manager),
             compatibility_policy: self.compatibility_policy.clone(),
             read_enable_send_file: self.read_enable_send_file,
+            compio_async_read: self.compio_async_read,
             client_addr,
         }
     }
@@ -264,7 +268,9 @@ impl Worker {
         let worker_id = service.store.worker_id()?;
 
         CLUSTER_CONF.get_or_init(|| conf.clone());
-        WORKER_METRICS.get_or_try_init(|| WorkerMetrics::new(service.store.clone()))?;
+        WORKER_METRICS.get_or_try_init(|| {
+            WorkerMetrics::new(service.store.clone(), conf.worker.io_stage_metrics_enabled)
+        })?;
         info!("allocator: {}", curvine_alloc::allocator_type_name());
         info!("git version: {}", curvine_sys::version::GIT_VERSION);
         conf.print();

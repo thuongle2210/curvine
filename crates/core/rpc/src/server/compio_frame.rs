@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::message::{Message, PROTOCOL_USIZE};
+use crate::server::rpc_metrics::{RpcConnectionMetrics, RpcStage, RpcWriteMode};
 use bytes::BytesMut;
 use compio::buf::BufResult;
 use compio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -113,16 +114,28 @@ impl CompioReadProgress {
 /// not an allowed fallback.
 pub(super) struct CompioRpcFrame {
     max_frame_size: usize,
+    metrics: Option<RpcConnectionMetrics>,
 }
 
 impl CompioRpcFrame {
+    #[cfg(test)]
     pub(super) fn new(max_frame_size: usize) -> IOResult<Self> {
+        Self::with_metrics(max_frame_size, None)
+    }
+
+    pub(super) fn with_metrics(
+        max_frame_size: usize,
+        metrics: Option<RpcConnectionMetrics>,
+    ) -> IOResult<Self> {
         if max_frame_size < PROTOCOL_USIZE {
             return Err(IOError::create(
                 "Compio RPC maximum frame is smaller than the protocol prefix",
             ));
         }
-        Ok(Self { max_frame_size })
+        Ok(Self {
+            max_frame_size,
+            metrics,
+        })
     }
 
     /// Read one complete frame. `None` means a clean EOF before the next frame;
@@ -134,11 +147,15 @@ impl CompioRpcFrame {
         timeout: Duration,
         close_idle: bool,
     ) -> IOResult<Option<Message>> {
+        let track_receive_start = self.metrics.is_some();
+        let mut receive_started = None;
         progress.next_frame();
         let Some(protocol) = read_exact_tracked(
             reader,
             PROTOCOL_USIZE,
             progress,
+            &mut receive_started,
+            track_receive_start,
             true,
             "Compio read RPC protocol",
             timeout,
@@ -175,6 +192,8 @@ impl CompioRpcFrame {
                     reader,
                     header_size,
                     progress,
+                    &mut receive_started,
+                    track_receive_start,
                     false,
                     "Compio read RPC header",
                     timeout,
@@ -192,6 +211,8 @@ impl CompioRpcFrame {
                     reader,
                     data_size,
                     progress,
+                    &mut receive_started,
+                    track_receive_start,
                     false,
                     "Compio read RPC payload",
                     timeout,
@@ -203,7 +224,14 @@ impl CompioRpcFrame {
         };
 
         progress.handling();
-        Ok(Some(Message::new(decoded, header, data)))
+        let mut message = Message::new(decoded, header, data);
+        message.set_receive_started(receive_started);
+        if let Some(metrics) = &self.metrics {
+            if metrics.mark_sampled(&mut message) {
+                metrics.observe_since(RpcStage::Receive, receive_started);
+            }
+        }
+        Ok(Some(message))
     }
 
     pub(super) async fn write<W: AsyncWrite>(
@@ -211,9 +239,48 @@ impl CompioRpcFrame {
         writer: &mut W,
         message: Message,
     ) -> IOResult<()> {
-        let buffers = self.owned_segments(message)?;
+        let mode = if message.data.is_empty() {
+            RpcWriteMode::Empty
+        } else {
+            RpcWriteMode::Memory
+        };
+        let bytes = message.data_len();
+        let sampled = self
+            .metrics
+            .as_ref()
+            .is_some_and(|metrics| metrics.sample_message(&message));
+        let serialize = self
+            .metrics
+            .as_ref()
+            .filter(|_| sampled)
+            .map(|metrics| metrics.timer(RpcStage::ResponseSerialize));
+        let buffers = match self.owned_segments(message) {
+            Ok(buffers) => buffers,
+            Err(error) => {
+                drop(serialize);
+                if let Some(metrics) = &self.metrics {
+                    metrics.record_network_error();
+                }
+                return Err(error);
+            }
+        };
+        drop(serialize);
+        let network = self
+            .metrics
+            .as_ref()
+            .filter(|_| sampled)
+            .map(|metrics| metrics.network_timer(mode));
         let BufResult(result, _) = writer.write_vectored_all(buffers).await;
-        result.map_err(|error| IOError::with_msg(error, "Compio write RPC frame"))
+        drop(network);
+        let result = result.map_err(|error| IOError::with_msg(error, "Compio write RPC frame"));
+        if let Some(metrics) = &self.metrics {
+            if result.is_ok() {
+                metrics.record_response_bytes(mode, bytes);
+            } else {
+                metrics.record_network_error();
+            }
+        }
+        result
     }
 
     fn owned_segments(&self, message: Message) -> IOResult<Vec<bytes::Bytes>> {
@@ -260,6 +327,8 @@ async fn read_exact_tracked<R: AsyncRead>(
     reader: &mut R,
     len: usize,
     progress: &CompioReadProgress,
+    receive_started: &mut Option<Instant>,
+    track_receive_start: bool,
     clean_empty_eof: bool,
     operation: &'static str,
     timeout: Duration,
@@ -285,6 +354,9 @@ async fn read_exact_tracked<R: AsyncRead>(
             }
             Ok(read) => {
                 debug_assert!(read > 0);
+                if track_receive_start && receive_started.is_none() {
+                    *receive_started = Some(Instant::now());
+                }
                 progress.received(timeout, close_idle);
             }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,

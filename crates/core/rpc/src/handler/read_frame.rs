@@ -20,24 +20,49 @@ use tokio::net::TcpStream;
 
 use crate::handler::FrameBuf;
 use crate::message::Message;
+use crate::server::rpc_metrics::{RpcConnectionMetrics, RpcStage};
 use crate::IOUtils;
 use curvine_io::IOResult;
 
 pub struct ReadFrame {
     io: ReadHalf<TcpStream>,
     buf: FrameBuf,
+    metrics: Option<RpcConnectionMetrics>,
 }
 
 impl ReadFrame {
+    #[cfg(test)]
     pub(crate) fn new(io: ReadHalf<TcpStream>, buf: FrameBuf) -> Self {
-        Self { io, buf }
+        Self::with_metrics(io, buf, None)
+    }
+
+    pub(crate) fn with_metrics(
+        io: ReadHalf<TcpStream>,
+        buf: FrameBuf,
+        metrics: Option<RpcConnectionMetrics>,
+    ) -> Self {
+        Self { io, buf, metrics }
     }
 
     /// Receives the next complete message. Bytes read from the socket are
     /// buffered, so one syscall can satisfy several back-to-back messages
     /// instead of the per-frame `read_exact` calls of the exact-read path.
     pub async fn receive(&mut self) -> IOResult<Message> {
-        IOUtils::receive_buffered(&mut self.io, &mut self.buf).await
+        let mut result =
+            IOUtils::receive_buffered_tracked(&mut self.io, &mut self.buf, self.metrics.is_some())
+                .await;
+        if let Some(metrics) = &self.metrics {
+            match &mut result {
+                Ok(message) if !message.is_empty() => {
+                    if metrics.mark_sampled(message) {
+                        metrics.observe_since(RpcStage::Receive, message.receive_started);
+                    }
+                }
+                Err(_) => metrics.record_error(RpcStage::Receive),
+                _ => {}
+            }
+        }
+        result
     }
 
     pub async fn receive_timeout(&mut self, dur: Duration) -> IOResult<Message> {
@@ -111,6 +136,35 @@ mod tests {
             msg.time.is_some(),
             "ReadFrame::receive must stamp the receipt time for handlers"
         );
+        assert!(
+            msg.receive_started.is_none(),
+            "disabled receive instrumentation must not take a first-byte timestamp"
+        );
+    }
+
+    #[tokio::test]
+    async fn receive_tracking_records_first_byte_without_idle_wait() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).await.unwrap();
+        let (server_stream, _) = listener.accept().await.unwrap();
+
+        let mut frame = BytesMut::new();
+        Builder::new_rpc(1i8).build().encode(&mut frame).unwrap();
+        let (_, mut client_write) = tokio::io::split(client);
+        client_write.write_all(&frame).await.unwrap();
+
+        let (read_half, _) = tokio::io::split(server_stream);
+        let metrics = crate::server::rpc_metrics::RpcConnectionMetrics::new(
+            true,
+            crate::server::NetworkBackend::Tokio,
+        );
+        let mut read_frame = ReadFrame::with_metrics(read_half, FrameBuf::new(0), metrics);
+
+        let msg = read_frame.receive().await.unwrap();
+        let started = msg.receive_started.expect("tracked receive start");
+        let completed = msg.time.expect("receipt timestamp");
+        assert!(started <= completed);
     }
 
     async fn setup_pair() -> (ReadFrame, tokio::io::WriteHalf<TcpStream>) {

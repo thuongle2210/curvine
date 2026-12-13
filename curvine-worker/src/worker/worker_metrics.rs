@@ -15,8 +15,91 @@
 use crate::worker::block::BlockStore;
 use crate::worker::storage::Dataset;
 use curvine_core_error::CommonResult;
-use curvine_metrics::{Counter, CounterVec, Gauge, GaugeVec, HistogramVec, Metrics, Metrics as m};
+use curvine_metrics::{
+    Counter, CounterVec, Gauge, GaugeVec, Histogram, HistogramVec, Metrics, Metrics as m,
+};
 use std::fmt::{Debug, Formatter};
+use std::time::Instant;
+
+const WORKER_STAGE_BUCKETS_US: &[f64] = &[
+    1.0,
+    2.0,
+    5.0,
+    10.0,
+    20.0,
+    50.0,
+    100.0,
+    200.0,
+    500.0,
+    1_000.0,
+    2_000.0,
+    5_000.0,
+    10_000.0,
+    50_000.0,
+    100_000.0,
+    500_000.0,
+    1_000_000.0,
+];
+
+#[derive(Clone, Copy)]
+pub(crate) enum WorkerReadStage {
+    Plan,
+    FileRead,
+    ResponseBuild,
+}
+
+impl WorkerReadStage {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Plan => "read_plan",
+            Self::FileRead => "file_read",
+            Self::ResponseBuild => "response_build",
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct WorkerReadStageMetrics {
+    plan: Histogram,
+    file_read: Histogram,
+    response_build: Histogram,
+    bytes: Counter,
+}
+
+impl WorkerReadStageMetrics {
+    pub(crate) fn timer(&self, stage: WorkerReadStage) -> WorkerReadMetricTimer {
+        WorkerReadMetricTimer::new(match stage {
+            WorkerReadStage::Plan => self.plan.clone(),
+            WorkerReadStage::FileRead => self.file_read.clone(),
+            WorkerReadStage::ResponseBuild => self.response_build.clone(),
+        })
+    }
+
+    pub(crate) fn record_bytes(&self, bytes: usize) {
+        self.bytes.inc_by(bytes as i64);
+    }
+}
+
+pub(crate) struct WorkerReadMetricTimer {
+    start: Instant,
+    histogram: Histogram,
+}
+
+impl WorkerReadMetricTimer {
+    fn new(histogram: Histogram) -> Self {
+        Self {
+            start: Instant::now(),
+            histogram,
+        }
+    }
+}
+
+impl Drop for WorkerReadMetricTimer {
+    fn drop(&mut self) {
+        self.histogram
+            .observe(self.start.elapsed().as_micros() as f64);
+    }
+}
 
 pub struct WorkerMetrics {
     store: BlockStore,
@@ -33,6 +116,15 @@ pub struct WorkerMetrics {
     pub(crate) read_count: Counter,
     pub(crate) read_blocks: CounterVec,
     pub(crate) read_error_count: CounterVec,
+    pub(crate) compio_read_sessions: Counter,
+    pub(crate) compio_sync_read_fallbacks: Counter,
+    pub(crate) compio_read_count: Counter,
+    pub(crate) compio_read_bytes: Counter,
+    pub(crate) compio_read_time_us: Counter,
+    pub(crate) compio_read_error_count: Counter,
+    io_stage_metrics_enabled: bool,
+    read_stage_duration_us: Option<HistogramVec>,
+    read_response_bytes_total: Option<CounterVec>,
     pub(crate) checksum_invalidated_count: Counter,
     pub(crate) truncated_invalidated_count: Counter,
 
@@ -56,7 +148,7 @@ pub struct WorkerMetrics {
 }
 
 impl WorkerMetrics {
-    pub fn new(store: BlockStore) -> CommonResult<Self> {
+    pub fn new(store: BlockStore, io_stage_metrics_enabled: bool) -> CommonResult<Self> {
         let wm = Self {
             store,
 
@@ -96,6 +188,50 @@ impl WorkerMetrics {
                 "Reads that failed with an IO error",
                 &["dir_id"],
             )?,
+            compio_read_sessions: m::new_counter(
+                "compio_read_sessions",
+                "Read sessions eligible for same-shard Compio I/O",
+            )?,
+            compio_sync_read_fallbacks: m::new_counter(
+                "compio_sync_read_fallbacks",
+                "Compio read sessions that retained the synchronous fallback",
+            )?,
+            compio_read_count: m::new_counter(
+                "compio_read_count",
+                "Running reads completed through same-shard Compio I/O",
+            )?,
+            compio_read_bytes: m::new_counter(
+                "compio_read_bytes",
+                "Bytes read through same-shard Compio I/O",
+            )?,
+            compio_read_time_us: m::new_counter(
+                "compio_read_time_us",
+                "Storage completion time for same-shard Compio reads in microseconds",
+            )?,
+            compio_read_error_count: m::new_counter(
+                "compio_read_error_count",
+                "Same-shard Compio file read or completion errors",
+            )?,
+            io_stage_metrics_enabled,
+            read_stage_duration_us: if io_stage_metrics_enabled {
+                Some(m::new_histogram_vec_with_buckets(
+                    "worker_read_stage_duration_us",
+                    "Worker read-path stage duration in microseconds",
+                    &["path", "stage"],
+                    WORKER_STAGE_BUCKETS_US,
+                )?)
+            } else {
+                None
+            },
+            read_response_bytes_total: if io_stage_metrics_enabled {
+                Some(m::new_counter_vec(
+                    "worker_read_response_bytes_total",
+                    "Worker read bytes materialized or handed to the response path",
+                    &["path"],
+                )?)
+            } else {
+                None
+            },
             checksum_invalidated_count: m::new_counter(
                 "checksum_invalidated_count",
                 "Blocks removed after failing checksum verification",
@@ -149,6 +285,47 @@ impl WorkerMetrics {
         };
 
         Ok(wm)
+    }
+
+    pub(crate) fn read_stage_metrics(&self, path: &'static str) -> Option<WorkerReadStageMetrics> {
+        if !self.io_stage_metrics_enabled {
+            return None;
+        }
+        let duration = self.read_stage_duration_us.as_ref()?;
+        let bytes = self.read_response_bytes_total.as_ref()?;
+        Some(WorkerReadStageMetrics {
+            plan: duration.with_label_values(&[path, WorkerReadStage::Plan.as_str()]),
+            file_read: duration.with_label_values(&[path, WorkerReadStage::FileRead.as_str()]),
+            response_build: duration
+                .with_label_values(&[path, WorkerReadStage::ResponseBuild.as_str()]),
+            bytes: bytes.with_label_values(&[path]),
+        })
+    }
+
+    /// Number of completed Running requests that used the same-shard Compio
+    /// data path. Exposed for local qualification and E2E assertions.
+    pub fn compio_read_count(&self) -> i64 {
+        self.compio_read_count.get()
+    }
+
+    pub fn compio_read_session_count(&self) -> i64 {
+        self.compio_read_sessions.get()
+    }
+
+    pub fn compio_sync_read_fallback_count(&self) -> i64 {
+        self.compio_sync_read_fallbacks.get()
+    }
+
+    pub fn compio_read_bytes(&self) -> i64 {
+        self.compio_read_bytes.get()
+    }
+
+    pub fn compio_read_time_us(&self) -> i64 {
+        self.compio_read_time_us.get()
+    }
+
+    pub fn compio_read_error_count(&self) -> i64 {
+        self.compio_read_error_count.get()
     }
 
     pub fn text_output(&self) -> CommonResult<String> {

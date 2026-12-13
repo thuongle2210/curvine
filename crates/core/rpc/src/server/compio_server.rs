@@ -13,10 +13,17 @@
 // limitations under the License.
 
 use super::compio_frame::{CompioReadProgress, CompioRpcFrame, ReceiveTimeoutKind};
+use super::compio_read::{
+    CompioConnectionIo, CompioDispatch, CompioResponse, CompioShardReadAdmission,
+    CompioShardReadCancellation,
+};
 use crate::handler::MessageHandler;
 use crate::message::{Builder, Message, MAX_FRAME_SIZE};
+use crate::server::rpc_metrics::{
+    CompioDispatchRoute, CompioShardMetrics, GaugeGuard, RpcConnectionMetrics, RpcStage,
+};
 use crate::server::ServerConf;
-use compio::driver::ProactorBuilder;
+use compio::driver::{op::OpCodeFlag, ProactorBuilder};
 use compio::runtime::RuntimeBuilder;
 use curvine_core_error::CommonErrorExt;
 use curvine_io::{IOError, IOResult};
@@ -110,6 +117,10 @@ struct ShardConfig {
     max_frame_size: usize,
     close_idle: bool,
     timeout: Duration,
+    async_read: bool,
+    max_read_ops: usize,
+    max_read_bytes: usize,
+    io_stage_metrics_enabled: bool,
 }
 
 struct CompioShard<M> {
@@ -284,6 +295,10 @@ impl<M: MessageHandler> CompioServer<M> {
                     max_frame_size: conf.compio_max_frame_size,
                     close_idle: conf.close_idle,
                     timeout: Duration::from_millis(conf.timeout_ms),
+                    async_read: conf.compio_async_read,
+                    max_read_ops: conf.compio_max_read_ops_per_shard,
+                    max_read_bytes: conf.compio_max_read_bytes_per_shard,
+                    io_stage_metrics_enabled: conf.io_stage_metrics_enabled,
                 },
                 rt.clone(),
             ) {
@@ -457,12 +472,13 @@ fn shard_main<M: MessageHandler>(
         .capacity(config.ring_capacity)
         .coop_taskrun(true)
         .taskrun_flag(true)
-        // Compio may need a driver fallback for an io_uring opcode rejected by
-        // seccomp or an older kernel. Keep one driver-owned fallback worker per
-        // shard so such a request returns an error or completes instead of
-        // panicking the process. Curvine LocalFile work is never submitted to
-        // this pool; it still uses the Tokio spawn_blocking bridge.
+        // Compio may need a driver fallback for an unrelated io_uring opcode
+        // rejected by seccomp or an older kernel. Keep one driver-owned fallback
+        // worker per shard. Eligible same-shard file reads must never use it.
         .thread_pool_limit(1);
+    if config.async_read {
+        proactor.detect_opcode_support(OpCodeFlag::Read);
+    }
     let mut cpus = std::collections::HashSet::new();
     cpus.insert(config.cpu);
     let runtime = match RuntimeBuilder::new()
@@ -481,14 +497,47 @@ fn shard_main<M: MessageHandler>(
             return Ok(());
         }
     };
+    if config.async_read && !runtime.driver_type().is_iouring() {
+        let _ = started.send(Err(IOError::create(
+            "Compio asynchronous read requires the io_uring driver",
+        )));
+        return Ok(());
+    }
+    if config.async_read {
+        log::info!(
+            "Compio shard {} started for asynchronous file reads: driver={:?}, read_ops={}, read_bytes={}",
+            config.shard_id,
+            runtime.driver_type(),
+            config.max_read_ops,
+            config.max_read_bytes
+        );
+    }
     let _ = started.send(Ok(()));
     let registry = Rc::new(ConnectionRegistry::new());
     runtime.block_on(async move {
+        let shard_metrics =
+            CompioShardMetrics::new(config.io_stage_metrics_enabled, config.shard_id);
+        let rpc_metrics = RpcConnectionMetrics::new(
+            config.io_stage_metrics_enabled,
+            crate::server::NetworkBackend::Compio,
+        );
+        let admission = config.async_read.then(|| {
+            CompioShardReadAdmission::new(
+                config.max_read_ops,
+                config.max_read_bytes,
+                shard_metrics.clone(),
+            )
+        });
+        let cancellation = CompioShardReadCancellation::new();
         while let Ok(command) = receiver.recv_async().await {
             match command {
                 ShardCommand::Attach(attachment) => {
                     let registry = registry.clone();
                     let rt = rt.clone();
+                    let admission = admission.clone();
+                    let cancellation = cancellation.clone();
+                    let shard_metrics = shard_metrics.clone();
+                    let rpc_metrics = rpc_metrics.clone();
                     compio::runtime::spawn(async move {
                         let stream = match compio::net::TcpStream::from_std(attachment.stream) {
                             Ok(stream) => stream,
@@ -498,14 +547,18 @@ fn shard_main<M: MessageHandler>(
                             }
                         };
                         let fd = stream.as_raw_fd();
-                        let _guard = registry.register(fd, attachment.permit);
+                        let metrics_guard = shard_metrics
+                            .as_ref()
+                            .map(CompioShardMetrics::connection_guard);
+                        let _guard = registry.register(fd, attachment.permit, metrics_guard);
                         if let Err(error) = connection_loop(
                             stream,
                             Arc::new(attachment.handler),
                             rt,
-                            config.max_frame_size,
-                            config.close_idle,
-                            config.timeout,
+                            CompioConnectionIo::new(admission, cancellation),
+                            config,
+                            rpc_metrics,
+                            shard_metrics,
                         )
                         .await
                         {
@@ -515,6 +568,10 @@ fn shard_main<M: MessageHandler>(
                     .detach();
                 }
                 ShardCommand::Shutdown => {
+                    if let Some(admission) = &admission {
+                        admission.close();
+                    }
+                    cancellation.cancel_all();
                     registry.shutdown_all();
                     // Waking reads and writes with SHUT_RDWR lets detached
                     // connection tasks observe the close and release their
@@ -545,7 +602,12 @@ impl ConnectionRegistry {
         Self::default()
     }
 
-    fn register(self: &Rc<Self>, fd: RawFd, permit: ConnectionPermit) -> ConnectionGuard {
+    fn register(
+        self: &Rc<Self>,
+        fd: RawFd,
+        permit: ConnectionPermit,
+        metrics_guard: Option<GaugeGuard>,
+    ) -> ConnectionGuard {
         let id = self.next_id.get().wrapping_add(1);
         self.next_id.set(id);
         self.connections.borrow_mut().insert(id, fd);
@@ -553,6 +615,7 @@ impl ConnectionRegistry {
             registry: self.clone(),
             id,
             _permit: permit,
+            _metrics_guard: metrics_guard,
         }
     }
 
@@ -577,6 +640,7 @@ struct ConnectionGuard {
     registry: Rc<ConnectionRegistry>,
     id: u64,
     _permit: ConnectionPermit,
+    _metrics_guard: Option<GaugeGuard>,
 }
 
 impl Drop for ConnectionGuard {
@@ -589,9 +653,10 @@ async fn connection_loop<M: MessageHandler>(
     stream: compio::net::TcpStream,
     handler: Arc<M>,
     rt: Arc<Runtime>,
-    max_frame_size: usize,
-    close_idle: bool,
-    timeout: Duration,
+    compio_io: CompioConnectionIo,
+    config: ShardConfig,
+    rpc_metrics: Option<RpcConnectionMetrics>,
+    shard_metrics: Option<CompioShardMetrics>,
 ) -> IOResult<()> {
     use futures::future::{select, Either};
 
@@ -601,12 +666,13 @@ async fn connection_loop<M: MessageHandler>(
         stream,
         handler,
         rt,
-        max_frame_size,
+        &compio_io,
+        config,
         progress.clone(),
-        timeout,
-        close_idle,
+        rpc_metrics,
+        shard_metrics,
     );
-    let watchdog = receive_watchdog(fd, progress, close_idle, timeout);
+    let watchdog = receive_watchdog(fd, progress, config.close_idle, config.timeout);
     futures::pin_mut!(operation);
     futures::pin_mut!(watchdog);
 
@@ -620,7 +686,8 @@ async fn connection_loop<M: MessageHandler>(
             match kind {
                 ReceiveTimeoutKind::Idle => Ok(()),
                 ReceiveTimeoutKind::PartialFrame => Err(IOError::create(format!(
-                    "Compio frame receive timed out after {timeout:?} with a partial frame"
+                    "Compio frame receive timed out after {:?} with a partial frame",
+                    config.timeout
                 ))),
             }
         }
@@ -631,16 +698,17 @@ async fn request_loop<M: MessageHandler>(
     stream: compio::net::TcpStream,
     handler: Arc<M>,
     rt: Arc<Runtime>,
-    max_frame_size: usize,
+    compio_io: &CompioConnectionIo,
+    config: ShardConfig,
     progress: CompioReadProgress,
-    timeout: Duration,
-    close_idle: bool,
+    rpc_metrics: Option<RpcConnectionMetrics>,
+    shard_metrics: Option<CompioShardMetrics>,
 ) -> IOResult<()> {
-    let frame = CompioRpcFrame::new(max_frame_size)?;
+    let frame = CompioRpcFrame::with_metrics(config.max_frame_size, rpc_metrics.clone())?;
     let (mut reader, mut writer) = stream.into_split();
     loop {
         let Some(mut request) = frame
-            .read(&mut reader, &progress, timeout, close_idle)
+            .read(&mut reader, &progress, config.timeout, config.close_idle)
             .await?
         else {
             return Ok(());
@@ -654,10 +722,44 @@ async fn request_loop<M: MessageHandler>(
             continue;
         }
         request.set_time();
-        let response = dispatch(&rt, &handler, request, max_frame_size).await?;
-        if response.not_empty() {
-            frame.write(&mut writer, response).await?;
+        let total = rpc_metrics
+            .as_ref()
+            .filter(|_| request.stage_metrics_sampled())
+            .and_then(|metrics| metrics.timer_since(RpcStage::Total, request.time));
+        let response = dispatch_compio(
+            &rt,
+            &handler,
+            compio_io,
+            request,
+            config.max_frame_size,
+            rpc_metrics.clone(),
+            shard_metrics.clone(),
+        )
+        .await;
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                drop(total);
+                if let Some(metrics) = &rpc_metrics {
+                    metrics.record_request(false);
+                }
+                return Err(error);
+            }
+        };
+        let result = if response.not_empty() {
+            let (message, byte_guard) = response.into_parts();
+            let result = frame.write(&mut writer, message).await;
+            // The guard must remain alive for the complete network write future.
+            drop(byte_guard);
+            result
+        } else {
+            Ok(())
+        };
+        drop(total);
+        if let Some(metrics) = &rpc_metrics {
+            metrics.record_request(result.is_ok());
         }
+        result?;
         // The next frame starts with a fresh idle interval after handler and
         // response work completes, matching the Tokio StreamHandler contract.
     }
@@ -684,24 +786,119 @@ async fn receive_watchdog(
     }
 }
 
+async fn dispatch_compio<M: MessageHandler>(
+    rt: &Arc<Runtime>,
+    handler: &Arc<M>,
+    compio_io: &CompioConnectionIo,
+    request: Message,
+    max_frame_size: usize,
+    rpc_metrics: Option<RpcConnectionMetrics>,
+    shard_metrics: Option<CompioShardMetrics>,
+) -> IOResult<CompioResponse> {
+    let sampled = request.stage_metrics_sampled();
+    let timing_metrics = rpc_metrics.as_ref().filter(|_| sampled).cloned();
+    if let Some(metrics) = &timing_metrics {
+        metrics.observe_since(RpcStage::DispatchWait, request.time);
+    }
+    let protocol = request.protocol;
+    let handler_result = {
+        let _execution = timing_metrics
+            .as_ref()
+            .map(|metrics| metrics.timer(RpcStage::HandlerExecution));
+        handler.compio_handle(request, compio_io).await
+    };
+    let response = match handler_result {
+        Ok(CompioDispatch::Fallback(request)) => {
+            if let Some(metrics) = &shard_metrics {
+                metrics.record_dispatch(CompioDispatchRoute::Fallback);
+            }
+            CompioResponse::from_message(
+                dispatch(rt, handler, request, max_frame_size, timing_metrics.clone()).await?,
+            )
+        }
+        Ok(CompioDispatch::Handled(response)) => {
+            if let Some(metrics) = &shard_metrics {
+                metrics.record_dispatch(CompioDispatchRoute::Handled);
+            }
+            response
+        }
+        Ok(CompioDispatch::Abort(error)) => {
+            if let Some(metrics) = &shard_metrics {
+                metrics.record_dispatch(CompioDispatchRoute::Abort);
+            }
+            return Err(error);
+        }
+        Err(error) => {
+            if let Some(metrics) = &rpc_metrics {
+                metrics.record_error(RpcStage::HandlerExecution);
+            }
+            if let Some(metrics) = &shard_metrics {
+                metrics.record_dispatch(CompioDispatchRoute::Abort);
+            }
+            CompioResponse::from_message(Builder::protocol(protocol).build().error_ext(&error))
+        }
+    };
+
+    let (message, byte_guard) = response.into_parts();
+    let response_limit = max_frame_size.min(MAX_FRAME_SIZE as usize);
+    let declared_size = message
+        .total_len()
+        .saturating_sub(std::mem::size_of::<i32>());
+    let message = if declared_size > response_limit {
+        let error = CommonErrorExt::from(format!(
+            "request({}) response frame is {} bytes, over the {} byte limit",
+            message.req_id(),
+            declared_size,
+            response_limit
+        ));
+        message.error_ext(&error)
+    } else {
+        message
+    };
+    Ok(CompioResponse::from_parts(message, byte_guard))
+}
+
 async fn dispatch<M: MessageHandler>(
     rt: &Arc<Runtime>,
     handler: &Arc<M>,
     request: Message,
     max_frame_size: usize,
+    metrics: Option<RpcConnectionMetrics>,
 ) -> IOResult<Message> {
+    if let Some(metrics) = &metrics {
+        metrics.observe_since(RpcStage::DispatchWait, request.time);
+    }
     let response = if handler.is_sync(&request) {
+        let blocking_wait = metrics
+            .as_ref()
+            .map(|metrics| metrics.timer(RpcStage::BlockingPoolWait));
+        let execution_metrics = metrics.clone();
         let join = if let Some(handler_rt) = handler.get_rt(&request) {
             let handler = handler.clone();
-            handler_rt.spawn_blocking(move || call_sync(handler, request))
+            handler_rt.spawn_blocking(move || {
+                drop(blocking_wait);
+                let _execution = execution_metrics
+                    .as_ref()
+                    .map(|metrics| metrics.timer(RpcStage::HandlerExecution));
+                call_sync(handler, request)
+            })
         } else {
             let handler = handler.clone();
-            rt.spawn_blocking(move || call_sync(handler, request))
+            rt.spawn_blocking(move || {
+                drop(blocking_wait);
+                let _execution = execution_metrics
+                    .as_ref()
+                    .map(|metrics| metrics.timer(RpcStage::HandlerExecution));
+                call_sync(handler, request)
+            })
         };
         join.await?
     } else {
         let handler = handler.clone();
         rt.spawn(async move {
+            let _execution = metrics
+                .as_ref()
+                .map(|metrics| metrics.timer(RpcStage::HandlerExecution));
             let protocol = request.protocol;
             match handler.async_handle(request).await {
                 Ok(response) => response,
@@ -978,6 +1175,9 @@ mod tests {
         let port = NetUtils::hold_available_port();
         let mut conf = server_conf();
         conf.port = port;
+        conf.compio_async_read = true;
+        conf.compio_max_read_ops_per_shard = 8;
+        conf.compio_max_read_bytes_per_shard = 32 * 1024 * 1024;
         let (executed_tx, _executed_rx) = mpsc::channel();
         let server = crate::server::RpcServer::with_rt(
             rt.clone(),

@@ -149,6 +149,14 @@ pub struct RpcMessage {
     pub protocol: Protocol,
     pub header: Option<BytesMut>,
     pub data: DataSlice,
+    /// Deterministic per-request gate for expensive stage histograms/timers.
+    /// Exact counters and gauges remain unsampled. Locally built messages keep
+    /// this false; wire decoders set it from the request ID and sequence ID.
+    pub stage_metrics_sampled: bool,
+    /// First-byte time for the active frame when receive-stage metrics are
+    /// enabled. Otherwise, and for locally built messages, it is `None` so the
+    /// disabled path avoids an additional clock read.
+    pub receive_started: Option<Instant>,
     /// Receipt time, stamped only by the wire-decode paths
     /// (`RpcFrame::receive`, `ReadFrame::receive`) for non-heartbeat messages.
     /// Locally built messages leave it `None`; new read paths must preserve
@@ -163,6 +171,8 @@ impl RpcMessage {
             protocol,
             header,
             data,
+            stage_metrics_sampled: false,
+            receive_started: None,
             time: None,
         }
     }
@@ -442,6 +452,18 @@ impl RpcMessage {
 
     pub fn into_arc(self) -> BoxMessage {
         BoxMessage::arc(self)
+    }
+
+    pub fn set_stage_metrics_sampled(&mut self, sampled: bool) {
+        self.stage_metrics_sampled = sampled;
+    }
+
+    pub fn stage_metrics_sampled(&self) -> bool {
+        self.stage_metrics_sampled
+    }
+
+    pub fn set_receive_started(&mut self, receive_started: Option<Instant>) {
+        self.receive_started = receive_started;
     }
 
     pub fn set_time(&mut self) {

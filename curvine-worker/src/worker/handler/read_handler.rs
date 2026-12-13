@@ -15,6 +15,9 @@
 use crate::worker::block::BlockStore;
 use crate::worker::handler::ReadContext;
 use crate::worker::storage::BlockReadContext;
+#[cfg(all(feature = "compio-net", target_os = "linux"))]
+use crate::worker::storage::PositionalReadPlan;
+use crate::worker::worker_metrics::{WorkerReadStage, WorkerReadStageMetrics};
 use crate::worker::{Worker, WorkerMetrics};
 use curvine_core_error::ErrorExt;
 use curvine_core_error::{err_box, ternary, try_option_mut, CommonResult};
@@ -25,7 +28,16 @@ use curvine_proto::{BlockReadResponse, DataHeaderProto};
 use curvine_rpc::message::{Builder, Message, RequestStatus};
 use curvine_runtime::common::{ByteUnit, TimeSpent};
 use log::{info, warn};
+use std::fs::File;
 use std::mem;
+
+#[cfg(all(feature = "compio-net", target_os = "linux"))]
+pub(crate) struct CompioReadPlan {
+    pub(crate) positional: PositionalReadPlan,
+    pub(crate) file_seed: Option<File>,
+    pub(crate) dir_id: u32,
+    pub(crate) path: String,
+}
 
 pub struct ReadHandler {
     pub(crate) store: BlockStore,
@@ -35,7 +47,13 @@ pub struct ReadHandler {
     pub(crate) last_task: Option<ReadAheadTask>,
     pub(crate) io_slow_us: u64,
     pub(crate) enable_send_file: bool,
+    pub(crate) compio_async_read: bool,
+    pub(crate) compio_file_seed: Option<File>,
+    pub(crate) compio_read_started: bool,
     pub(crate) metrics: &'static WorkerMetrics,
+    compio_stage_metrics: Option<WorkerReadStageMetrics>,
+    tokio_sendfile_stage_metrics: Option<WorkerReadStageMetrics>,
+    tokio_buffered_stage_metrics: Option<WorkerReadStageMetrics>,
 }
 
 impl ReadHandler {
@@ -54,7 +72,11 @@ impl ReadHandler {
             .inc();
     }
 
-    pub fn new(store: BlockStore, read_enable_send_file: bool) -> CommonResult<Self> {
+    pub fn new(
+        store: BlockStore,
+        read_enable_send_file: bool,
+        compio_async_read: bool,
+    ) -> CommonResult<Self> {
         let metrics = Worker::get_metrics()?;
         let conf = Worker::get_conf()?;
         Ok(Self {
@@ -65,7 +87,13 @@ impl ReadHandler {
             last_task: None,
             io_slow_us: conf.worker.io_slow_us(),
             enable_send_file: read_enable_send_file && conf.worker.enable_send_file,
+            compio_async_read,
+            compio_file_seed: None,
+            compio_read_started: false,
             metrics,
+            compio_stage_metrics: metrics.read_stage_metrics("compio_same_shard"),
+            tokio_sendfile_stage_metrics: metrics.read_stage_metrics("tokio_sendfile"),
+            tokio_buffered_stage_metrics: metrics.read_stage_metrics("tokio_buffered"),
         })
     }
 
@@ -173,6 +201,24 @@ impl ReadHandler {
             storage_type: meta.storage_type().into(),
         };
 
+        let compio_file_seed = if self.compio_async_read {
+            match &file {
+                Some(file) if file.supports_positional_read() => file.local_file_seed()?,
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if self.compio_async_read {
+            if compio_file_seed.is_some() {
+                self.metrics.compio_read_sessions.inc();
+            } else if file.is_some() {
+                self.metrics.compio_sync_read_fallbacks.inc();
+            }
+        }
+        self.compio_file_seed = compio_file_seed;
+        self.compio_read_started = false;
+        self.last_task = None;
         let _ = mem::replace(&mut self.file, file);
         let _ = self.context.replace(context);
 
@@ -193,9 +239,138 @@ impl ReadHandler {
         Ok(())
     }
 
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    pub(crate) fn compio_read_eligible(&self, msg: &Message) -> bool {
+        self.compio_async_read
+            && self
+                .context
+                .as_ref()
+                .is_some_and(|context| context.req_id == msg.req_id())
+            && self
+                .file
+                .as_ref()
+                .is_some_and(BlockReadContext::supports_positional_read)
+    }
+
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    pub(crate) fn prepare_compio_read(
+        &mut self,
+        msg: &Message,
+    ) -> FsResult<Option<CompioReadPlan>> {
+        let _plan_timer = self
+            .compio_stage_metrics
+            .as_ref()
+            .filter(|_| msg.stage_metrics_sampled())
+            .map(|metrics| metrics.timer(WorkerReadStage::Plan));
+        if !self.compio_async_read {
+            return Ok(None);
+        }
+        let Some(file) = self.file.as_ref() else {
+            return Ok(None);
+        };
+        let Some(context) = self.context.as_ref() else {
+            return Ok(None);
+        };
+        if !file.supports_positional_read() {
+            return Ok(None);
+        }
+        Self::check_context(context, msg)?;
+
+        let offset = if msg.header_len() > 0 {
+            Some(msg.parse_header::<DataHeaderProto>()?.offset)
+        } else {
+            None
+        };
+        let positional = file.prepare_positional_read(offset, context.chunk_size)?;
+        let file_seed = if self.compio_read_started {
+            None
+        } else {
+            let Some(seed) = self.compio_file_seed.take() else {
+                return err_box!(
+                    "Compio read session for block {} has no local file descriptor",
+                    context.block_id
+                );
+            };
+            Some(seed)
+        };
+
+        self.last_task = file.read_ahead_at(&self.os_cache, &positional, self.last_task.take());
+        self.compio_read_started = true;
+        Ok(Some(CompioReadPlan {
+            positional,
+            file_seed,
+            dir_id: context.dir_id,
+            path: file.path().to_string(),
+        }))
+    }
+
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    pub(crate) fn finish_compio_read(
+        &mut self,
+        msg: &Message,
+        plan: &CompioReadPlan,
+        bytes: bytes::BytesMut,
+        used_us: u64,
+    ) -> FsResult<Message> {
+        let response_timer = self
+            .compio_stage_metrics
+            .as_ref()
+            .filter(|_| msg.stage_metrics_sampled())
+            .map(|metrics| metrics.timer(WorkerReadStage::ResponseBuild));
+        let context = try_option_mut!(self.context);
+        Self::check_context(context, msg)?;
+        let file = try_option_mut!(self.file);
+        file.commit_positional_read(&plan.positional, bytes.len())?;
+
+        if used_us >= self.io_slow_us {
+            warn!(
+                "Slow read data from disk cost: {}us (threshold={}us), path: {} ",
+                used_us, self.io_slow_us, plan.path
+            );
+        }
+        self.metrics.read_bytes.inc_by(bytes.len() as i64);
+        self.metrics.read_time_us.inc_by(used_us as i64);
+        self.metrics.read_count.inc();
+        self.metrics.compio_read_bytes.inc_by(bytes.len() as i64);
+        self.metrics.compio_read_time_us.inc_by(used_us as i64);
+        self.metrics.compio_read_count.inc();
+        if msg.stage_metrics_sampled() {
+            if let Some(metrics) = &self.compio_stage_metrics {
+                metrics.record_bytes(bytes.len());
+            }
+        }
+        let response = msg.success_with_data(None, curvine_io::DataSlice::Buffer(bytes));
+        drop(response_timer);
+
+        Ok(response)
+    }
+
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    pub(crate) fn record_compio_read_error(
+        &self,
+        plan: &CompioReadPlan,
+        error: &impl std::fmt::Display,
+    ) {
+        Self::record_read_error(self.metrics, plan.dir_id, error);
+        self.metrics.compio_read_error_count.inc();
+    }
+
     pub fn read(&mut self, msg: &Message) -> FsResult<Message> {
         let file = try_option_mut!(self.file);
         let context = try_option_mut!(self.context);
+        let enable_send_file = self.enable_send_file && file.supports_send_file();
+        let stage_metrics = if msg.stage_metrics_sampled() {
+            if enable_send_file {
+                self.tokio_sendfile_stage_metrics.clone()
+            } else {
+                self.tokio_buffered_stage_metrics.clone()
+            }
+        } else {
+            None
+        };
+        let plan_timer = stage_metrics
+            .as_ref()
+            .map(|metrics| metrics.timer(WorkerReadStage::Plan));
 
         if msg.header_len() > 0 {
             let header: DataHeaderProto = msg.parse_header()?;
@@ -207,7 +382,10 @@ impl ReadHandler {
             self.last_task = local.read_ahead(&self.os_cache, self.last_task.take());
         }
 
-        let enable_send_file = self.enable_send_file && file.supports_send_file();
+        drop(plan_timer);
+        let file_read_timer = stage_metrics
+            .as_ref()
+            .map(|metrics| metrics.timer(WorkerReadStage::FileRead));
         let region = match file.read_region(enable_send_file, context.chunk_size) {
             Ok(region) => region,
             Err(e) => {
@@ -219,6 +397,10 @@ impl ReadHandler {
             }
         };
 
+        drop(file_read_timer);
+        let response_timer = stage_metrics
+            .as_ref()
+            .map(|metrics| metrics.timer(WorkerReadStage::ResponseBuild));
         let used = spend.used_us();
         if used >= self.io_slow_us {
             warn!(
@@ -231,8 +413,13 @@ impl ReadHandler {
         self.metrics.read_bytes.inc_by(region.len() as i64);
         self.metrics.read_time_us.inc_by(used as i64);
         self.metrics.read_count.inc();
+        if let Some(metrics) = &stage_metrics {
+            metrics.record_bytes(region.len());
+        }
+        let response = msg.success_with_data(None, region);
+        drop(response_timer);
 
-        Ok(msg.success_with_data(None, region))
+        Ok(response)
     }
 
     pub fn complete(&mut self, msg: &Message) -> FsResult<Message> {
@@ -245,6 +432,9 @@ impl ReadHandler {
         };
 
         self.file = None;
+        self.compio_file_seed = None;
+        self.compio_read_started = false;
+        self.last_task = None;
 
         info!("Read block end for req_id {}", msg.req_id());
         Ok(msg.success())

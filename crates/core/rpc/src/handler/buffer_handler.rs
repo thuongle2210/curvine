@@ -12,9 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::handler::stream_handler::dispatch_with_guard;
+use crate::handler::stream_handler::dispatch_with_guard_metrics;
 use crate::handler::{Frame, LimitConf, MessageHandler, ReadFrame, WriteFrame};
 use crate::message::Message;
+use crate::server::rpc_metrics::{RpcConnectionMetrics, RpcStage};
 use crate::ServerConf;
 use curvine_core_error::CommonErrorExt;
 use curvine_io::{IOError, IOResult};
@@ -65,6 +66,7 @@ pub struct BufferHandler<F, M> {
     close_idle: bool,
     timeout: Duration,
     limit: LimitConf,
+    metrics: Option<RpcConnectionMetrics>,
 }
 
 impl<F: Frame, M: MessageHandler> BufferHandler<F, M> {
@@ -83,9 +85,11 @@ impl<F: Frame, M: MessageHandler> BufferHandler<F, M> {
             close_idle: conf.close_idle,
             timeout: Duration::from_millis(conf.timeout_ms),
             limit,
+            metrics: RpcConnectionMetrics::new(conf.io_stage_metrics_enabled, conf.network_backend),
         }
     }
 
+    #[cfg(test)]
     async fn process_request(
         rt: &Arc<Runtime>,
         handler: &Arc<M>,
@@ -93,19 +97,54 @@ impl<F: Frame, M: MessageHandler> BufferHandler<F, M> {
         permit_timeout: Duration,
         request: Message,
     ) -> IOResult<Message> {
+        Self::process_request_with_metrics(rt, handler, global_limit, permit_timeout, request, None)
+            .await
+    }
+
+    async fn process_request_with_metrics(
+        rt: &Arc<Runtime>,
+        handler: &Arc<M>,
+        global_limit: &Arc<Semaphore>,
+        permit_timeout: Duration,
+        request: Message,
+        metrics: Option<RpcConnectionMetrics>,
+    ) -> IOResult<Message> {
+        let timing_metrics = metrics
+            .as_ref()
+            .filter(|_| request.stage_metrics_sampled())
+            .cloned();
+        let total = timing_metrics
+            .as_ref()
+            .and_then(|metrics| metrics.timer_since(RpcStage::Total, request.time));
+        let admission = timing_metrics
+            .as_ref()
+            .map(|metrics| metrics.timer(RpcStage::AdmissionWait));
         let permit = match timeout(permit_timeout, Self::acquire_limit(global_limit)).await {
             Ok(permit) => permit?,
             Err(_) => {
+                drop(admission);
                 // The in-flight slot is what keeps the reactor polling the
                 // socket, so it must not be parked for as long as an unrelated
                 // connection holds the permit. Answer this request instead.
                 let err =
                     CommonErrorExt::from(format!("no global permit within {:?}", permit_timeout));
-                return Ok(request.error_ext(&err));
+                let response = Ok(request.error_ext(&err));
+                drop(total);
+                if let Some(metrics) = &metrics {
+                    metrics.record_request(true);
+                }
+                return response;
             }
         };
+        drop(admission);
 
-        dispatch_with_guard(rt, handler, request, permit).await
+        let result =
+            dispatch_with_guard_metrics(rt, handler, request, permit, timing_metrics).await;
+        drop(total);
+        if let Some(metrics) = &metrics {
+            metrics.record_request(result.is_ok());
+        }
+        result
     }
 
     async fn acquire_limit(global_limit: &Arc<Semaphore>) -> IOResult<OwnedSemaphorePermit> {
@@ -177,6 +216,7 @@ impl<F: Frame, M: MessageHandler> BufferHandler<F, M> {
             close_idle,
             timeout,
             limit,
+            metrics,
         } = self;
 
         let (mut reader, mut writer) = frame.split();
@@ -205,12 +245,13 @@ impl<F: Frame, M: MessageHandler> BufferHandler<F, M> {
                 return Ok(());
             }
 
-            inflight.push(Self::process_request(
+            inflight.push(Self::process_request_with_metrics(
                 &rt,
                 &handler,
                 &global_limit,
                 timeout,
                 request,
+                metrics.clone(),
             ));
         }
     }

@@ -20,7 +20,7 @@ use std::future::Future;
 use std::io;
 use std::io::IoSlice;
 use std::ops::DerefMut;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::timeout;
 
@@ -74,6 +74,8 @@ impl IOUtils {
         io: &mut R,
         buf: &mut FrameBuf,
         partial: &mut bool,
+        receive_started: &mut Option<Instant>,
+        track_receive_start: bool,
     ) -> IOResult<FrameSate> {
         let head_len = message::PROTOCOL_SIZE as usize;
         let mut head = buf.take_exact(head_len);
@@ -84,6 +86,9 @@ impl IOUtils {
                 Ok(0) => return Err(Self::eof_error("frame head", filled)),
                 Ok(n) => {
                     filled += n;
+                    if track_receive_start && receive_started.is_none() {
+                        *receive_started = Some(Instant::now());
+                    }
                     // Even a complete protocol head starts an unfinished
                     // frame until its header/body have been consumed. Keep
                     // this state outside the future so cancellation cannot
@@ -97,17 +102,31 @@ impl IOUtils {
         Ok(FrameSate::Data(protocol, header_size, data_size))
     }
 
+    #[cfg(test)]
     pub(crate) async fn receive_buffered<R: AsyncRead + Unpin>(
         io: &mut R,
         buf: &mut FrameBuf,
     ) -> IOResult<Message> {
+        Self::receive_buffered_tracked(io, buf, false).await
+    }
+
+    pub(crate) async fn receive_buffered_tracked<R: AsyncRead + Unpin>(
+        io: &mut R,
+        buf: &mut FrameBuf,
+        track_receive_start: bool,
+    ) -> IOResult<Message> {
+        let mut receive_started = (track_receive_start && !buf.is_empty()).then(Instant::now);
         loop {
             if buf.len() < message::PROTOCOL_USIZE {
+                let before = buf.len();
                 if !Self::fill(io, buf, message::PROTOCOL_USIZE).await? {
                     if buf.is_empty() {
                         return Ok(Message::empty());
                     }
                     return Err(Self::eof_error("frame head", buf.len()));
+                }
+                if track_receive_start && receive_started.is_none() && buf.len() > before {
+                    receive_started = Some(Instant::now());
                 }
                 continue;
             }
@@ -121,14 +140,19 @@ impl IOUtils {
             let need = message::PROTOCOL_USIZE + header_size + data_size;
 
             while buf.len() < need {
+                let before = buf.len();
                 if !Self::fill(io, buf, need).await? {
                     return Err(Self::eof_error("frame body", buf.len()));
+                }
+                if track_receive_start && receive_started.is_none() && buf.len() > before {
+                    receive_started = Some(Instant::now());
                 }
             }
 
             if protocol.is_heartbeat() {
                 buf.advance(need);
                 buf.maybe_shrink();
+                receive_started = (track_receive_start && !buf.is_empty()).then(Instant::now);
                 continue;
             }
 
@@ -145,6 +169,7 @@ impl IOUtils {
             };
             let mut msg = Message::new(protocol, header, data);
             buf.maybe_shrink();
+            msg.set_receive_started(receive_started);
             msg.set_time();
             return Ok(msg);
         }

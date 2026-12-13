@@ -313,7 +313,25 @@ impl LocalFile {
         os_cache: &CacheManager,
         last_task: Option<ReadAheadTask>,
     ) -> Option<ReadAheadTask> {
-        os_cache.read_ahead(&self.inner, self.pos, self.len, last_task)
+        self.read_ahead_at(os_cache, self.pos, last_task)
+    }
+
+    /// Apply the existing read-ahead policy at an explicit positional offset
+    /// without changing this file's cursor.
+    pub fn read_ahead_at(
+        &self,
+        os_cache: &CacheManager,
+        off: i64,
+        last_task: Option<ReadAheadTask>,
+    ) -> Option<ReadAheadTask> {
+        os_cache.read_ahead(&self.inner, off, self.len, last_task)
+    }
+
+    /// Clone the owned descriptor for transfer to a shard-local async I/O
+    /// wrapper. Positional reads through the clone do not move either file
+    /// description's observable cursor.
+    pub fn clone_file(&self) -> IOResult<fs::File> {
+        Ok(self.inner.try_clone()?)
     }
 
     pub fn read_full(&mut self, off: Option<i64>, len: usize) -> IOResult<BytesMut> {
