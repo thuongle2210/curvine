@@ -208,29 +208,9 @@ impl MessageHandler for WorkerHandler {
                     return Err(FsError::from(error));
                 }
             };
-            match read {
-                CompioReadResult::Buffered(read) => {
-                    let (bytes, guard, used_us) = read.into_parts();
-                    let response = {
-                        let mut handler = self.handler.lock();
-                        let h = self.get_handler(&msg, &mut handler)?;
-                        let BlockHandler::Reader(reader) = h else {
-                            return err_box!(
-                                "Compio read completion selected a non-reader handler"
-                            );
-                        };
-                        match reader.finish_compio_read(&msg, &plan, bytes, used_us) {
-                            Ok(response) => response,
-                            Err(error) => {
-                                reader.record_compio_read_error(&plan, &error);
-                                return Err(error);
-                            }
-                        }
-                    };
-                    Ok(CompioDispatch::Handled(CompioResponse::with_read_guard(
-                        response, guard,
-                    )))
-                }
+            let (read, splice_fallback) = match read {
+                CompioReadResult::Buffered(read) => (read, false),
+                CompioReadResult::BufferedFallback(read) => (read, true),
                 CompioReadResult::Splice(read) => {
                     let (payload, used_us) = read.into_parts();
                     let response = {
@@ -250,11 +230,32 @@ impl MessageHandler for WorkerHandler {
                             }
                         }
                     };
-                    Ok(CompioDispatch::Handled(
+                    return Ok(CompioDispatch::Handled(
                         CompioResponse::with_splice_payload(response, payload),
-                    ))
+                    ));
                 }
-            }
+            };
+            let (bytes, guard, used_us) = read.into_parts();
+            let response = {
+                let mut handler = self.handler.lock();
+                let h = self.get_handler(&msg, &mut handler)?;
+                let BlockHandler::Reader(reader) = h else {
+                    return err_box!("Compio read completion selected a non-reader handler");
+                };
+                if splice_fallback {
+                    reader.record_compio_splice_read_fallback();
+                }
+                match reader.finish_compio_read(&msg, &plan, bytes, used_us) {
+                    Ok(response) => response,
+                    Err(error) => {
+                        reader.record_compio_read_error(&plan, &error);
+                        return Err(error);
+                    }
+                }
+            };
+            Ok(CompioDispatch::Handled(CompioResponse::with_read_guard(
+                response, guard,
+            )))
         }
     }
 }

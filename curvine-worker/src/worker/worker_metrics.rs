@@ -122,6 +122,7 @@ pub struct WorkerMetrics {
     pub(crate) read_error_count: CounterVec,
     pub(crate) compio_read_sessions: Counter,
     pub(crate) compio_sync_read_fallbacks: Counter,
+    pub(crate) compio_splice_read_fallbacks: Counter,
     pub(crate) compio_read_count: Counter,
     pub(crate) compio_read_bytes: Counter,
     pub(crate) compio_read_time_us: Counter,
@@ -244,6 +245,10 @@ impl WorkerMetrics {
             compio_sync_read_fallbacks: m::new_counter(
                 "compio_sync_read_fallbacks",
                 "Compio read sessions that retained the synchronous fallback",
+            )?,
+            compio_splice_read_fallbacks: m::new_counter(
+                "compio_splice_read_fallbacks",
+                "Eligible Compio splice reads that retained the buffered same-shard path",
             )?,
             compio_read_count,
             compio_read_bytes,
@@ -381,6 +386,10 @@ impl WorkerMetrics {
 
     pub fn compio_sync_read_fallback_count(&self) -> i64 {
         self.compio_sync_read_fallbacks.get()
+    }
+
+    pub fn compio_splice_read_fallback_count(&self) -> i64 {
+        self.compio_splice_read_fallbacks.get()
     }
 
     pub fn compio_read_bytes(&self) -> i64 {

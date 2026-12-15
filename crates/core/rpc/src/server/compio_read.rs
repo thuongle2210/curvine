@@ -728,19 +728,25 @@ impl CompioConnectionIo {
         sample_metrics: bool,
     ) -> Result<CompioReadResult, CompioReadError> {
         let mut seed = seed;
+        let mut splice_fallback = false;
         if self.splice_pool.is_some() {
             match self
                 .try_splice_local_file(&mut seed, offset, len, sample_metrics)
                 .await
             {
                 Ok(read) => return Ok(CompioReadResult::Splice(read)),
-                Err(error) if error.is_fallback() => {}
+                Err(error) if error.is_fallback() => splice_fallback = true,
                 Err(error) => return Err(error),
             }
         }
-        self.read_local_file(seed, offset, len, sample_metrics)
-            .await
-            .map(CompioReadResult::Buffered)
+        let read = self
+            .read_local_file(seed, offset, len, sample_metrics)
+            .await?;
+        Ok(if splice_fallback {
+            CompioReadResult::BufferedFallback(read)
+        } else {
+            CompioReadResult::Buffered(read)
+        })
     }
 
     /// Read an exact positional range on this shard's io_uring instance.
@@ -1313,6 +1319,7 @@ impl CompioSpliceBytes {
 
 pub enum CompioReadResult {
     Buffered(CompioReadBytes),
+    BufferedFallback(CompioReadBytes),
     Splice(CompioSpliceBytes),
 }
 
@@ -1558,9 +1565,10 @@ impl std::error::Error for CompioReadError {}
 #[cfg(test)]
 mod tests {
     use super::{
-        CompioConnectionIo, CompioLocalFile, CompioReadBufferPool, CompioShardReadAdmission,
-        CompioShardReadCancellation, CompioSplicePool, LocalAdmissionResource,
-        LocalAdmissionTryError, MAX_REUSABLE_READ_BUFFER_BYTES, PROTOCOL_USIZE,
+        CompioConnectionIo, CompioLocalFile, CompioReadBufferPool, CompioReadResult,
+        CompioShardReadAdmission, CompioShardReadCancellation, CompioSplicePool,
+        LocalAdmissionResource, LocalAdmissionTryError, MAX_REUSABLE_READ_BUFFER_BYTES,
+        PROTOCOL_USIZE,
     };
     use bytes::BytesMut;
     use compio::io::AsyncReadAt;
@@ -1866,6 +1874,39 @@ mod tests {
             };
             assert!(error.is_fallback());
             assert!(seed.is_some());
+        });
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn oversized_splice_selection_returns_exact_buffered_fallback() {
+        let path = curvine_runtime::common::Utils::test_file();
+        if let Some(parent) = std::path::Path::new(&path).parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let expected = (0..256 * 1024)
+            .map(|index| ((index * 13 + 3) & 0xff) as u8)
+            .collect::<Vec<_>>();
+        std::fs::write(&path, &expected).unwrap();
+        let seed = std::fs::File::open(&path).unwrap();
+
+        let runtime = compio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async move {
+            let io = CompioConnectionIo::with_splice_pool(
+                Some(CompioShardReadAdmission::new(1, 256 * 1024, None)),
+                CompioShardReadCancellation::new(),
+                Some(CompioSplicePool::new(1)),
+            );
+            let selected = io
+                .read_local_file_selected(Some(seed), 0, expected.len(), false)
+                .await
+                .unwrap();
+            let CompioReadResult::BufferedFallback(read) = selected else {
+                panic!("oversized read did not use the buffered fallback")
+            };
+            let (actual, guard, _) = read.into_parts();
+            assert_eq!(actual.as_ref(), expected);
+            drop(guard);
         });
         std::fs::remove_file(path).unwrap();
     }

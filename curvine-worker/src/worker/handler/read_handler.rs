@@ -364,6 +364,11 @@ impl ReadHandler {
     }
 
     #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    pub(crate) fn record_compio_splice_read_fallback(&self) {
+        self.metrics.compio_splice_read_fallbacks.inc();
+    }
+
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
     pub(crate) fn record_compio_read_error(
         &self,
         plan: &CompioReadPlan,

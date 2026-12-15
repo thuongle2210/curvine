@@ -51,6 +51,16 @@ name = "compio_read_test"
 path = "tests/compio_read_test.rs"
 required-features = ["compio-net"]
 
+[[test]]
+name = "compio_splice_read_test"
+path = "tests/compio_splice_read_test.rs"
+required-features = ["compio-net"]
+
+[[test]]
+name = "compio_splice_fallback_test"
+path = "tests/compio_splice_fallback_test.rs"
+required-features = ["compio-net"]
+
 [dependencies]
 curvine-fault = { workspace = true }
 curvine-core-error = { workspace = true }

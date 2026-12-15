@@ -905,6 +905,54 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_splice_does_not_complete_or_release_partial_payload() {
+        let path = curvine_runtime::common::Utils::test_file();
+        if let Some(parent) = std::path::Path::new(&path).parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&path, vec![0x5a; 16 * 1024]).unwrap();
+        let seed = std::fs::File::open(&path).unwrap();
+
+        runtime().block_on(async move {
+            let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let address = listener.local_addr().unwrap();
+            let (_client, (server, _)) =
+                futures::try_join!(TcpStream::connect(address), listener.accept()).unwrap();
+            let (_server_rx, mut server_tx) = server.into_split();
+
+            let admission = CompioShardReadAdmission::new(1, 16 * 1024, None);
+            let io = CompioConnectionIo::with_splice_pool(
+                Some(admission.clone()),
+                CompioShardReadCancellation::new(),
+                Some(CompioSplicePool::new(1)),
+            );
+            let selected = io
+                .read_local_file_selected(Some(seed), 0, 16 * 1024, false)
+                .await
+                .unwrap();
+            let CompioReadResult::Splice(read) = selected else {
+                panic!("eligible read did not select splice")
+            };
+            let (mut payload, _) = read.into_parts();
+            payload.cancellation_token().cancel();
+
+            let request = Builder::new_rpc(7).req_id(84).seq_id(2).build();
+            let frame = CompioRpcFrame::new(64 * 1024).unwrap();
+            assert!(frame
+                .write_splice(&mut server_tx, request.success(), &mut payload)
+                .await
+                .is_err());
+            assert_eq!(payload.remaining(), 16 * 1024);
+            drop(payload);
+            assert_eq!(admission.available_operations(), 1);
+            assert_eq!(admission.available_bytes(), 16 * 1024);
+        });
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn fragmented_large_frame_round_trips() {
         runtime().block_on(async {
             let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
