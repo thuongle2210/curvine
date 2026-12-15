@@ -24,9 +24,13 @@ use curvine_io::{IOError, IOResult};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::fmt::{Display, Formatter};
+use std::fs::File;
 use std::future::Future;
 use std::io;
 use std::mem::MaybeUninit;
+use std::os::fd::FromRawFd;
+#[cfg(test)]
+use std::os::unix::io::AsRawFd;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
@@ -37,6 +41,113 @@ use std::time::Instant;
 // protocol prefix per connection. Retained byte permits remain charged so the
 // memory stays inside the configured shard admission budget.
 const MAX_REUSABLE_READ_BUFFER_BYTES: usize = 128 * 1024;
+
+struct CompioSplicePipe {
+    read: AsyncFd<File>,
+    write: AsyncFd<File>,
+    capacity: usize,
+}
+
+impl CompioSplicePipe {
+    fn new() -> IOResult<Self> {
+        let mut fds = [-1; 2];
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+            return Err(IOError::with_msg(
+                io::Error::last_os_error(),
+                "create Compio splice pipe",
+            ));
+        }
+        // SAFETY: pipe2 returned two newly owned descriptors on success. The
+        // Files below are the sole owners and close them on every later error.
+        let read_file = unsafe { File::from_raw_fd(fds[0]) };
+        let write_file = unsafe { File::from_raw_fd(fds[1]) };
+        let capacity = unsafe { libc::fcntl(fds[1], libc::F_GETPIPE_SZ) };
+        if capacity < 0 {
+            return Err(IOError::with_msg(
+                io::Error::last_os_error(),
+                "read Compio splice pipe capacity",
+            ));
+        }
+        Ok(Self {
+            read: AsyncFd::new(read_file)
+                .map_err(|error| IOError::with_msg(error, "attach Compio splice pipe reader"))?,
+            write: AsyncFd::new(write_file)
+                .map_err(|error| IOError::with_msg(error, "attach Compio splice pipe writer"))?,
+            capacity: capacity as usize,
+        })
+    }
+
+    #[cfg(test)]
+    fn identity(&self) -> (std::os::fd::RawFd, std::os::fd::RawFd) {
+        (self.read.as_raw_fd(), self.write.as_raw_fd())
+    }
+}
+
+/// Bounded, shard-local splice-pipe resources shared by all Compio connections
+/// on one proactor thread. The resource is deliberately `!Send`.
+pub(super) struct CompioSplicePool {
+    slots: Rc<LocalAdmissionResource>,
+    available: RefCell<VecDeque<CompioSplicePipe>>,
+}
+
+impl CompioSplicePool {
+    pub(super) fn new(max_slots: usize) -> Rc<Self> {
+        Rc::new(Self {
+            slots: LocalAdmissionResource::new(max_slots),
+            available: RefCell::new(VecDeque::new()),
+        })
+    }
+
+    pub(super) fn close(&self) {
+        self.slots.close();
+    }
+
+    async fn acquire(self: &Rc<Self>) -> Result<CompioSpliceLease, CompioReadError> {
+        let permit = match self.slots.try_acquire(1) {
+            Ok(permit) => permit,
+            Err(LocalAdmissionTryError::NoPermits) => self
+                .slots
+                .acquire(1)
+                .await
+                .map_err(|_| CompioReadError::cancelled("Compio splice pool closed"))?,
+            Err(LocalAdmissionTryError::Closed) => {
+                return Err(CompioReadError::cancelled("Compio splice pool closed"));
+            }
+        };
+        let pipe = match self.available.borrow_mut().pop_front() {
+            Some(pipe) => pipe,
+            None => CompioSplicePipe::new().map_err(CompioReadError::ordinary)?,
+        };
+        Ok(CompioSpliceLease {
+            pool: self.clone(),
+            pipe: Some(pipe),
+            _permit: permit,
+        })
+    }
+}
+
+struct CompioSpliceLease {
+    pool: Rc<CompioSplicePool>,
+    pipe: Option<CompioSplicePipe>,
+    _permit: LocalAdmissionPermit,
+}
+
+impl CompioSpliceLease {
+    fn pipe(&self) -> &CompioSplicePipe {
+        self.pipe.as_ref().expect("Compio splice pipe must exist")
+    }
+}
+
+impl Drop for CompioSpliceLease {
+    fn drop(&mut self) {
+        let Some(pipe) = self.pipe.take() else {
+            return;
+        };
+        if !self.pool.slots.closed.get() {
+            self.pool.available.borrow_mut().push_back(pipe);
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum LocalAdmissionTryError {
@@ -542,6 +653,7 @@ pub struct CompioConnectionIo {
     read_buffers: Rc<RefCell<CompioReadBufferPool>>,
     admission: Option<Rc<CompioShardReadAdmission>>,
     cancellation: Rc<CompioShardReadCancellation>,
+    splice_pool: Option<Rc<CompioSplicePool>>,
 }
 
 impl CompioConnectionIo {
@@ -549,11 +661,20 @@ impl CompioConnectionIo {
         admission: Option<Rc<CompioShardReadAdmission>>,
         cancellation: Rc<CompioShardReadCancellation>,
     ) -> Self {
+        Self::with_splice_pool(admission, cancellation, None)
+    }
+
+    pub(super) fn with_splice_pool(
+        admission: Option<Rc<CompioShardReadAdmission>>,
+        cancellation: Rc<CompioShardReadCancellation>,
+        splice_pool: Option<Rc<CompioSplicePool>>,
+    ) -> Self {
         Self {
             file: RefCell::new(None),
             read_buffers: Rc::new(RefCell::new(CompioReadBufferPool::default())),
             admission,
             cancellation,
+            splice_pool,
         }
     }
 
@@ -1052,13 +1173,44 @@ impl std::error::Error for CompioReadError {}
 mod tests {
     use super::{
         CompioConnectionIo, CompioLocalFile, CompioReadBufferPool, CompioShardReadAdmission,
-        CompioShardReadCancellation, LocalAdmissionResource, LocalAdmissionTryError,
-        MAX_REUSABLE_READ_BUFFER_BYTES, PROTOCOL_USIZE,
+        CompioShardReadCancellation, CompioSplicePool, LocalAdmissionResource,
+        LocalAdmissionTryError, MAX_REUSABLE_READ_BUFFER_BYTES, PROTOCOL_USIZE,
     };
     use bytes::BytesMut;
     use compio::io::AsyncReadAt;
     use std::io::{Read, Seek, SeekFrom, Write};
     use std::rc::Rc;
+
+    #[test]
+    fn splice_pool_is_bounded_and_reuses_exclusive_pipe_slots() {
+        let runtime = compio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let pool = CompioSplicePool::new(1);
+            let first = pool.acquire().await.unwrap();
+            let first_fd = first.pipe().identity();
+            assert!(first.pipe().capacity > 0);
+
+            let mut next = Box::pin(pool.acquire());
+            assert!(matches!(
+                futures::poll!(next.as_mut()),
+                std::task::Poll::Pending
+            ));
+            drop(first);
+
+            let reused = next.await.unwrap();
+            assert_eq!(reused.pipe().identity(), first_fd);
+            drop(reused);
+
+            pool.close();
+            assert!(pool.acquire().await.is_err());
+        });
+    }
+
+    #[test]
+    fn disabled_connection_has_no_splice_pool() {
+        let io = CompioConnectionIo::new(None, CompioShardReadCancellation::new());
+        assert!(io.splice_pool.is_none());
+    }
 
     #[test]
     fn admission_closes_waiters_and_preserves_limit() {

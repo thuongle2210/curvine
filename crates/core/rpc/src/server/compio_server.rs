@@ -15,7 +15,7 @@
 use super::compio_frame::{CompioReadProgress, CompioRpcFrame, ReceiveTimeoutKind};
 use super::compio_read::{
     CompioConnectionIo, CompioDispatch, CompioResponse, CompioShardReadAdmission,
-    CompioShardReadCancellation,
+    CompioShardReadCancellation, CompioSplicePool,
 };
 use crate::handler::MessageHandler;
 use crate::message::{Builder, Message, MAX_FRAME_SIZE};
@@ -118,6 +118,7 @@ struct ShardConfig {
     close_idle: bool,
     timeout: Duration,
     async_read: bool,
+    splice_read: bool,
     max_read_ops: usize,
     max_read_bytes: usize,
     io_stage_metrics_enabled: bool,
@@ -296,6 +297,7 @@ impl<M: MessageHandler> CompioServer<M> {
                     close_idle: conf.close_idle,
                     timeout: Duration::from_millis(conf.timeout_ms),
                     async_read: conf.compio_async_read,
+                    splice_read: conf.compio_splice_read,
                     max_read_ops: conf.compio_max_read_ops_per_shard,
                     max_read_bytes: conf.compio_max_read_bytes_per_shard,
                     io_stage_metrics_enabled: conf.io_stage_metrics_enabled,
@@ -479,6 +481,9 @@ fn shard_main<M: MessageHandler>(
     if config.async_read {
         proactor.detect_opcode_support(OpCodeFlag::Read);
     }
+    if config.splice_read {
+        proactor.detect_opcode_support(OpCodeFlag::Splice);
+    }
     let mut cpus = std::collections::HashSet::new();
     cpus.insert(config.cpu);
     let runtime = match RuntimeBuilder::new()
@@ -497,19 +502,20 @@ fn shard_main<M: MessageHandler>(
             return Ok(());
         }
     };
-    if config.async_read && !runtime.driver_type().is_iouring() {
+    if (config.async_read || config.splice_read) && !runtime.driver_type().is_iouring() {
         let _ = started.send(Err(IOError::create(
-            "Compio asynchronous read requires the io_uring driver",
+            "Compio asynchronous read and splice require the io_uring driver",
         )));
         return Ok(());
     }
     if config.async_read {
         log::info!(
-            "Compio shard {} started for asynchronous file reads: driver={:?}, read_ops={}, read_bytes={}",
+            "Compio shard {} started for asynchronous file reads: driver={:?}, read_ops={}, read_bytes={}, splice_read={}",
             config.shard_id,
             runtime.driver_type(),
             config.max_read_ops,
-            config.max_read_bytes
+            config.max_read_bytes,
+            config.splice_read
         );
     }
     let _ = started.send(Ok(()));
@@ -529,6 +535,9 @@ fn shard_main<M: MessageHandler>(
             )
         });
         let cancellation = CompioShardReadCancellation::new();
+        let splice_pool = config
+            .splice_read
+            .then(|| CompioSplicePool::new(config.max_read_ops));
         while let Ok(command) = receiver.recv_async().await {
             match command {
                 ShardCommand::Attach(attachment) => {
@@ -536,6 +545,7 @@ fn shard_main<M: MessageHandler>(
                     let rt = rt.clone();
                     let admission = admission.clone();
                     let cancellation = cancellation.clone();
+                    let splice_pool = splice_pool.clone();
                     let shard_metrics = shard_metrics.clone();
                     let rpc_metrics = rpc_metrics.clone();
                     compio::runtime::spawn(async move {
@@ -555,7 +565,11 @@ fn shard_main<M: MessageHandler>(
                             stream,
                             Arc::new(attachment.handler),
                             rt,
-                            CompioConnectionIo::new(admission, cancellation),
+                            CompioConnectionIo::with_splice_pool(
+                                admission,
+                                cancellation,
+                                splice_pool,
+                            ),
                             config,
                             rpc_metrics,
                             shard_metrics,
@@ -572,6 +586,9 @@ fn shard_main<M: MessageHandler>(
                         admission.close();
                     }
                     cancellation.cancel_all();
+                    if let Some(pool) = &splice_pool {
+                        pool.close();
+                    }
                     registry.shutdown_all();
                     // Waking reads and writes with SHUT_RDWR lets detached
                     // connection tasks observe the close and release their
