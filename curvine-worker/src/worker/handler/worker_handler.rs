@@ -27,7 +27,7 @@ use curvine_proto::*;
 use curvine_rpc::handler::MessageHandler;
 use curvine_rpc::message::{Builder, Message, RequestStatus, ResponseStatus};
 #[cfg(all(feature = "compio-net", target_os = "linux"))]
-use curvine_rpc::server::{CompioConnectionIo, CompioDispatch, CompioResponse};
+use curvine_rpc::server::{CompioConnectionIo, CompioDispatch, CompioReadResult, CompioResponse};
 use curvine_runtime::common::SerdeUtils;
 use curvine_runtime::runtime::Runtime;
 use curvine_runtime::sync::FastMutex;
@@ -185,7 +185,7 @@ impl MessageHandler for WorkerHandler {
             };
 
             let read = io
-                .read_local_file(
+                .read_local_file_selected(
                     plan.file_seed.take(),
                     plan.positional.device_offset(),
                     plan.positional.read_len(),
@@ -208,24 +208,53 @@ impl MessageHandler for WorkerHandler {
                     return Err(FsError::from(error));
                 }
             };
-            let (bytes, guard, used_us) = read.into_parts();
-            let response = {
-                let mut handler = self.handler.lock();
-                let h = self.get_handler(&msg, &mut handler)?;
-                let BlockHandler::Reader(reader) = h else {
-                    return err_box!("Compio read completion selected a non-reader handler");
-                };
-                match reader.finish_compio_read(&msg, &plan, bytes, used_us) {
-                    Ok(response) => response,
-                    Err(error) => {
-                        reader.record_compio_read_error(&plan, &error);
-                        return Err(error);
-                    }
+            match read {
+                CompioReadResult::Buffered(read) => {
+                    let (bytes, guard, used_us) = read.into_parts();
+                    let response = {
+                        let mut handler = self.handler.lock();
+                        let h = self.get_handler(&msg, &mut handler)?;
+                        let BlockHandler::Reader(reader) = h else {
+                            return err_box!(
+                                "Compio read completion selected a non-reader handler"
+                            );
+                        };
+                        match reader.finish_compio_read(&msg, &plan, bytes, used_us) {
+                            Ok(response) => response,
+                            Err(error) => {
+                                reader.record_compio_read_error(&plan, &error);
+                                return Err(error);
+                            }
+                        }
+                    };
+                    Ok(CompioDispatch::Handled(CompioResponse::with_read_guard(
+                        response, guard,
+                    )))
                 }
-            };
-            Ok(CompioDispatch::Handled(CompioResponse::with_read_guard(
-                response, guard,
-            )))
+                CompioReadResult::Splice(read) => {
+                    let (payload, used_us) = read.into_parts();
+                    let response = {
+                        let mut handler = self.handler.lock();
+                        let h = self.get_handler(&msg, &mut handler)?;
+                        let BlockHandler::Reader(reader) = h else {
+                            return err_box!(
+                                "Compio splice completion selected a non-reader handler"
+                            );
+                        };
+                        match reader.finish_compio_splice_read(&msg, &plan, payload.len(), used_us)
+                        {
+                            Ok(response) => response,
+                            Err(error) => {
+                                reader.record_compio_read_error(&plan, &error);
+                                return Err(error);
+                            }
+                        }
+                    };
+                    Ok(CompioDispatch::Handled(
+                        CompioResponse::with_splice_payload(response, payload),
+                    ))
+                }
+            }
         }
     }
 }

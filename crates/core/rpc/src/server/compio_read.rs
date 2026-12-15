@@ -606,6 +606,16 @@ impl CompioShardReadAdmission {
     fn read_limit(&self) -> usize {
         self.max_bytes
     }
+
+    #[cfg(test)]
+    pub(super) fn available_operations(&self) -> usize {
+        self.operations.available_permits()
+    }
+
+    #[cfg(test)]
+    pub(super) fn available_bytes(&self) -> usize {
+        self.bytes.available_permits()
+    }
 }
 
 /// Cancellation registry for submitted file operations on one shard.
@@ -659,6 +669,7 @@ struct CompioReadCancellation {
 
 impl Drop for CompioReadCancellation {
     fn drop(&mut self) {
+        self.token.clone().cancel();
         self.shard
             .active
             .borrow_mut()
@@ -1010,6 +1021,7 @@ impl CompioConnectionIo {
         match staged.await {
             Ok(Ok(())) => Ok(CompioSpliceBytes {
                 lease,
+                cancellation,
                 _operation: operation,
                 byte,
                 len,
@@ -1276,6 +1288,7 @@ impl SetLen for AdmittedReadBuffer {
 /// it; no user-space payload copy exists.
 pub struct CompioSpliceBytes {
     lease: CompioSpliceLease,
+    cancellation: CompioReadCancellation,
     _operation: MeteredReadPermit,
     byte: MeteredReadPermit,
     len: usize,
@@ -1287,7 +1300,8 @@ impl CompioSpliceBytes {
         (
             CompioSplicePayload {
                 lease: self.lease,
-                byte: self.byte,
+                cancellation: self.cancellation,
+                _byte: self.byte,
                 len: self.len,
                 remaining: self.len,
                 _operation: self._operation,
@@ -1304,19 +1318,49 @@ pub enum CompioReadResult {
 
 pub struct CompioSplicePayload {
     lease: CompioSpliceLease,
-    byte: MeteredReadPermit,
+    cancellation: CompioReadCancellation,
+    _byte: MeteredReadPermit,
     len: usize,
     remaining: usize,
     _operation: MeteredReadPermit,
 }
 
 impl CompioSplicePayload {
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.len
     }
 
     pub(crate) fn remaining(&self) -> usize {
         self.remaining
+    }
+
+    pub(crate) fn read_fd(&self) -> compio::driver::SharedFd<File> {
+        self.lease.pipe().read_fd()
+    }
+
+    pub(crate) fn cancellation_token(&self) -> CancelToken {
+        self.cancellation.token.clone()
+    }
+
+    pub(crate) fn advance(&mut self, amount: usize) -> io::Result<()> {
+        self.remaining = self.remaining.checked_sub(amount).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Compio socket splice transferred more bytes than staged",
+            )
+        })?;
+        Ok(())
+    }
+
+    pub(crate) fn finish(&mut self) -> io::Result<()> {
+        if self.remaining != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "Compio socket splice completed before its payload drained",
+            ));
+        }
+        self.lease.mark_empty();
+        Ok(())
     }
 }
 

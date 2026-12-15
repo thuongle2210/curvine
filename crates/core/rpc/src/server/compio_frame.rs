@@ -13,15 +13,21 @@
 // limitations under the License.
 
 use crate::message::{Message, PROTOCOL_USIZE};
-use crate::server::compio_read::CompioReadGuard;
+use crate::server::compio_read::{CompioReadGuard, CompioSplicePayload};
 use crate::server::rpc_metrics::{RpcConnectionMetrics, RpcStage, RpcWriteMode};
 use bytes::BytesMut;
 use compio::buf::{BufResult, IoVectoredBuf};
 #[cfg(feature = "compio-profile")]
 use compio::buf::{IntoInner, IoBuf};
+use compio::driver::{
+    op::{Splice, SpliceFlags},
+    ToSharedFd,
+};
 #[cfg(not(feature = "compio-profile"))]
 use compio::io::AsyncWriteExt;
 use compio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+use compio::net::TcpStream;
+use compio::runtime::FutureExt;
 use curvine_io::{DataSlice, IOError, IOResult};
 use std::cell::Cell;
 use std::rc::Rc;
@@ -461,6 +467,107 @@ impl CompioRpcFrame {
         (result, buffers.into_reusable_buffer())
     }
 
+    pub(super) async fn write_splice(
+        &self,
+        writer: &mut TcpStream,
+        message: Message,
+        payload: &mut CompioSplicePayload,
+    ) -> IOResult<()> {
+        let bytes = payload.len();
+        let sampled = self
+            .metrics
+            .as_ref()
+            .is_some_and(|metrics| metrics.sample_message(&message));
+        let serialize = self
+            .metrics
+            .as_ref()
+            .filter(|_| sampled)
+            .map(|metrics| metrics.timer(RpcStage::ResponseSerialize));
+        #[cfg(feature = "compio-profile")]
+        let prepare_started = Instant::now();
+        let prefix = self.splice_prefix(&message, bytes)?;
+        drop(serialize);
+        #[cfg(feature = "compio-profile")]
+        self.profile
+            .record_prepare(prepare_started.elapsed().as_nanos() as u64, bytes, 1, true);
+
+        let network = self
+            .metrics
+            .as_ref()
+            .filter(|_| sampled)
+            .map(|metrics| metrics.network_timer(RpcWriteMode::Memory));
+        #[cfg(feature = "compio-profile")]
+        let network_started = Instant::now();
+        let result = async {
+            #[cfg(not(feature = "compio-profile"))]
+            let BufResult(prefix_result, _prefix) = writer.write_all(prefix).await;
+            #[cfg(feature = "compio-profile")]
+            let BufResult(prefix_result, _prefix) =
+                write_scalar_profiled(writer, prefix, &self.profile).await;
+            prefix_result
+                .map_err(|error| IOError::with_msg(error, "Compio write splice response prefix"))?;
+
+            loop {
+                let remaining = payload.remaining();
+                if remaining == 0 {
+                    break;
+                }
+                let operation = Splice::new(
+                    payload.read_fd(),
+                    -1,
+                    writer.to_shared_fd(),
+                    -1,
+                    remaining,
+                    SpliceFlags::NONBLOCK,
+                );
+                let submitted = compio::runtime::submit(operation)
+                    .with_cancel(payload.cancellation_token())
+                    .fail_fast();
+                match submitted.await {
+                    Ok(BufResult(Ok(0), _)) => {
+                        return Err(IOError::create(
+                            "Compio pipe-to-socket splice transferred zero bytes",
+                        ));
+                    }
+                    Ok(BufResult(Ok(amount), _)) => payload
+                        .advance(amount)
+                        .map_err(|error| IOError::with_msg(error, "Compio splice payload"))?,
+                    Ok(BufResult(Err(error), _))
+                        if error.kind() == std::io::ErrorKind::WouldBlock =>
+                    {
+                        compio::time::sleep(Duration::from_micros(50)).await;
+                    }
+                    Ok(BufResult(Err(error), _))
+                        if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Ok(BufResult(Err(error), _)) => {
+                        return Err(IOError::with_msg(error, "Compio pipe-to-socket splice"));
+                    }
+                    Err(_) => {
+                        return Err(IOError::create(
+                            "Compio pipe-to-socket splice was cancelled",
+                        ));
+                    }
+                }
+            }
+            payload
+                .finish()
+                .map_err(|error| IOError::with_msg(error, "Compio splice payload"))
+        }
+        .await;
+        #[cfg(feature = "compio-profile")]
+        self.profile
+            .record_network(network_started.elapsed().as_nanos() as u64);
+        drop(network);
+        if let Some(metrics) = &self.metrics {
+            if result.is_ok() {
+                metrics.record_response_bytes(RpcWriteMode::Memory, bytes);
+            } else {
+                metrics.record_network_error();
+            }
+        }
+        result
+    }
+
     pub(super) async fn write_read<W: AsyncWrite>(
         &self,
         writer: &mut W,
@@ -701,7 +808,8 @@ mod tests {
     use super::{CompioReadProgress, CompioRpcFrame};
     use crate::message::{Builder, Message, PROTOCOL_USIZE};
     use crate::server::compio_read::{
-        CompioConnectionIo, CompioShardReadAdmission, CompioShardReadCancellation,
+        CompioConnectionIo, CompioReadResult, CompioShardReadAdmission,
+        CompioShardReadCancellation, CompioSplicePool,
     };
     use bytes::BytesMut;
     use compio::buf::IoVectoredBuf;
@@ -729,6 +837,71 @@ mod tests {
         assert_eq!(protocol.seq_id, 9);
         assert_eq!(header_len, 3);
         assert_eq!(data_len, 16 * 1024);
+    }
+
+    #[test]
+    fn splice_response_round_trips_exact_external_payload() {
+        let path = curvine_runtime::common::Utils::test_file();
+        if let Some(parent) = std::path::Path::new(&path).parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let expected = (0..16 * 1024)
+            .map(|index| ((index * 17 + 11) & 0xff) as u8)
+            .collect::<Vec<_>>();
+        std::fs::write(&path, &expected).unwrap();
+        let seed = std::fs::File::open(&path).unwrap();
+
+        runtime().block_on(async move {
+            let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let address = listener.local_addr().unwrap();
+            let (client, (server, _)) =
+                futures::try_join!(TcpStream::connect(address), listener.accept()).unwrap();
+            let (mut client_rx, _client_tx) = client.into_split();
+            let (_server_rx, mut server_tx) = server.into_split();
+
+            let admission = CompioShardReadAdmission::new(1, 16 * 1024, None);
+            let io = CompioConnectionIo::with_splice_pool(
+                Some(admission.clone()),
+                CompioShardReadCancellation::new(),
+                Some(CompioSplicePool::new(1)),
+            );
+            let selected = io
+                .read_local_file_selected(Some(seed), 0, expected.len(), false)
+                .await
+                .unwrap();
+            let CompioReadResult::Splice(read) = selected else {
+                panic!("eligible read did not select splice")
+            };
+            let (mut payload, _used_us) = read.into_parts();
+            let request = Builder::new_rpc(7).req_id(42).seq_id(9).build();
+            let frame = CompioRpcFrame::new(64 * 1024).unwrap();
+            frame
+                .write_splice(&mut server_tx, request.success(), &mut payload)
+                .await
+                .unwrap();
+            assert_eq!(payload.remaining(), 0);
+
+            let response = frame
+                .read(
+                    &mut client_rx,
+                    &CompioReadProgress::new(),
+                    Duration::from_secs(2),
+                    false,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(response.req_id(), 42);
+            assert_eq!(response.seq_id(), 9);
+            assert!(response.is_success());
+            assert_eq!(response.data_bytes().unwrap(), expected);
+            drop(payload);
+            assert_eq!(admission.available_operations(), 1);
+            assert_eq!(admission.available_bytes(), 16 * 1024);
+        });
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

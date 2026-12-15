@@ -312,6 +312,31 @@ impl ReadHandler {
         bytes: bytes::BytesMut,
         used_us: u64,
     ) -> FsResult<Message> {
+        let len = bytes.len();
+        self.finish_compio_read_payload(msg, plan, len, used_us)?;
+        Ok(msg.success_with_data(None, curvine_io::DataSlice::Buffer(bytes)))
+    }
+
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    pub(crate) fn finish_compio_splice_read(
+        &mut self,
+        msg: &Message,
+        plan: &CompioReadPlan,
+        len: usize,
+        used_us: u64,
+    ) -> FsResult<Message> {
+        self.finish_compio_read_payload(msg, plan, len, used_us)?;
+        Ok(msg.success())
+    }
+
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    fn finish_compio_read_payload(
+        &mut self,
+        msg: &Message,
+        plan: &CompioReadPlan,
+        len: usize,
+        used_us: u64,
+    ) -> FsResult<()> {
         let response_timer = self
             .compio_stage_metrics
             .as_ref()
@@ -320,7 +345,7 @@ impl ReadHandler {
         let context = try_option_mut!(self.context);
         Self::check_context(context, msg)?;
         let file = try_option_mut!(self.file);
-        file.commit_positional_read(&plan.positional, bytes.len())?;
+        file.commit_positional_read(&plan.positional, len)?;
 
         if used_us >= self.io_slow_us {
             warn!(
@@ -328,16 +353,14 @@ impl ReadHandler {
                 used_us, self.io_slow_us, plan.path
             );
         }
-        self.metrics.record_compio_read(bytes.len(), used_us);
+        self.metrics.record_compio_read(len, used_us);
         if msg.stage_metrics_sampled() {
             if let Some(metrics) = &self.compio_stage_metrics {
-                metrics.record_bytes(bytes.len());
+                metrics.record_bytes(len);
             }
         }
-        let response = msg.success_with_data(None, curvine_io::DataSlice::Buffer(bytes));
         drop(response_timer);
-
-        Ok(response)
+        Ok(())
     }
 
     #[cfg(all(feature = "compio-net", target_os = "linux"))]

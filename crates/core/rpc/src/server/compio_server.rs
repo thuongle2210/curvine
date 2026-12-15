@@ -775,9 +775,9 @@ async fn request_loop<M: MessageHandler>(
                     guard.recycle(reusable_buffer);
                     result
                 }
-                Some(CompioReadPayload::Splice(_payload)) => Err(IOError::create(
-                    "Compio splice response framing is not initialized",
-                )),
+                Some(CompioReadPayload::Splice(mut payload)) => {
+                    frame.write_splice(&mut writer, message, &mut payload).await
+                }
                 None => {
                     let (result, _) = frame.write(&mut writer, message).await;
                     result
