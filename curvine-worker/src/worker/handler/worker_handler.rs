@@ -152,34 +152,37 @@ impl MessageHandler for WorkerHandler {
                 return Ok(CompioDispatch::Fallback(msg));
             }
 
-            let eligible = {
-                let handler = self.handler.lock();
-                matches!(
+            // Eligibility and preparation run under one lock pair. A handled
+            // request bypasses `handle`, so preserve its fault boundary exactly
+            // once before mutating the read session. The guard is released
+            // before the Compio I/O await.
+            let plan = {
+                let mut handler = self.handler.lock();
+                let eligible = matches!(
                     handler.as_ref(),
                     Some((_, BlockHandler::Reader(reader)))
                         if reader.compio_read_eligible(&msg)
-                )
+                );
+                if eligible {
+                    Self::before_dispatch(&msg)?;
+                    let h = self.get_handler(&msg, &mut handler)?;
+                    let BlockHandler::Reader(reader) = h else {
+                        return err_box!("Compio read dispatch selected a non-reader handler");
+                    };
+                    Some(reader.prepare_compio_read(&msg)?.ok_or_else(|| {
+                        FsError::common("Compio read plan disappeared after eligibility")
+                    })?)
+                } else {
+                    None
+                }
             };
-            if !eligible {
+            let Some(mut plan) = plan else {
                 // A req-id mismatch retires the prior Worker handler; also retire
                 // its shard-local descriptor. Other ineligible sessions were
                 // cleared on Open and remain on the synchronous path.
                 io.clear_file();
                 return Ok(CompioDispatch::Fallback(msg));
-            }
-
-            // A handled request bypasses `handle`, so preserve its fault and
-            // dispatch boundary exactly once before mutating the read session.
-            Self::before_dispatch(&msg)?;
-            let mut plan = {
-                let mut handler = self.handler.lock();
-                let h = self.get_handler(&msg, &mut handler)?;
-                let BlockHandler::Reader(reader) = h else {
-                    return err_box!("Compio read dispatch selected a non-reader handler");
-                };
-                reader.prepare_compio_read(&msg)?
-            }
-            .ok_or_else(|| FsError::common("Compio read plan disappeared after eligibility"))?;
+            };
 
             let read = io
                 .read_local_file(
