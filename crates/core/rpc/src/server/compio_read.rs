@@ -705,6 +705,33 @@ impl CompioConnectionIo {
         self.file.borrow_mut().take();
     }
 
+    /// Read an exact positional range, selecting the opt-in splice route when
+    /// the shard supports it and the payload fits one pipe slot. A recoverable
+    /// splice-ineligibility falls back before the ORPC prefix or Worker cursor
+    /// is committed.
+    pub async fn read_local_file_selected(
+        &self,
+        seed: Option<std::fs::File>,
+        offset: u64,
+        len: usize,
+        sample_metrics: bool,
+    ) -> Result<CompioReadResult, CompioReadError> {
+        let mut seed = seed;
+        if self.splice_pool.is_some() {
+            match self
+                .try_splice_local_file(&mut seed, offset, len, sample_metrics)
+                .await
+            {
+                Ok(read) => return Ok(CompioReadResult::Splice(read)),
+                Err(error) if error.is_fallback() => {}
+                Err(error) => return Err(error),
+            }
+        }
+        self.read_local_file(seed, offset, len, sample_metrics)
+            .await
+            .map(CompioReadResult::Buffered)
+    }
+
     /// Read an exact positional range on this shard's io_uring instance.
     ///
     /// `seed` is accepted only for the first operation of a read session. The
@@ -1256,7 +1283,7 @@ pub struct CompioSpliceBytes {
 }
 
 impl CompioSpliceBytes {
-    pub(crate) fn into_parts(self) -> (CompioSplicePayload, u64) {
+    pub fn into_parts(self) -> (CompioSplicePayload, u64) {
         (
             CompioSplicePayload {
                 lease: self.lease,
@@ -1270,7 +1297,12 @@ impl CompioSpliceBytes {
     }
 }
 
-pub(crate) struct CompioSplicePayload {
+pub enum CompioReadResult {
+    Buffered(CompioReadBytes),
+    Splice(CompioSpliceBytes),
+}
+
+pub struct CompioSplicePayload {
     lease: CompioSpliceLease,
     byte: MeteredReadPermit,
     len: usize,
@@ -1355,38 +1387,57 @@ pub enum CompioDispatch {
     Abort(IOError),
 }
 
-/// A normal Compio response plus optional byte admission.
+pub(crate) enum CompioReadPayload {
+    Buffered(CompioReadGuard),
+    Splice(CompioSplicePayload),
+}
+
+/// A normal Compio response plus an optional external read payload owner.
 pub struct CompioResponse {
     message: Message,
-    byte_guard: Option<CompioReadGuard>,
+    read_payload: Option<CompioReadPayload>,
 }
 
 impl CompioResponse {
     pub fn from_message(message: Message) -> Self {
         Self {
             message,
-            byte_guard: None,
+            read_payload: None,
         }
     }
 
     pub fn with_read_guard(message: Message, byte_guard: CompioReadGuard) -> Self {
         Self {
             message,
-            byte_guard: Some(byte_guard),
+            read_payload: Some(CompioReadPayload::Buffered(byte_guard)),
         }
     }
 
-    pub(crate) fn into_parts(mut self) -> (Message, Option<CompioReadGuard>) {
+    pub fn with_splice_payload(message: Message, payload: CompioSplicePayload) -> Self {
+        Self {
+            message,
+            read_payload: Some(CompioReadPayload::Splice(payload)),
+        }
+    }
+
+    pub(crate) fn payload_len(&self) -> usize {
+        match self.read_payload.as_ref() {
+            Some(CompioReadPayload::Splice(payload)) => payload.len(),
+            Some(CompioReadPayload::Buffered(_)) | None => self.message.data_len(),
+        }
+    }
+
+    pub(crate) fn into_parts(mut self) -> (Message, Option<CompioReadPayload>) {
         (
             std::mem::replace(&mut self.message, Message::empty()),
-            self.byte_guard.take(),
+            self.read_payload.take(),
         )
     }
 
-    pub(crate) fn from_parts(message: Message, byte_guard: Option<CompioReadGuard>) -> Self {
+    pub(crate) fn from_parts(message: Message, read_payload: Option<CompioReadPayload>) -> Self {
         Self {
             message,
-            byte_guard,
+            read_payload,
         }
     }
 

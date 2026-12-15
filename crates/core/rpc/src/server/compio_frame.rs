@@ -266,6 +266,37 @@ impl CompioRpcFrame {
         })
     }
 
+    /// Encode only the ORPC protocol and header for an external splice payload.
+    /// The declared data length is explicit because the payload is not present
+    /// in `Message::data`.
+    pub(super) fn splice_prefix(
+        &self,
+        message: &Message,
+        payload_len: usize,
+    ) -> IOResult<BytesMut> {
+        if !message.data.is_empty() {
+            return Err(IOError::create(
+                "Compio splice response message already owns an in-memory payload",
+            ));
+        }
+        let limit = self
+            .max_frame_size
+            .min(crate::message::MAX_FRAME_SIZE as usize);
+        let declared_size = (PROTOCOL_USIZE + message.header_len() + payload_len)
+            .saturating_sub(std::mem::size_of::<i32>());
+        if declared_size > limit {
+            return Err(IOError::create(format!(
+                "Compio splice response frame {declared_size} exceeds maximum {limit}"
+            )));
+        }
+        let mut prefix = BytesMut::with_capacity(PROTOCOL_USIZE + message.header_len());
+        message.encode_protocol_with_len(&mut prefix, payload_len);
+        if let Some(header) = message.header_bytes() {
+            prefix.extend_from_slice(header);
+        }
+        Ok(prefix)
+    }
+
     /// Read one complete frame. `None` means a clean EOF before the next frame;
     /// EOF after any prefix bytes is an error and the stream must be discarded.
     pub(super) async fn read<R: AsyncRead>(
@@ -668,7 +699,7 @@ async fn read_exact_tracked<R: AsyncRead>(
 #[cfg(test)]
 mod tests {
     use super::{CompioReadProgress, CompioRpcFrame};
-    use crate::message::Builder;
+    use crate::message::{Builder, Message, PROTOCOL_USIZE};
     use crate::server::compio_read::{
         CompioConnectionIo, CompioShardReadAdmission, CompioShardReadCancellation,
     };
@@ -681,6 +712,23 @@ mod tests {
 
     fn runtime() -> compio::runtime::Runtime {
         compio::runtime::RuntimeBuilder::new().build().unwrap()
+    }
+
+    #[test]
+    fn splice_prefix_declares_external_payload_without_owning_it() {
+        let frame = CompioRpcFrame::new(64 * 1024).unwrap();
+        let request = Builder::new_rpc(7).req_id(42).seq_id(9).build();
+        let response = request.success_with_header(BytesMut::from(&b"hdr"[..]));
+        let prefix = frame.splice_prefix(&response, 16 * 1024).unwrap();
+        assert_eq!(prefix.len(), PROTOCOL_USIZE + 3);
+        assert_eq!(&prefix[PROTOCOL_USIZE..], b"hdr");
+
+        let mut decoded = prefix.clone();
+        let (protocol, header_len, data_len) = Message::decode_protocol(&mut decoded).unwrap();
+        assert_eq!(protocol.req_id, 42);
+        assert_eq!(protocol.seq_id, 9);
+        assert_eq!(header_len, 3);
+        assert_eq!(data_len, 16 * 1024);
     }
 
     #[test]

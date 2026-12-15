@@ -14,8 +14,8 @@
 
 use super::compio_frame::{CompioReadProgress, CompioRpcFrame, ReceiveTimeoutKind};
 use super::compio_read::{
-    CompioConnectionIo, CompioDispatch, CompioResponse, CompioShardReadAdmission,
-    CompioShardReadCancellation, CompioSplicePool,
+    CompioConnectionIo, CompioDispatch, CompioReadPayload, CompioResponse,
+    CompioShardReadAdmission, CompioShardReadCancellation, CompioSplicePool,
 };
 use crate::handler::MessageHandler;
 use crate::message::{Builder, Message, MAX_FRAME_SIZE};
@@ -764,20 +764,25 @@ async fn request_loop<M: MessageHandler>(
             }
         };
         let result = if response.not_empty() {
-            let (message, byte_guard) = response.into_parts();
-            let result = if let Some(mut guard) = byte_guard {
-                let (result, reusable_buffer) =
-                    frame.write_read(&mut writer, message, &mut guard).await;
-                // Keep the byte permit and frame prefix owner alive until the
-                // complete scalar or fallback socket write future finishes. The
-                // completed allocation can then return to the connection pool.
-                guard.recycle(reusable_buffer);
-                result
-            } else {
-                let (result, _) = frame.write(&mut writer, message).await;
-                result
-            };
-            result
+            let (message, read_payload) = response.into_parts();
+            match read_payload {
+                Some(CompioReadPayload::Buffered(mut guard)) => {
+                    let (result, reusable_buffer) =
+                        frame.write_read(&mut writer, message, &mut guard).await;
+                    // Keep the byte permit and frame prefix owner alive until the
+                    // complete scalar or fallback socket write future finishes. The
+                    // completed allocation can then return to the connection pool.
+                    guard.recycle(reusable_buffer);
+                    result
+                }
+                Some(CompioReadPayload::Splice(_payload)) => Err(IOError::create(
+                    "Compio splice response framing is not initialized",
+                )),
+                None => {
+                    let (result, _) = frame.write(&mut writer, message).await;
+                    result
+                }
+            }
         } else {
             Ok(())
         };
@@ -865,11 +870,12 @@ async fn dispatch_compio<M: MessageHandler>(
         }
     };
 
-    let (message, byte_guard) = response.into_parts();
+    let external_payload_len = response.payload_len();
+    let (message, read_payload) = response.into_parts();
     let response_limit = max_frame_size.min(MAX_FRAME_SIZE as usize);
-    let declared_size = message
-        .total_len()
-        .saturating_sub(std::mem::size_of::<i32>());
+    let declared_size =
+        (crate::message::PROTOCOL_USIZE + message.header_len() + external_payload_len)
+            .saturating_sub(std::mem::size_of::<i32>());
     let message = if declared_size > response_limit {
         let error = CommonErrorExt::from(format!(
             "request({}) response frame is {} bytes, over the {} byte limit",
@@ -881,7 +887,7 @@ async fn dispatch_compio<M: MessageHandler>(
     } else {
         message
     };
-    Ok(CompioResponse::from_parts(message, byte_guard))
+    Ok(CompioResponse::from_parts(message, read_payload))
 }
 
 async fn dispatch<M: MessageHandler>(
