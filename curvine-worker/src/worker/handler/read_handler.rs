@@ -327,6 +327,7 @@ impl ReadHandler {
         response: Message,
     ) -> FsResult<Message> {
         self.finish_compio_read_payload(msg, plan, len, used_us)?;
+        self.metrics.record_compio_splice_read(len);
         Ok(response)
     }
 

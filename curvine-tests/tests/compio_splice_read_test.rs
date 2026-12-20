@@ -72,6 +72,8 @@ fn compio_splice_read_preserves_exact_bytes_counts_and_path() -> CommonResult<()
         let compio_bytes_before = metrics.compio_read_bytes();
         let sync_fallbacks_before = metrics.compio_sync_read_fallback_count();
         let splice_fallbacks_before = metrics.compio_splice_read_fallback_count();
+        let splice_reads_before = metrics.compio_splice_read_count();
+        let splice_bytes_before = metrics.compio_splice_read_bytes();
         let errors_before = metrics.compio_read_error_count();
 
         let results = futures::future::join_all((0..JOBS).map(|job| {
@@ -114,6 +116,14 @@ fn compio_splice_read_preserves_exact_bytes_counts_and_path() -> CommonResult<()
         assert_eq!(
             metrics.compio_splice_read_fallback_count(),
             splice_fallbacks_before
+        );
+        assert_eq!(
+            metrics.compio_splice_read_count() - splice_reads_before,
+            JOBS as i64
+        );
+        assert_eq!(
+            metrics.compio_splice_read_bytes() - splice_bytes_before,
+            (JOBS * READ_LEN) as i64
         );
         assert_eq!(metrics.compio_read_error_count(), errors_before);
         Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
@@ -170,6 +180,8 @@ fn compio_splice_read_grows_pipe_for_256k_frame() -> CommonResult<()> {
         let compio_bytes_before = metrics.compio_read_bytes();
         let sync_fallbacks_before = metrics.compio_sync_read_fallback_count();
         let splice_fallbacks_before = metrics.compio_splice_read_fallback_count();
+        let splice_reads_before = metrics.compio_splice_read_count();
+        let splice_bytes_before = metrics.compio_splice_read_bytes();
         let errors_before = metrics.compio_read_error_count();
 
         let mut reader = fs.open(&path).await?;
@@ -192,6 +204,11 @@ fn compio_splice_read_grows_pipe_for_256k_frame() -> CommonResult<()> {
         assert_eq!(
             metrics.compio_splice_read_fallback_count(),
             splice_fallbacks_before
+        );
+        assert_eq!(metrics.compio_splice_read_count() - splice_reads_before, 1);
+        assert_eq!(
+            metrics.compio_splice_read_bytes() - splice_bytes_before,
+            chunk as i64
         );
         assert_eq!(metrics.compio_read_error_count(), errors_before);
         Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())

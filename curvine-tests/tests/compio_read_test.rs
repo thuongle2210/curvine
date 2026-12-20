@@ -106,6 +106,8 @@ fn tokio_client_reads_through_compio_worker_with_same_shard_local_file_io() -> C
         let compio_time_before = metrics.compio_read_time_us();
         let compio_sessions_before = metrics.compio_read_session_count();
         let compio_fallbacks_before = metrics.compio_sync_read_fallback_count();
+        let splice_reads_before = metrics.compio_splice_read_count();
+        let splice_bytes_before = metrics.compio_splice_read_bytes();
 
         let mut reader = fs.open(&path).await?;
         // Exercise explicit offsets and backward seeks through the same session.
@@ -141,6 +143,8 @@ fn tokio_client_reads_through_compio_worker_with_same_shard_local_file_io() -> C
             compio_fallbacks_before,
             "eligible local-file session unexpectedly used the synchronous fallback"
         );
+        assert_eq!(metrics.compio_splice_read_count(), splice_reads_before);
+        assert_eq!(metrics.compio_splice_read_bytes(), splice_bytes_before);
         assert_eq!(
             metrics.read_count() - reads_before,
             metrics.compio_read_count() - compio_reads_before,

@@ -53,6 +53,8 @@ fn compio_splice_read_reports_oversized_buffered_fallback() -> CommonResult<()> 
         let bytes_before = metrics.compio_read_bytes();
         let sync_fallbacks_before = metrics.compio_sync_read_fallback_count();
         let splice_fallbacks_before = metrics.compio_splice_read_fallback_count();
+        let splice_reads_before = metrics.compio_splice_read_count();
+        let splice_bytes_before = metrics.compio_splice_read_bytes();
         let errors_before = metrics.compio_read_error_count();
 
         let mut reader = fs.open(&path).await?;
@@ -71,6 +73,8 @@ fn compio_splice_read_reports_oversized_buffered_fallback() -> CommonResult<()> 
             metrics.compio_splice_read_fallback_count() - splice_fallbacks_before,
             1
         );
+        assert_eq!(metrics.compio_splice_read_count(), splice_reads_before);
+        assert_eq!(metrics.compio_splice_read_bytes(), splice_bytes_before);
         assert_eq!(metrics.compio_read_error_count(), errors_before);
         Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
     })?;

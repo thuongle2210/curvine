@@ -19,8 +19,8 @@ use once_cell::sync::Lazy;
 use std::time::Instant;
 
 /// Expensive per-request histograms are sampled deterministically. Exact
-/// counters, errors, response bytes, io_uring operation counts, and gauges stay
-/// unsampled so path/capacity validation remains exact.
+/// counters, errors, response bytes, io_uring and splice transfer events, and
+/// gauges stay unsampled so path/capacity validation remains exact.
 pub(crate) const STAGE_SAMPLE_RATE: usize = 256;
 
 const STAGE_DURATION_BUCKETS_US: &[f64] = &[
@@ -62,6 +62,7 @@ struct RpcMetrics {
     compio_read_admission_wait_duration_us: HistogramVec,
     compio_io_uring_events_total: CounterVec,
     compio_read_stage_duration_us: HistogramVec,
+    compio_splice_events_total: CounterVec,
 }
 
 impl RpcMetrics {
@@ -146,6 +147,11 @@ impl RpcMetrics {
                 &["shard", "stage"],
                 STAGE_DURATION_BUCKETS_US,
             )?,
+            compio_splice_events_total: Metrics::new_counter_vec(
+                "compio_splice_transfer_events_total",
+                "Compio splice transfer events by bounded shard, phase, and event",
+                &["shard", "phase", "event"],
+            )?,
         })
     }
 
@@ -183,6 +189,7 @@ impl RpcStage {
 pub(crate) enum RpcWriteMode {
     Memory,
     Sendfile,
+    Splice,
     Empty,
 }
 
@@ -191,6 +198,7 @@ impl RpcWriteMode {
         match self {
             Self::Memory => "memory",
             Self::Sendfile => "sendfile",
+            Self::Splice => "splice",
             Self::Empty => "empty",
         }
     }
@@ -213,9 +221,11 @@ pub(crate) struct RpcConnectionMetrics {
     network_error: Counter,
     network_memory: Histogram,
     network_sendfile: Histogram,
+    network_splice: Histogram,
     network_empty: Histogram,
     response_memory_bytes: Counter,
     response_sendfile_bytes: Counter,
+    response_splice_bytes: Counter,
     response_empty_bytes: Counter,
     request_success: Counter,
     request_error: Counter,
@@ -265,6 +275,9 @@ impl RpcConnectionMetrics {
             network_sendfile: metrics
                 .network_write_duration_us
                 .with_label_values(&[backend, RpcWriteMode::Sendfile.as_str()]),
+            network_splice: metrics
+                .network_write_duration_us
+                .with_label_values(&[backend, RpcWriteMode::Splice.as_str()]),
             network_empty: metrics
                 .network_write_duration_us
                 .with_label_values(&[backend, RpcWriteMode::Empty.as_str()]),
@@ -274,6 +287,9 @@ impl RpcConnectionMetrics {
             response_sendfile_bytes: metrics
                 .response_bytes_total
                 .with_label_values(&[backend, RpcWriteMode::Sendfile.as_str()]),
+            response_splice_bytes: metrics
+                .response_bytes_total
+                .with_label_values(&[backend, RpcWriteMode::Splice.as_str()]),
             response_empty_bytes: metrics
                 .response_bytes_total
                 .with_label_values(&[backend, RpcWriteMode::Empty.as_str()]),
@@ -370,6 +386,7 @@ impl RpcConnectionMetrics {
         match mode {
             RpcWriteMode::Memory => self.network_memory.clone(),
             RpcWriteMode::Sendfile => self.network_sendfile.clone(),
+            RpcWriteMode::Splice => self.network_splice.clone(),
             RpcWriteMode::Empty => self.network_empty.clone(),
         }
     }
@@ -378,6 +395,7 @@ impl RpcConnectionMetrics {
         match mode {
             RpcWriteMode::Memory => &self.response_memory_bytes,
             RpcWriteMode::Sendfile => &self.response_sendfile_bytes,
+            RpcWriteMode::Splice => &self.response_splice_bytes,
             RpcWriteMode::Empty => &self.response_empty_bytes,
         }
     }
@@ -385,6 +403,7 @@ impl RpcConnectionMetrics {
 
 #[derive(Clone)]
 pub(crate) struct CompioShardMetrics {
+    shard: String,
     connections: Gauge,
     active_operations: Gauge,
     active_bytes: Gauge,
@@ -406,6 +425,7 @@ pub(crate) struct CompioShardMetrics {
     dispatch_handled: Counter,
     dispatch_fallback: Counter,
     dispatch_abort: Counter,
+    splice_events: CounterVec,
 }
 
 impl CompioShardMetrics {
@@ -413,6 +433,7 @@ impl CompioShardMetrics {
         let metrics = RpcMetrics::force(enabled)?;
         let shard = shard.to_string();
         Some(Self {
+            shard: shard.clone(),
             connections: metrics
                 .compio_shard_connections
                 .with_label_values(&[&shard]),
@@ -476,6 +497,7 @@ impl CompioShardMetrics {
             dispatch_abort: metrics
                 .compio_dispatch_total
                 .with_label_values(&[&shard, "abort"]),
+            splice_events: metrics.compio_splice_events_total.clone(),
         })
     }
 
@@ -547,6 +569,19 @@ impl CompioShardMetrics {
             CompioDispatchRoute::Fallback => self.dispatch_fallback.inc(),
             CompioDispatchRoute::Abort => self.dispatch_abort.inc(),
         }
+    }
+
+    pub(crate) fn record_splice_event(&self, phase: &'static str, event: &'static str) {
+        self.splice_events
+            .with_label_values(&[self.shard.as_str(), phase, event])
+            .inc();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn splice_event_count(&self, phase: &'static str, event: &'static str) -> i64 {
+        self.splice_events
+            .with_label_values(&[self.shard.as_str(), phase, event])
+            .get()
     }
 }
 
@@ -655,6 +690,7 @@ mod tests {
         let operations_before = metrics.active_operations.get();
         let queued_before = metrics.queued_operations.get();
         let waits_before = metrics.operation_waits.get();
+        let splice_before = metrics.splice_event_count("socket_splice", "operation");
         {
             let _active = metrics.active_guard(CompioReadResource::Operations, 1);
             assert_eq!(metrics.active_operations.get(), operations_before + 1);
@@ -666,5 +702,10 @@ mod tests {
         }
         assert_eq!(metrics.active_operations.get(), operations_before);
         assert_eq!(metrics.operation_waits.get(), waits_before + 1);
+        metrics.record_splice_event("socket_splice", "operation");
+        assert_eq!(
+            metrics.splice_event_count("socket_splice", "operation"),
+            splice_before + 1
+        );
     }
 }
