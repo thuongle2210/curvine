@@ -13,7 +13,7 @@ use curvine_tests::Testing;
 
 #[test]
 fn compio_splice_read_reports_oversized_buffered_fallback() -> CommonResult<()> {
-    let chunk = 128 * 1024;
+    let chunk = 2 * 1024 * 1024;
     let testing = Testing::builder()
         .workers(1)
         .mutate_conf(move |conf: &mut ClusterConf| {
@@ -27,7 +27,7 @@ fn compio_splice_read_reports_oversized_buffered_fallback() -> CommonResult<()> 
             conf.worker.compio_max_read_bytes_per_shard = "256MB".to_string();
             conf.client.short_circuit = false;
             conf.client.read_chunk_size = chunk;
-            conf.client.read_chunk_size_str = "128KB".to_string();
+            conf.client.read_chunk_size_str = "2MB".to_string();
             conf.client.read_chunk_num = 1;
             conf.client.read_pipeline_depth = 1;
             conf.client.enable_read_ahead = false;

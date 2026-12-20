@@ -324,9 +324,10 @@ impl ReadHandler {
         plan: &CompioReadPlan,
         len: usize,
         used_us: u64,
+        response: Message,
     ) -> FsResult<Message> {
         self.finish_compio_read_payload(msg, plan, len, used_us)?;
-        Ok(msg.success())
+        Ok(response)
     }
 
     #[cfg(all(feature = "compio-net", target_os = "linux"))]

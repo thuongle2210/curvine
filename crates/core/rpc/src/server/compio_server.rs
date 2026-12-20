@@ -565,10 +565,11 @@ fn shard_main<M: MessageHandler>(
                             stream,
                             Arc::new(attachment.handler),
                             rt,
-                            CompioConnectionIo::with_splice_pool(
+                            CompioConnectionIo::with_splice_pool_and_frame_size(
                                 admission,
                                 cancellation,
                                 splice_pool,
+                                config.max_frame_size,
                             ),
                             config,
                             rpc_metrics,

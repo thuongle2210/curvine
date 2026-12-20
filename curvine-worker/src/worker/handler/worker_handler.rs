@@ -184,12 +184,14 @@ impl MessageHandler for WorkerHandler {
                 return Ok(CompioDispatch::Fallback(msg));
             };
 
+            let splice_response = msg.success();
             let read = io
                 .read_local_file_selected(
                     plan.file_seed.take(),
                     plan.positional.device_offset(),
                     plan.positional.read_len(),
                     msg.stage_metrics_sampled(),
+                    &splice_response,
                 )
                 .await;
             let read = match read {
@@ -221,8 +223,13 @@ impl MessageHandler for WorkerHandler {
                                 "Compio splice completion selected a non-reader handler"
                             );
                         };
-                        match reader.finish_compio_splice_read(&msg, &plan, payload.len(), used_us)
-                        {
+                        match reader.finish_compio_splice_read(
+                            &msg,
+                            &plan,
+                            payload.len(),
+                            used_us,
+                            splice_response,
+                        ) {
                             Ok(response) => response,
                             Err(error) => {
                                 reader.record_compio_read_error(&plan, &error);

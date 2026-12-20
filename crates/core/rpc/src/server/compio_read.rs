@@ -12,16 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::message::{Message, PROTOCOL_USIZE};
+use crate::message::{Message, MAX_FRAME_SIZE, PROTOCOL_USIZE};
 use crate::server::rpc_metrics::{CompioReadResource, CompioShardMetrics, GaugeGuard};
 use bytes::BytesMut;
 use compio::buf::{BufResult, IntoInner, IoBuf, IoBufMut, SetLen};
-#[cfg(test)]
-use compio::driver::AsRawFd;
 use compio::driver::{
     op::BufResultExt,
     op::{ReadAt, Splice, SpliceFlags},
-    ToSharedFd,
+    AsRawFd, ToSharedFd,
 };
 use compio::io::AsyncReadAt;
 use compio::runtime::fd::AsyncFd;
@@ -45,6 +43,42 @@ use std::time::{Duration, Instant};
 // protocol prefix per connection. Retained byte permits remain charged so the
 // memory stays inside the configured shard admission budget.
 const MAX_REUSABLE_READ_BUFFER_BYTES: usize = 128 * 1024;
+
+// Keep kernel pipe retention bounded per shard-local slot while allowing common
+// 256 KiB client reads. Larger requests retain the exact buffered fallback path.
+const MAX_COMPIO_SPLICE_FRAME_BYTES: usize = 1024 * 1024;
+
+pub(super) fn encode_compio_splice_prefix(
+    message: &Message,
+    payload_len: usize,
+    max_frame_size: usize,
+) -> IOResult<BytesMut> {
+    if !message.data.is_empty() {
+        return Err(IOError::create(
+            "Compio splice response message already owns an in-memory payload",
+        ));
+    }
+    let limit = max_frame_size.min(MAX_FRAME_SIZE as usize);
+    let prefix_len = PROTOCOL_USIZE
+        .checked_add(message.header_len())
+        .ok_or_else(|| IOError::create("Compio splice prefix length overflow"))?;
+    let frame_len = prefix_len
+        .checked_add(payload_len)
+        .ok_or_else(|| IOError::create("Compio splice frame length overflow"))?;
+    let declared_size = frame_len.saturating_sub(std::mem::size_of::<i32>());
+    if declared_size > limit {
+        return Err(IOError::create(format!(
+            "Compio splice response frame {declared_size} exceeds maximum {limit}"
+        )));
+    }
+
+    let mut prefix = BytesMut::with_capacity(prefix_len);
+    message.encode_protocol_with_len(&mut prefix, payload_len);
+    if let Some(header) = message.header_bytes() {
+        prefix.extend_from_slice(header);
+    }
+    Ok(prefix)
+}
 
 struct CompioSplicePipe {
     read: AsyncFd<File>,
@@ -89,6 +123,67 @@ impl CompioSplicePipe {
         self.write.to_shared_fd()
     }
 
+    fn ensure_capacity(&mut self, required: usize) -> io::Result<()> {
+        if self.capacity >= required {
+            return Ok(());
+        }
+        let requested = libc::c_int::try_from(required).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Compio splice pipe capacity exceeds the platform limit",
+            )
+        })?;
+        // SAFETY: `self.write` owns the live pipe fd for the duration of this
+        // same-thread fcntl call; `requested` is validated as a `c_int` above.
+        let resized = unsafe { libc::fcntl(self.write.as_raw_fd(), libc::F_SETPIPE_SZ, requested) };
+        if resized < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        self.capacity = resized as usize;
+        if self.capacity < required {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Compio splice pipe grew to {} bytes, below required capacity {required}",
+                    self.capacity
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn write_prefix(&self, prefix: &[u8]) -> io::Result<()> {
+        debug_assert!(prefix.len() <= self.capacity);
+        let mut written = 0usize;
+        while written < prefix.len() {
+            // SAFETY: `self.write` owns a live pipe descriptor, and the prefix
+            // remains borrowed for the duration of this nonblocking call.
+            let result = unsafe {
+                libc::write(
+                    self.write.as_raw_fd(),
+                    prefix[written..].as_ptr().cast(),
+                    prefix.len() - written,
+                )
+            };
+            if result > 0 {
+                written += result as usize;
+                continue;
+            }
+            if result == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "Compio splice prefix write made no progress",
+                ));
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     fn identity(&self) -> (std::os::fd::RawFd, std::os::fd::RawFd) {
         (self.read.as_raw_fd(), self.write.as_raw_fd())
@@ -114,7 +209,16 @@ impl CompioSplicePool {
         self.slots.close();
     }
 
-    async fn acquire(self: &Rc<Self>) -> Result<CompioSpliceLease, CompioReadError> {
+    async fn acquire(
+        self: &Rc<Self>,
+        required_capacity: usize,
+    ) -> Result<CompioSpliceLease, CompioReadError> {
+        if required_capacity > MAX_COMPIO_SPLICE_FRAME_BYTES {
+            return Err(CompioReadError::fallback(format!(
+                "Compio splice frame length {required_capacity} exceeds pipe capacity policy {}",
+                MAX_COMPIO_SPLICE_FRAME_BYTES
+            )));
+        }
         let permit = match self.slots.try_acquire(1) {
             Ok(permit) => permit,
             Err(LocalAdmissionTryError::NoPermits) => self
@@ -126,10 +230,29 @@ impl CompioSplicePool {
                 return Err(CompioReadError::cancelled("Compio splice pool closed"));
             }
         };
-        let pipe = match self.available.borrow_mut().pop_front() {
-            Some(pipe) => pipe,
-            None => CompioSplicePipe::new().map_err(CompioReadError::ordinary)?,
+        let mut pipe = {
+            let mut available = self.available.borrow_mut();
+            if let Some(position) = available
+                .iter()
+                .position(|pipe| pipe.capacity >= required_capacity)
+            {
+                available
+                    .remove(position)
+                    .expect("selected Compio splice pipe must exist")
+            } else if let Some(pipe) = available.pop_front() {
+                pipe
+            } else {
+                CompioSplicePipe::new().map_err(CompioReadError::ordinary)?
+            }
         };
+        if let Err(error) = pipe.ensure_capacity(required_capacity) {
+            if !self.slots.closed.get() {
+                self.available.borrow_mut().push_back(pipe);
+            }
+            return Err(CompioReadError::fallback(format!(
+                "Compio splice pipe cannot grow to {required_capacity} bytes: {error}"
+            )));
+        }
         Ok(CompioSpliceLease {
             pool: self.clone(),
             pipe: Some(pipe),
@@ -687,9 +810,11 @@ pub struct CompioConnectionIo {
     admission: Option<Rc<CompioShardReadAdmission>>,
     cancellation: Rc<CompioShardReadCancellation>,
     splice_pool: Option<Rc<CompioSplicePool>>,
+    max_frame_size: usize,
 }
 
 impl CompioConnectionIo {
+    #[cfg(test)]
     pub(super) fn new(
         admission: Option<Rc<CompioShardReadAdmission>>,
         cancellation: Rc<CompioShardReadCancellation>,
@@ -697,10 +822,25 @@ impl CompioConnectionIo {
         Self::with_splice_pool(admission, cancellation, None)
     }
 
+    #[cfg(test)]
     pub(super) fn with_splice_pool(
         admission: Option<Rc<CompioShardReadAdmission>>,
         cancellation: Rc<CompioShardReadCancellation>,
         splice_pool: Option<Rc<CompioSplicePool>>,
+    ) -> Self {
+        Self::with_splice_pool_and_frame_size(
+            admission,
+            cancellation,
+            splice_pool,
+            MAX_FRAME_SIZE as usize,
+        )
+    }
+
+    pub(super) fn with_splice_pool_and_frame_size(
+        admission: Option<Rc<CompioShardReadAdmission>>,
+        cancellation: Rc<CompioShardReadCancellation>,
+        splice_pool: Option<Rc<CompioSplicePool>>,
+        max_frame_size: usize,
     ) -> Self {
         Self {
             file: RefCell::new(None),
@@ -708,6 +848,7 @@ impl CompioConnectionIo {
             admission,
             cancellation,
             splice_pool,
+            max_frame_size,
         }
     }
 
@@ -717,21 +858,22 @@ impl CompioConnectionIo {
     }
 
     /// Read an exact positional range, selecting the opt-in splice route when
-    /// the shard supports it and the payload fits one pipe slot. A recoverable
-    /// splice-ineligibility falls back before the ORPC prefix or Worker cursor
-    /// is committed.
+    /// the shard can grow a pipe for the complete ORPC frame. Recoverable
+    /// splice ineligibility falls back before any prefix bytes are staged or
+    /// the Worker cursor is committed.
     pub async fn read_local_file_selected(
         &self,
         seed: Option<std::fs::File>,
         offset: u64,
         len: usize,
         sample_metrics: bool,
+        response: &Message,
     ) -> Result<CompioReadResult, CompioReadError> {
         let mut seed = seed;
         let mut splice_fallback = false;
         if self.splice_pool.is_some() {
             match self
-                .try_splice_local_file(&mut seed, offset, len, sample_metrics)
+                .try_splice_local_file(&mut seed, offset, len, sample_metrics, response)
                 .await
             {
                 Ok(read) => return Ok(CompioReadResult::Splice(read)),
@@ -889,6 +1031,7 @@ impl CompioConnectionIo {
         offset: u64,
         len: usize,
         sample_metrics: bool,
+        response: &Message,
     ) -> Result<CompioSpliceBytes, CompioReadError> {
         let Some(pool) = self.splice_pool.clone() else {
             return Err(CompioReadError::fallback(
@@ -911,13 +1054,13 @@ impl CompioConnectionIo {
             ))));
         }
 
-        let mut lease = pool.acquire().await?;
-        if len > lease.pipe().capacity {
-            return Err(CompioReadError::fallback(format!(
-                "Compio splice read length {len} exceeds pipe capacity {}",
-                lease.pipe().capacity
-            )));
-        }
+        let prefix = encode_compio_splice_prefix(response, len, self.max_frame_size)
+            .map_err(CompioReadError::ordinary)?;
+        let frame_len = prefix
+            .len()
+            .checked_add(len)
+            .ok_or_else(|| CompioReadError::ordinary(IOError::create("Compio frame overflow")))?;
+        let mut lease = pool.acquire(frame_len).await?;
 
         let operation = match admission.operations.try_acquire(1) {
             Ok(permit) => permit,
@@ -942,32 +1085,6 @@ impl CompioConnectionIo {
                 .map(|metrics| metrics.active_guard(CompioReadResource::Operations, 1)),
             1,
         );
-        let byte = match admission.bytes.try_acquire(len) {
-            Ok(permit) => permit,
-            Err(LocalAdmissionTryError::NoPermits) => {
-                let wait = admission
-                    .metrics
-                    .as_ref()
-                    .map(|metrics| metrics.admission_wait(CompioReadResource::Bytes));
-                let result = admission.bytes.acquire(len).await;
-                drop(wait);
-                result
-                    .map_err(|_| CompioReadError::cancelled("Compio read byte admission closed"))?
-            }
-            Err(LocalAdmissionTryError::Closed) => {
-                return Err(CompioReadError::cancelled(
-                    "Compio read byte admission closed",
-                ));
-            }
-        };
-        let byte = MeteredReadPermit::new(
-            byte,
-            admission
-                .metrics
-                .as_ref()
-                .map(|metrics| metrics.active_guard(CompioReadResource::Bytes, len)),
-            len,
-        );
 
         if self.cancellation.is_cancelled() {
             return Err(CompioReadError::cancelled(
@@ -976,8 +1093,15 @@ impl CompioConnectionIo {
         }
         let file = self.file_for_read(seed.take(), sample_metrics)?;
         let cancellation = self.cancellation.begin()?;
+        // Once prefix staging starts, any failure or cancellation discards this
+        // pipe. There is no buffered retry after a potentially partial frame.
         lease.mark_dirty();
+        let prefix_len = prefix.len();
         let started = Instant::now();
+        lease.pipe().write_prefix(&prefix).map_err(|error| {
+            CompioReadError::ordinary(IOError::with_msg(error, "Compio splice prefix write"))
+        })?;
+        drop(prefix);
         let staged = async {
             let mut completed = 0usize;
             let mut eagain_retries = 0usize;
@@ -988,7 +1112,7 @@ impl CompioConnectionIo {
                             io::ErrorKind::InvalidInput,
                             "Compio splice offset overflow",
                         ),
-                        completed,
+                        "Compio splice offset",
                     )
                 })?;
                 match file
@@ -1001,7 +1125,7 @@ impl CompioConnectionIo {
                                 io::ErrorKind::UnexpectedEof,
                                 "Compio file-to-pipe splice reached EOF",
                             ),
-                            completed,
+                            "Compio file-to-pipe splice",
                         ));
                     }
                     Ok(amount) => {
@@ -1011,37 +1135,39 @@ impl CompioConnectionIo {
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                         eagain_retries += 1;
                         if eagain_retries >= 1024 {
-                            return Err((error, completed));
+                            return Err((error, "Compio file-to-pipe splice"));
                         }
                         compio::time::sleep(Duration::from_micros(50)).await;
                     }
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(error) => return Err((error, completed)),
+                    Err(error) => return Err((error, "Compio file-to-pipe splice")),
                 }
             }
-            Ok::<(), (io::Error, usize)>(())
+            Ok::<(), (io::Error, &'static str)>(())
         }
         .with_cancel(cancellation.token.clone())
         .fail_fast();
 
         match staged.await {
-            Ok(Ok(())) => Ok(CompioSpliceBytes {
-                lease,
-                cancellation,
-                _operation: operation,
-                byte,
-                len,
-                used_us: started.elapsed().as_micros() as u64,
-            }),
-            Ok(Err((error, completed))) if completed == 0 && splice_fallback_error(&error) => {
-                Err(CompioReadError::fallback(error.to_string()))
+            Ok(Ok(())) => {
+                // Splice uses a pipe-slot charge through the socket drain, not
+                // the buffered byte admission. Release operation admission as
+                // soon as exact file staging completes.
+                drop(operation);
+                Ok(CompioSpliceBytes {
+                    lease,
+                    cancellation,
+                    len,
+                    prefix_len,
+                    frame_len,
+                    used_us: started.elapsed().as_micros() as u64,
+                })
             }
-            Ok(Err((error, _))) => Err(CompioReadError::ordinary(IOError::with_msg(
-                error,
-                "Compio file-to-pipe splice",
+            Ok(Err((error, operation))) => Err(CompioReadError::ordinary(IOError::with_msg(
+                error, operation,
             ))),
             Err(_) => Err(CompioReadError::cancelled(
-                "Compio file-to-pipe splice was cancelled",
+                "Compio frame-to-pipe staging was cancelled",
             )),
         }
     }
@@ -1289,15 +1415,15 @@ impl SetLen for AdmittedReadBuffer {
     }
 }
 
-/// A fully staged splice payload whose pipe and admission remain live through
-/// the socket write. The pipe contains exactly `len` bytes until framing drains
-/// it; no user-space payload copy exists.
+/// A fully staged splice frame whose pipe remains live through the socket write.
+/// The pipe starts with the ORPC prefix followed by exactly `len` payload bytes;
+/// the file-stage operation permit is released and no buffered byte permit is held.
 pub struct CompioSpliceBytes {
     lease: CompioSpliceLease,
     cancellation: CompioReadCancellation,
-    _operation: MeteredReadPermit,
-    byte: MeteredReadPermit,
     len: usize,
+    prefix_len: usize,
+    frame_len: usize,
     used_us: u64,
 }
 
@@ -1307,10 +1433,10 @@ impl CompioSpliceBytes {
             CompioSplicePayload {
                 lease: self.lease,
                 cancellation: self.cancellation,
-                _byte: self.byte,
                 len: self.len,
-                remaining: self.len,
-                _operation: self._operation,
+                prefix_len: self.prefix_len,
+                frame_len: self.frame_len,
+                remaining: self.frame_len,
             },
             self.used_us,
         )
@@ -1326,15 +1452,23 @@ pub enum CompioReadResult {
 pub struct CompioSplicePayload {
     lease: CompioSpliceLease,
     cancellation: CompioReadCancellation,
-    _byte: MeteredReadPermit,
     len: usize,
+    prefix_len: usize,
+    frame_len: usize,
     remaining: usize,
-    _operation: MeteredReadPermit,
 }
 
 impl CompioSplicePayload {
     pub fn len(&self) -> usize {
         self.len
+    }
+
+    pub(crate) fn prefix_len(&self) -> usize {
+        self.prefix_len
+    }
+
+    pub(crate) fn frame_len(&self) -> usize {
+        self.frame_len
     }
 
     pub(crate) fn remaining(&self) -> usize {
@@ -1546,14 +1680,6 @@ impl CompioReadError {
     }
 }
 
-fn splice_fallback_error(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::WouldBlock
-        || matches!(
-            error.raw_os_error(),
-            Some(libc::EINVAL) | Some(libc::EOPNOTSUPP) | Some(libc::ENOSYS) | Some(libc::EXDEV)
-        )
-}
-
 impl Display for CompioReadError {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         Display::fmt(&self.error, f)
@@ -1567,36 +1693,40 @@ mod tests {
     use super::{
         CompioConnectionIo, CompioLocalFile, CompioReadBufferPool, CompioReadResult,
         CompioShardReadAdmission, CompioShardReadCancellation, CompioSplicePool,
-        LocalAdmissionResource, LocalAdmissionTryError, MAX_REUSABLE_READ_BUFFER_BYTES,
-        PROTOCOL_USIZE,
+        LocalAdmissionResource, LocalAdmissionTryError, MAX_COMPIO_SPLICE_FRAME_BYTES,
+        MAX_REUSABLE_READ_BUFFER_BYTES, PROTOCOL_USIZE,
     };
+    use crate::message::Builder;
     use bytes::BytesMut;
     use compio::io::AsyncReadAt;
     use std::io::{Read, Seek, SeekFrom, Write};
     use std::rc::Rc;
 
     #[test]
-    fn splice_pool_is_bounded_and_reuses_exclusive_pipe_slots() {
+    fn splice_pool_is_bounded_grows_and_reuses_exclusive_pipe_slots() {
         let runtime = compio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
             let pool = CompioSplicePool::new(1);
-            let first = pool.acquire().await.unwrap();
+            let required = 256 * 1024 + PROTOCOL_USIZE;
+            let first = pool.acquire(required).await.unwrap();
             let first_fd = first.pipe().identity();
-            assert!(first.pipe().capacity > 0);
+            assert!(first.pipe().capacity >= required);
 
-            let mut next = Box::pin(pool.acquire());
+            let mut next = Box::pin(pool.acquire(PROTOCOL_USIZE));
             assert!(matches!(
                 futures::poll!(next.as_mut()),
                 std::task::Poll::Pending
             ));
+            let grown_capacity = first.pipe().capacity;
             drop(first);
 
             let reused = next.await.unwrap();
             assert_eq!(reused.pipe().identity(), first_fd);
+            assert_eq!(reused.pipe().capacity, grown_capacity);
             drop(reused);
 
             pool.close();
-            assert!(pool.acquire().await.is_err());
+            assert!(pool.acquire(PROTOCOL_USIZE).await.is_err());
         });
     }
 
@@ -1795,12 +1925,12 @@ mod tests {
     }
 
     #[test]
-    fn file_to_pipe_splice_stages_exact_positional_bytes() {
+    fn file_to_pipe_splice_stages_prefix_and_exact_256k_positional_bytes() {
         let path = curvine_runtime::common::Utils::test_file();
         if let Some(parent) = std::path::Path::new(&path).parent() {
             std::fs::create_dir_all(parent).unwrap();
         }
-        let expected = (0..32 * 1024)
+        let expected = (0..512 * 1024)
             .map(|index| ((index * 31 + 7) & 0xff) as u8)
             .collect::<Vec<_>>();
         std::fs::write(&path, &expected).unwrap();
@@ -1808,23 +1938,31 @@ mod tests {
 
         let runtime = compio::runtime::Runtime::new().unwrap();
         runtime.block_on(async move {
-            let admission = CompioShardReadAdmission::new(1, 64 * 1024, None);
+            let read_len = 256 * 1024;
+            let admission = CompioShardReadAdmission::new(1, 2 * read_len, None);
             let splice_pool = CompioSplicePool::new(1);
             let io = CompioConnectionIo::with_splice_pool(
                 Some(admission.clone()),
                 CompioShardReadCancellation::new(),
                 Some(splice_pool),
             );
+            let request = Builder::new_rpc(7).req_id(42).seq_id(9).build();
+            let response = request.success();
             let mut seed = Some(seed);
             let payload = io
-                .try_splice_local_file(&mut seed, 13, 16 * 1024, false)
+                .try_splice_local_file(&mut seed, 13, read_len, false, &response)
                 .await
                 .unwrap();
             assert!(seed.is_none());
-            assert_eq!(payload.len, 16 * 1024);
-            assert_eq!(payload.byte.amount, 16 * 1024);
+            assert_eq!(payload.len, read_len);
+            assert_eq!(payload.prefix_len, PROTOCOL_USIZE);
+            assert_eq!(payload.frame_len, PROTOCOL_USIZE + read_len);
+            assert!(payload.lease.pipe().capacity >= payload.frame_len);
+            // Exact staging releases both admission domains before socket drain.
+            assert_eq!(admission.operations.available_permits(), 1);
+            assert_eq!(admission.bytes.available_permits(), 2 * read_len);
 
-            let mut actual = vec![0u8; payload.len];
+            let mut actual = vec![0u8; payload.frame_len];
             let mut completed = 0usize;
             while completed < actual.len() {
                 let result = unsafe {
@@ -1840,33 +1978,39 @@ mod tests {
                 );
                 completed += result as usize;
             }
-            assert_eq!(actual, expected[13..13 + 16 * 1024]);
-            drop(payload);
-            assert_eq!(admission.operations.available_permits(), 1);
-            assert_eq!(admission.bytes.available_permits(), 64 * 1024);
+            let mut prefix = BytesMut::from(&actual[..PROTOCOL_USIZE][..]);
+            let (protocol, header_len, data_len) =
+                crate::message::Message::decode_protocol(&mut prefix).unwrap();
+            assert_eq!(protocol.req_id, 42);
+            assert_eq!(protocol.seq_id, 9);
+            assert_eq!(header_len, 0);
+            assert_eq!(data_len, read_len as i32);
+            assert_eq!(&actual[PROTOCOL_USIZE..], &expected[13..13 + read_len]);
         });
         std::fs::remove_file(path).unwrap();
     }
 
     #[test]
-    fn splice_read_larger_than_pipe_capacity_preserves_the_file_seed() {
+    fn splice_read_larger_than_pipe_policy_preserves_the_file_seed() {
         let path = curvine_runtime::common::Utils::test_file();
         if let Some(parent) = std::path::Path::new(&path).parent() {
             std::fs::create_dir_all(parent).unwrap();
         }
-        std::fs::write(&path, vec![7; 256 * 1024]).unwrap();
+        std::fs::write(&path, []).unwrap();
         let seed = std::fs::File::open(&path).unwrap();
+        let read_len = MAX_COMPIO_SPLICE_FRAME_BYTES;
 
         let runtime = compio::runtime::Runtime::new().unwrap();
         runtime.block_on(async move {
             let io = CompioConnectionIo::with_splice_pool(
-                Some(CompioShardReadAdmission::new(1, 256 * 1024, None)),
+                Some(CompioShardReadAdmission::new(1, read_len + 1, None)),
                 CompioShardReadCancellation::new(),
                 Some(CompioSplicePool::new(1)),
             );
+            let response = Builder::new_rpc(7).build().success();
             let mut seed = Some(seed);
             let error = match io
-                .try_splice_local_file(&mut seed, 0, 256 * 1024, false)
+                .try_splice_local_file(&mut seed, 0, read_len, false, &response)
                 .await
             {
                 Ok(_) => panic!("oversized splice read unexpectedly succeeded"),
@@ -1884,7 +2028,8 @@ mod tests {
         if let Some(parent) = std::path::Path::new(&path).parent() {
             std::fs::create_dir_all(parent).unwrap();
         }
-        let expected = (0..256 * 1024)
+        let read_len = MAX_COMPIO_SPLICE_FRAME_BYTES;
+        let expected = (0..read_len)
             .map(|index| ((index * 13 + 3) & 0xff) as u8)
             .collect::<Vec<_>>();
         std::fs::write(&path, &expected).unwrap();
@@ -1893,12 +2038,13 @@ mod tests {
         let runtime = compio::runtime::Runtime::new().unwrap();
         runtime.block_on(async move {
             let io = CompioConnectionIo::with_splice_pool(
-                Some(CompioShardReadAdmission::new(1, 256 * 1024, None)),
+                Some(CompioShardReadAdmission::new(1, read_len, None)),
                 CompioShardReadCancellation::new(),
                 Some(CompioSplicePool::new(1)),
             );
+            let response = Builder::new_rpc(7).build().success();
             let selected = io
-                .read_local_file_selected(Some(seed), 0, expected.len(), false)
+                .read_local_file_selected(Some(seed), 0, expected.len(), false, &response)
                 .await
                 .unwrap();
             let CompioReadResult::BufferedFallback(read) = selected else {

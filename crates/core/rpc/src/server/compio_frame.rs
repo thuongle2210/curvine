@@ -13,6 +13,8 @@
 // limitations under the License.
 
 use crate::message::{Message, PROTOCOL_USIZE};
+#[cfg(test)]
+use crate::server::compio_read::encode_compio_splice_prefix;
 use crate::server::compio_read::{CompioReadGuard, CompioSplicePayload};
 use crate::server::rpc_metrics::{RpcConnectionMetrics, RpcStage, RpcWriteMode};
 use bytes::BytesMut;
@@ -275,32 +277,13 @@ impl CompioRpcFrame {
     /// Encode only the ORPC protocol and header for an external splice payload.
     /// The declared data length is explicit because the payload is not present
     /// in `Message::data`.
+    #[cfg(test)]
     pub(super) fn splice_prefix(
         &self,
         message: &Message,
         payload_len: usize,
     ) -> IOResult<BytesMut> {
-        if !message.data.is_empty() {
-            return Err(IOError::create(
-                "Compio splice response message already owns an in-memory payload",
-            ));
-        }
-        let limit = self
-            .max_frame_size
-            .min(crate::message::MAX_FRAME_SIZE as usize);
-        let declared_size = (PROTOCOL_USIZE + message.header_len() + payload_len)
-            .saturating_sub(std::mem::size_of::<i32>());
-        if declared_size > limit {
-            return Err(IOError::create(format!(
-                "Compio splice response frame {declared_size} exceeds maximum {limit}"
-            )));
-        }
-        let mut prefix = BytesMut::with_capacity(PROTOCOL_USIZE + message.header_len());
-        message.encode_protocol_with_len(&mut prefix, payload_len);
-        if let Some(header) = message.header_bytes() {
-            prefix.extend_from_slice(header);
-        }
-        Ok(prefix)
+        encode_compio_splice_prefix(message, payload_len, self.max_frame_size)
     }
 
     /// Read one complete frame. `None` means a clean EOF before the next frame;
@@ -485,7 +468,23 @@ impl CompioRpcFrame {
             .map(|metrics| metrics.timer(RpcStage::ResponseSerialize));
         #[cfg(feature = "compio-profile")]
         let prepare_started = Instant::now();
-        let prefix = self.splice_prefix(&message, bytes)?;
+        if !message.data.is_empty() {
+            return Err(IOError::create(
+                "Compio splice response message already owns an in-memory payload",
+            ));
+        }
+        let expected_prefix_len = PROTOCOL_USIZE
+            .checked_add(message.header_len())
+            .ok_or_else(|| IOError::create("Compio splice prefix length overflow"))?;
+        let expected_frame_len = expected_prefix_len
+            .checked_add(bytes)
+            .ok_or_else(|| IOError::create("Compio splice frame length overflow"))?;
+        if payload.prefix_len() != expected_prefix_len || payload.frame_len() != expected_frame_len
+        {
+            return Err(IOError::create(
+                "Compio splice payload does not match its response frame",
+            ));
+        }
         drop(serialize);
         #[cfg(feature = "compio-profile")]
         self.profile
@@ -499,14 +498,6 @@ impl CompioRpcFrame {
         #[cfg(feature = "compio-profile")]
         let network_started = Instant::now();
         let result = async {
-            #[cfg(not(feature = "compio-profile"))]
-            let BufResult(prefix_result, _prefix) = writer.write_all(prefix).await;
-            #[cfg(feature = "compio-profile")]
-            let BufResult(prefix_result, _prefix) =
-                write_scalar_profiled(writer, prefix, &self.profile).await;
-            prefix_result
-                .map_err(|error| IOError::with_msg(error, "Compio write splice response prefix"))?;
-
             loop {
                 let remaining = payload.remaining();
                 if remaining == 0 {
@@ -531,7 +522,7 @@ impl CompioRpcFrame {
                     }
                     Ok(BufResult(Ok(amount), _)) => payload
                         .advance(amount)
-                        .map_err(|error| IOError::with_msg(error, "Compio splice payload"))?,
+                        .map_err(|error| IOError::with_msg(error, "Compio splice frame"))?,
                     Ok(BufResult(Err(error), _))
                         if error.kind() == std::io::ErrorKind::WouldBlock =>
                     {
@@ -551,7 +542,7 @@ impl CompioRpcFrame {
             }
             payload
                 .finish()
-                .map_err(|error| IOError::with_msg(error, "Compio splice payload"))
+                .map_err(|error| IOError::with_msg(error, "Compio splice frame"))
         }
         .await;
         #[cfg(feature = "compio-profile")]
@@ -867,18 +858,23 @@ mod tests {
                 CompioShardReadCancellation::new(),
                 Some(CompioSplicePool::new(1)),
             );
+            let request = Builder::new_rpc(7).req_id(42).seq_id(9).build();
+            let response = request.success();
             let selected = io
-                .read_local_file_selected(Some(seed), 0, expected.len(), false)
+                .read_local_file_selected(Some(seed), 0, expected.len(), false, &response)
                 .await
                 .unwrap();
             let CompioReadResult::Splice(read) = selected else {
                 panic!("eligible read did not select splice")
             };
             let (mut payload, _used_us) = read.into_parts();
-            let request = Builder::new_rpc(7).req_id(42).seq_id(9).build();
+            assert_eq!(payload.prefix_len(), PROTOCOL_USIZE);
+            assert_eq!(payload.remaining(), PROTOCOL_USIZE + expected.len());
+            assert_eq!(admission.available_operations(), 1);
+            assert_eq!(admission.available_bytes(), 16 * 1024);
             let frame = CompioRpcFrame::new(64 * 1024).unwrap();
             frame
-                .write_splice(&mut server_tx, request.success(), &mut payload)
+                .write_splice(&mut server_tx, response, &mut payload)
                 .await
                 .unwrap();
             assert_eq!(payload.remaining(), 0);
@@ -928,23 +924,26 @@ mod tests {
                 CompioShardReadCancellation::new(),
                 Some(CompioSplicePool::new(1)),
             );
+            let request = Builder::new_rpc(7).req_id(84).seq_id(2).build();
+            let response = request.success();
             let selected = io
-                .read_local_file_selected(Some(seed), 0, 16 * 1024, false)
+                .read_local_file_selected(Some(seed), 0, 16 * 1024, false, &response)
                 .await
                 .unwrap();
             let CompioReadResult::Splice(read) = selected else {
                 panic!("eligible read did not select splice")
             };
             let (mut payload, _) = read.into_parts();
+            assert_eq!(admission.available_operations(), 1);
+            assert_eq!(admission.available_bytes(), 16 * 1024);
             payload.cancellation_token().cancel();
 
-            let request = Builder::new_rpc(7).req_id(84).seq_id(2).build();
             let frame = CompioRpcFrame::new(64 * 1024).unwrap();
             assert!(frame
-                .write_splice(&mut server_tx, request.success(), &mut payload)
+                .write_splice(&mut server_tx, response, &mut payload)
                 .await
                 .is_err());
-            assert_eq!(payload.remaining(), 16 * 1024);
+            assert_eq!(payload.remaining(), PROTOCOL_USIZE + 16 * 1024);
             drop(payload);
             assert_eq!(admission.available_operations(), 1);
             assert_eq!(admission.available_bytes(), 16 * 1024);
