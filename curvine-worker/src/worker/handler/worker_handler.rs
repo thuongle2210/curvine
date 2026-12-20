@@ -27,7 +27,7 @@ use curvine_proto::*;
 use curvine_rpc::handler::MessageHandler;
 use curvine_rpc::message::{Builder, Message, RequestStatus, ResponseStatus};
 #[cfg(all(feature = "compio-net", target_os = "linux"))]
-use curvine_rpc::server::{CompioConnectionIo, CompioDispatch, CompioResponse};
+use curvine_rpc::server::{CompioConnectionIo, CompioDispatch, CompioReadResult, CompioResponse};
 use curvine_runtime::common::SerdeUtils;
 use curvine_runtime::runtime::Runtime;
 use curvine_runtime::sync::FastMutex;
@@ -152,41 +152,46 @@ impl MessageHandler for WorkerHandler {
                 return Ok(CompioDispatch::Fallback(msg));
             }
 
-            let eligible = {
-                let handler = self.handler.lock();
-                matches!(
+            // Eligibility and preparation run under one lock pair. A handled
+            // request bypasses `handle`, so preserve its fault boundary exactly
+            // once before mutating the read session. The guard is released
+            // before the Compio I/O await.
+            let plan = {
+                let mut handler = self.handler.lock();
+                let eligible = matches!(
                     handler.as_ref(),
                     Some((_, BlockHandler::Reader(reader)))
                         if reader.compio_read_eligible(&msg)
-                )
+                );
+                if eligible {
+                    Self::before_dispatch(&msg)?;
+                    let h = self.get_handler(&msg, &mut handler)?;
+                    let BlockHandler::Reader(reader) = h else {
+                        return err_box!("Compio read dispatch selected a non-reader handler");
+                    };
+                    Some(reader.prepare_compio_read(&msg)?.ok_or_else(|| {
+                        FsError::common("Compio read plan disappeared after eligibility")
+                    })?)
+                } else {
+                    None
+                }
             };
-            if !eligible {
+            let Some(mut plan) = plan else {
                 // A req-id mismatch retires the prior Worker handler; also retire
                 // its shard-local descriptor. Other ineligible sessions were
                 // cleared on Open and remain on the synchronous path.
                 io.clear_file();
                 return Ok(CompioDispatch::Fallback(msg));
-            }
+            };
 
-            // A handled request bypasses `handle`, so preserve its fault and
-            // dispatch boundary exactly once before mutating the read session.
-            Self::before_dispatch(&msg)?;
-            let mut plan = {
-                let mut handler = self.handler.lock();
-                let h = self.get_handler(&msg, &mut handler)?;
-                let BlockHandler::Reader(reader) = h else {
-                    return err_box!("Compio read dispatch selected a non-reader handler");
-                };
-                reader.prepare_compio_read(&msg)?
-            }
-            .ok_or_else(|| FsError::common("Compio read plan disappeared after eligibility"))?;
-
+            let splice_response = msg.success();
             let read = io
-                .read_local_file(
+                .read_local_file_selected(
                     plan.file_seed.take(),
                     plan.positional.device_offset(),
                     plan.positional.read_len(),
                     msg.stage_metrics_sampled(),
+                    &splice_response,
                 )
                 .await;
             let read = match read {
@@ -205,6 +210,38 @@ impl MessageHandler for WorkerHandler {
                     return Err(FsError::from(error));
                 }
             };
+            let (read, splice_fallback) = match read {
+                CompioReadResult::Buffered(read) => (read, false),
+                CompioReadResult::BufferedFallback(read) => (read, true),
+                CompioReadResult::Splice(read) => {
+                    let (payload, used_us) = read.into_parts();
+                    let response = {
+                        let mut handler = self.handler.lock();
+                        let h = self.get_handler(&msg, &mut handler)?;
+                        let BlockHandler::Reader(reader) = h else {
+                            return err_box!(
+                                "Compio splice completion selected a non-reader handler"
+                            );
+                        };
+                        match reader.finish_compio_splice_read(
+                            &msg,
+                            &plan,
+                            payload.len(),
+                            used_us,
+                            splice_response,
+                        ) {
+                            Ok(response) => response,
+                            Err(error) => {
+                                reader.record_compio_read_error(&plan, &error);
+                                return Err(error);
+                            }
+                        }
+                    };
+                    return Ok(CompioDispatch::Handled(
+                        CompioResponse::with_splice_payload(response, payload),
+                    ));
+                }
+            };
             let (bytes, guard, used_us) = read.into_parts();
             let response = {
                 let mut handler = self.handler.lock();
@@ -212,6 +249,9 @@ impl MessageHandler for WorkerHandler {
                 let BlockHandler::Reader(reader) = h else {
                     return err_box!("Compio read completion selected a non-reader handler");
                 };
+                if splice_fallback {
+                    reader.record_compio_splice_read_fallback();
+                }
                 match reader.finish_compio_read(&msg, &plan, bytes, used_us) {
                     Ok(response) => response,
                     Err(error) => {

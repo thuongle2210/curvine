@@ -122,6 +122,9 @@ pub struct WorkerMetrics {
     pub(crate) read_error_count: CounterVec,
     pub(crate) compio_read_sessions: Counter,
     pub(crate) compio_sync_read_fallbacks: Counter,
+    pub(crate) compio_splice_read_fallbacks: Counter,
+    pub(crate) compio_splice_read_count: Counter,
+    pub(crate) compio_splice_read_bytes: Counter,
     pub(crate) compio_read_count: Counter,
     pub(crate) compio_read_bytes: Counter,
     pub(crate) compio_read_time_us: Counter,
@@ -245,6 +248,18 @@ impl WorkerMetrics {
                 "compio_sync_read_fallbacks",
                 "Compio read sessions that retained the synchronous fallback",
             )?,
+            compio_splice_read_fallbacks: m::new_counter(
+                "compio_splice_read_fallbacks",
+                "Eligible Compio splice reads that retained the buffered same-shard path",
+            )?,
+            compio_splice_read_count: m::new_counter(
+                "compio_splice_read_count",
+                "Reads staged through the Compio file-to-pipe splice route",
+            )?,
+            compio_splice_read_bytes: m::new_counter(
+                "compio_splice_read_bytes",
+                "Payload bytes staged through the Compio file-to-pipe splice route",
+            )?,
             compio_read_count,
             compio_read_bytes,
             compio_read_time_us,
@@ -340,6 +355,12 @@ impl WorkerMetrics {
         self.compio_read_count.inc();
     }
 
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    pub(crate) fn record_compio_splice_read(&self, bytes: usize) {
+        self.compio_splice_read_bytes.inc_by(bytes as i64);
+        self.compio_splice_read_count.inc();
+    }
+
     pub(crate) fn read_stage_metrics(&self, path: &'static str) -> Option<WorkerReadStageMetrics> {
         if !self.io_stage_metrics_enabled {
             return None;
@@ -381,6 +402,21 @@ impl WorkerMetrics {
 
     pub fn compio_sync_read_fallback_count(&self) -> i64 {
         self.compio_sync_read_fallbacks.get()
+    }
+
+    pub fn compio_splice_read_fallback_count(&self) -> i64 {
+        self.compio_splice_read_fallbacks.get()
+    }
+
+    /// Number of reads whose payload was exactly staged through file->pipe.
+    /// Socket delivery is tracked separately by RPC response metrics.
+    pub fn compio_splice_read_count(&self) -> i64 {
+        self.compio_splice_read_count.get()
+    }
+
+    /// Payload bytes exactly staged through file->pipe, before socket drain.
+    pub fn compio_splice_read_bytes(&self) -> i64 {
+        self.compio_splice_read_bytes.get()
     }
 
     pub fn compio_read_bytes(&self) -> i64 {

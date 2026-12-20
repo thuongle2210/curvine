@@ -14,8 +14,8 @@
 
 use super::compio_frame::{CompioReadProgress, CompioRpcFrame, ReceiveTimeoutKind};
 use super::compio_read::{
-    CompioConnectionIo, CompioDispatch, CompioResponse, CompioShardReadAdmission,
-    CompioShardReadCancellation,
+    CompioConnectionIo, CompioDispatch, CompioReadPayload, CompioResponse,
+    CompioShardReadAdmission, CompioShardReadCancellation, CompioSplicePool,
 };
 use crate::handler::MessageHandler;
 use crate::message::{Builder, Message, MAX_FRAME_SIZE};
@@ -118,6 +118,7 @@ struct ShardConfig {
     close_idle: bool,
     timeout: Duration,
     async_read: bool,
+    splice_read: bool,
     max_read_ops: usize,
     max_read_bytes: usize,
     io_stage_metrics_enabled: bool,
@@ -296,6 +297,7 @@ impl<M: MessageHandler> CompioServer<M> {
                     close_idle: conf.close_idle,
                     timeout: Duration::from_millis(conf.timeout_ms),
                     async_read: conf.compio_async_read,
+                    splice_read: conf.compio_splice_read,
                     max_read_ops: conf.compio_max_read_ops_per_shard,
                     max_read_bytes: conf.compio_max_read_bytes_per_shard,
                     io_stage_metrics_enabled: conf.io_stage_metrics_enabled,
@@ -479,6 +481,9 @@ fn shard_main<M: MessageHandler>(
     if config.async_read {
         proactor.detect_opcode_support(OpCodeFlag::Read);
     }
+    if config.splice_read {
+        proactor.detect_opcode_support(OpCodeFlag::Splice);
+    }
     let mut cpus = std::collections::HashSet::new();
     cpus.insert(config.cpu);
     let runtime = match RuntimeBuilder::new()
@@ -497,19 +502,20 @@ fn shard_main<M: MessageHandler>(
             return Ok(());
         }
     };
-    if config.async_read && !runtime.driver_type().is_iouring() {
+    if (config.async_read || config.splice_read) && !runtime.driver_type().is_iouring() {
         let _ = started.send(Err(IOError::create(
-            "Compio asynchronous read requires the io_uring driver",
+            "Compio asynchronous read and splice require the io_uring driver",
         )));
         return Ok(());
     }
     if config.async_read {
         log::info!(
-            "Compio shard {} started for asynchronous file reads: driver={:?}, read_ops={}, read_bytes={}",
+            "Compio shard {} started for asynchronous file reads: driver={:?}, read_ops={}, read_bytes={}, splice_read={}",
             config.shard_id,
             runtime.driver_type(),
             config.max_read_ops,
-            config.max_read_bytes
+            config.max_read_bytes,
+            config.splice_read
         );
     }
     let _ = started.send(Ok(()));
@@ -529,6 +535,9 @@ fn shard_main<M: MessageHandler>(
             )
         });
         let cancellation = CompioShardReadCancellation::new();
+        let splice_pool = config
+            .splice_read
+            .then(|| CompioSplicePool::new(config.max_read_ops));
         while let Ok(command) = receiver.recv_async().await {
             match command {
                 ShardCommand::Attach(attachment) => {
@@ -536,6 +545,7 @@ fn shard_main<M: MessageHandler>(
                     let rt = rt.clone();
                     let admission = admission.clone();
                     let cancellation = cancellation.clone();
+                    let splice_pool = splice_pool.clone();
                     let shard_metrics = shard_metrics.clone();
                     let rpc_metrics = rpc_metrics.clone();
                     compio::runtime::spawn(async move {
@@ -555,7 +565,12 @@ fn shard_main<M: MessageHandler>(
                             stream,
                             Arc::new(attachment.handler),
                             rt,
-                            CompioConnectionIo::new(admission, cancellation),
+                            CompioConnectionIo::with_splice_pool_and_frame_size(
+                                admission,
+                                cancellation,
+                                splice_pool,
+                                config.max_frame_size,
+                            ),
                             config,
                             rpc_metrics,
                             shard_metrics,
@@ -572,6 +587,9 @@ fn shard_main<M: MessageHandler>(
                         admission.close();
                     }
                     cancellation.cancel_all();
+                    if let Some(pool) = &splice_pool {
+                        pool.close();
+                    }
                     registry.shutdown_all();
                     // Waking reads and writes with SHUT_RDWR lets detached
                     // connection tasks observe the close and release their
@@ -747,20 +765,25 @@ async fn request_loop<M: MessageHandler>(
             }
         };
         let result = if response.not_empty() {
-            let (message, byte_guard) = response.into_parts();
-            let result = if let Some(mut guard) = byte_guard {
-                let (result, reusable_buffer) =
-                    frame.write_read(&mut writer, message, &mut guard).await;
-                // Keep the byte permit and frame prefix owner alive until the
-                // complete scalar or fallback socket write future finishes. The
-                // completed allocation can then return to the connection pool.
-                guard.recycle(reusable_buffer);
-                result
-            } else {
-                let (result, _) = frame.write(&mut writer, message).await;
-                result
-            };
-            result
+            let (message, read_payload) = response.into_parts();
+            match read_payload {
+                Some(CompioReadPayload::Buffered(mut guard)) => {
+                    let (result, reusable_buffer) =
+                        frame.write_read(&mut writer, message, &mut guard).await;
+                    // Keep the byte permit and frame prefix owner alive until the
+                    // complete scalar or fallback socket write future finishes. The
+                    // completed allocation can then return to the connection pool.
+                    guard.recycle(reusable_buffer);
+                    result
+                }
+                Some(CompioReadPayload::Splice(mut payload)) => {
+                    frame.write_splice(&mut writer, message, &mut payload).await
+                }
+                None => {
+                    let (result, _) = frame.write(&mut writer, message).await;
+                    result
+                }
+            }
         } else {
             Ok(())
         };
@@ -787,8 +810,11 @@ async fn receive_watchdog(
         compio::time::sleep(poll_interval).await;
         if let Some(kind) = progress.timeout_kind(timeout, close_idle) {
             progress.expire();
+            // The timeout is terminal for this connection. Shut both directions
+            // so a stalled response splice/readiness future can complete and be
+            // awaited before its pipe and admission owners are released.
             unsafe {
-                libc::shutdown(fd, libc::SHUT_RD);
+                libc::shutdown(fd, libc::SHUT_RDWR);
             }
             return kind;
         }
@@ -848,11 +874,12 @@ async fn dispatch_compio<M: MessageHandler>(
         }
     };
 
-    let (message, byte_guard) = response.into_parts();
+    let external_payload_len = response.payload_len();
+    let (message, read_payload) = response.into_parts();
     let response_limit = max_frame_size.min(MAX_FRAME_SIZE as usize);
-    let declared_size = message
-        .total_len()
-        .saturating_sub(std::mem::size_of::<i32>());
+    let declared_size =
+        (crate::message::PROTOCOL_USIZE + message.header_len() + external_payload_len)
+            .saturating_sub(std::mem::size_of::<i32>());
     let message = if declared_size > response_limit {
         let error = CommonErrorExt::from(format!(
             "request({}) response frame is {} bytes, over the {} byte limit",
@@ -864,7 +891,7 @@ async fn dispatch_compio<M: MessageHandler>(
     } else {
         message
     };
-    Ok(CompioResponse::from_parts(message, byte_guard))
+    Ok(CompioResponse::from_parts(message, read_payload))
 }
 
 async fn dispatch<M: MessageHandler>(

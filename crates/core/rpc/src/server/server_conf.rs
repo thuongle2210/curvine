@@ -40,6 +40,9 @@ pub struct ServerConf {
     pub compio_max_frame_size: usize,
     /// Use the Compio network shard's io_uring ring for eligible local reads.
     pub compio_async_read: bool,
+    /// Use the Compio shard's Linux splice path for eligible same-shard reads.
+    /// Disabled by default and independent of the legacy `enable_splice` path.
+    pub compio_splice_read: bool,
     /// In-flight file reads admitted by one shard.
     pub compio_max_read_ops_per_shard: usize,
     /// Read plus undrained response memory admitted by one shard.
@@ -91,6 +94,7 @@ impl ServerConf {
             compio_max_connections_per_shard: 1024,
             compio_max_frame_size: crate::message::MAX_FRAME_SIZE as usize,
             compio_async_read: false,
+            compio_splice_read: false,
             compio_max_read_ops_per_shard: 256,
             compio_max_read_bytes_per_shard: 256 * 1024 * 1024,
             hostname: hostname.into(),
@@ -127,6 +131,12 @@ impl ServerConf {
         self.network_backend.validate()?;
         if self.compio_async_read && self.network_backend != NetworkBackend::Compio {
             return err_box!("Compio asynchronous read requires the Compio network backend");
+        }
+        if self.compio_splice_read && self.network_backend != NetworkBackend::Compio {
+            return err_box!("Compio splice read requires the Compio network backend");
+        }
+        if self.compio_splice_read && !self.compio_async_read {
+            return err_box!("Compio splice read requires asynchronous Compio reads");
         }
         if self.network_backend == NetworkBackend::Compio {
             if self.timeout_ms == 0 {
@@ -217,6 +227,28 @@ impl Default for ServerConf {
 mod tests {
     use super::ServerConf;
     use crate::NetworkBackend;
+
+    #[test]
+    fn splice_read_is_opt_in_and_requires_compio_async_read() {
+        let mut conf = ServerConf::with_port(0);
+        assert!(!conf.compio_splice_read);
+        conf.compio_splice_read = true;
+        assert!(conf
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("Compio network backend"));
+
+        conf.network_backend = NetworkBackend::Compio;
+        assert!(conf
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("asynchronous Compio reads"));
+
+        conf.compio_async_read = true;
+        assert!(conf.validate().is_ok());
+    }
 
     #[test]
     fn asynchronous_read_reserves_ring_capacity_and_backend() {

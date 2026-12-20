@@ -265,6 +265,10 @@ log = { level = "info", log_dir = "logs", file_name = "worker.log" }
 # Verified checksums, sparse tails, SPDK, and short-circuit sessions stay on
 # their established fallback paths.
 # compio_async_read = false
+# Experimental zero-copy payload transfer for eligible Compio same-shard reads.
+# Requires network_backend = "compio" and compio_async_read = true. This is
+# independent of the legacy worker.enable_splice setting.
+# compio_splice_read = false
 # compio_max_read_ops_per_shard = 256
 # compio_max_read_bytes_per_shard = "256MB"
 # Diagnostic-only per-request RPC/read-stage and Compio pressure metrics.

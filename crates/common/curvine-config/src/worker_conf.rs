@@ -172,6 +172,10 @@ pub struct WorkerConf {
     /// shard. Disabled by default; synchronous LocalFile reads remain the
     /// production reference and fallback path.
     pub compio_async_read: bool,
+    /// Transfer eligible Compio same-shard read payloads through Linux splice.
+    /// Disabled by default and independent of the legacy `enable_splice` path.
+    /// Enabling this requires both the Compio backend and `compio_async_read`.
+    pub compio_splice_read: bool,
     /// Maximum simultaneous asynchronous read operations on one shard.
     pub compio_max_read_ops_per_shard: usize,
     /// Byte admission budget for read buffers and completed responses on one
@@ -335,6 +339,12 @@ impl WorkerConf {
     pub fn validate_network(&self) -> CommonResult<()> {
         if self.compio_async_read && self.network_backend != NetworkBackend::Compio {
             return err_box!("worker.compio_async_read requires network_backend = compio");
+        }
+        if self.compio_splice_read && self.network_backend != NetworkBackend::Compio {
+            return err_box!("worker.compio_splice_read requires network_backend = compio");
+        }
+        if self.compio_splice_read && !self.compio_async_read {
+            return err_box!("worker.compio_splice_read requires compio_async_read = true");
         }
         if self.network_backend != NetworkBackend::Compio {
             return Ok(());
@@ -510,6 +520,7 @@ impl Default for WorkerConf {
             compio_max_connections_per_shard: 1024,
             compio_max_frame_size: curvine_rpc::message::MAX_FRAME_SIZE as usize,
             compio_async_read: false,
+            compio_splice_read: false,
             compio_max_read_ops_per_shard: 256,
             compio_max_read_bytes_per_shard: "256MB".to_string(),
             transfer_io_threads: 0,
@@ -590,11 +601,47 @@ mod tests {
     fn compio_async_read_is_opt_in_with_bounded_defaults() {
         let conf = WorkerConf::default();
         assert!(!conf.compio_async_read);
+        assert!(!conf.compio_splice_read);
         assert!(conf.compio_max_read_ops_per_shard > 0);
         assert_eq!(
             conf.compio_max_read_bytes_per_shard().unwrap(),
             256 * 1024 * 1024
         );
+    }
+
+    #[test]
+    fn compio_splice_read_is_opt_in_and_independent_from_enable_splice() {
+        let parsed: WorkerConf =
+            toml::from_str("enable_splice = true\ncompio_splice_read = true").unwrap();
+        assert!(parsed.enable_splice);
+        assert!(parsed.compio_splice_read);
+
+        let legacy_only: WorkerConf = toml::from_str("enable_splice = true").unwrap();
+        assert!(legacy_only.enable_splice);
+        assert!(!legacy_only.compio_splice_read);
+    }
+
+    #[test]
+    fn compio_splice_read_requires_compio_async_read_and_backend() {
+        let mut conf = WorkerConf {
+            compio_splice_read: true,
+            ..WorkerConf::default()
+        };
+        assert!(conf
+            .validate_network()
+            .unwrap_err()
+            .to_string()
+            .contains("network_backend = compio"));
+
+        conf.network_backend = curvine_rpc::NetworkBackend::Compio;
+        assert!(conf
+            .validate_network()
+            .unwrap_err()
+            .to_string()
+            .contains("compio_async_read = true"));
+
+        conf.compio_async_read = true;
+        assert!(conf.validate_network().is_ok());
     }
 
     #[test]
