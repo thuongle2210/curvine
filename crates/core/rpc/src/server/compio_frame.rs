@@ -871,13 +871,15 @@ mod tests {
             assert_eq!(payload.prefix_len(), PROTOCOL_USIZE);
             assert_eq!(payload.remaining(), PROTOCOL_USIZE + expected.len());
             assert_eq!(admission.available_operations(), 1);
-            assert_eq!(admission.available_bytes(), 16 * 1024);
+            assert_eq!(admission.available_bytes(), 0);
             let frame = CompioRpcFrame::new(64 * 1024).unwrap();
             frame
                 .write_splice(&mut server_tx, response, &mut payload)
                 .await
                 .unwrap();
             assert_eq!(payload.remaining(), 0);
+            assert_eq!(admission.available_operations(), 1);
+            assert_eq!(admission.available_bytes(), 16 * 1024);
 
             let response = frame
                 .read(
@@ -935,7 +937,7 @@ mod tests {
             };
             let (mut payload, _) = read.into_parts();
             assert_eq!(admission.available_operations(), 1);
-            assert_eq!(admission.available_bytes(), 16 * 1024);
+            assert_eq!(admission.available_bytes(), 0);
             payload.cancellation_token().cancel();
 
             let frame = CompioRpcFrame::new(64 * 1024).unwrap();
@@ -944,6 +946,7 @@ mod tests {
                 .await
                 .is_err());
             assert_eq!(payload.remaining(), PROTOCOL_USIZE + 16 * 1024);
+            assert_eq!(admission.available_bytes(), 0);
             drop(payload);
             assert_eq!(admission.available_operations(), 1);
             assert_eq!(admission.available_bytes(), 16 * 1024);
