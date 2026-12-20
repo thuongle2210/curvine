@@ -62,7 +62,8 @@ struct RpcMetrics {
     compio_read_admission_wait_duration_us: HistogramVec,
     compio_io_uring_events_total: CounterVec,
     compio_read_stage_duration_us: HistogramVec,
-    compio_splice_events_total: CounterVec,
+    compio_splice_sampled_events_total: CounterVec,
+    compio_splice_stage_duration_us: HistogramVec,
 }
 
 impl RpcMetrics {
@@ -147,10 +148,16 @@ impl RpcMetrics {
                 &["shard", "stage"],
                 STAGE_DURATION_BUCKETS_US,
             )?,
-            compio_splice_events_total: Metrics::new_counter_vec(
-                "compio_splice_transfer_events_total",
-                "Compio splice transfer events by bounded shard, phase, and event",
+            compio_splice_sampled_events_total: Metrics::new_counter_vec(
+                "compio_splice_transfer_sampled_events_total",
+                "Sampled Compio splice transfer diagnostics by shard, phase, and event",
                 &["shard", "phase", "event"],
+            )?,
+            compio_splice_stage_duration_us: Metrics::new_histogram_vec_with_buckets(
+                "compio_splice_stage_duration_us",
+                "Sampled Compio splice transfer stage duration in microseconds",
+                &["shard", "stage"],
+                STAGE_DURATION_BUCKETS_US,
             )?,
         })
     }
@@ -402,8 +409,54 @@ impl RpcConnectionMetrics {
 }
 
 #[derive(Clone)]
+struct CompioSpliceEventMetrics {
+    pipe_acquire_operation: Counter,
+    pipe_acquire_wait: Counter,
+    pipe_acquire_resize: Counter,
+    pipe_acquire_complete: Counter,
+    pipe_acquire_fallback: Counter,
+    pipe_acquire_error: Counter,
+    admission_operation_wait: Counter,
+    admission_operation_acquired: Counter,
+    admission_byte_wait: Counter,
+    admission_byte_acquired: Counter,
+    admission_closed: Counter,
+    file_operation: Counter,
+    file_complete: Counter,
+    file_partial: Counter,
+    file_eagain: Counter,
+    file_interrupted: Counter,
+    file_fallback: Counter,
+    file_zero: Counter,
+    file_error: Counter,
+    socket_operation: Counter,
+    socket_complete: Counter,
+    socket_partial: Counter,
+    socket_eagain: Counter,
+    socket_interrupted: Counter,
+    socket_success: Counter,
+    socket_zero: Counter,
+    socket_cancel: Counter,
+    socket_error: Counter,
+    socket_prefix_mismatch: Counter,
+    ready_wait: Counter,
+    ready_ready: Counter,
+    ready_cancel: Counter,
+    ready_error: Counter,
+}
+
+#[derive(Clone)]
+struct CompioSpliceStageMetrics {
+    pipe_acquire: Histogram,
+    admission: Histogram,
+    prefix_stage: Histogram,
+    file_splice: Histogram,
+    socket_splice: Histogram,
+    socket_ready: Histogram,
+}
+
+#[derive(Clone)]
 pub(crate) struct CompioShardMetrics {
-    shard: String,
     connections: Gauge,
     active_operations: Gauge,
     active_bytes: Gauge,
@@ -425,15 +478,20 @@ pub(crate) struct CompioShardMetrics {
     dispatch_handled: Counter,
     dispatch_fallback: Counter,
     dispatch_abort: Counter,
-    splice_events: CounterVec,
+    splice_events: CompioSpliceEventMetrics,
+    splice_stages: CompioSpliceStageMetrics,
 }
 
 impl CompioShardMetrics {
     pub(crate) fn new(enabled: bool, shard: usize) -> Option<Self> {
         let metrics = RpcMetrics::force(enabled)?;
         let shard = shard.to_string();
+        let splice_event = |phase: &str, event: &str| {
+            metrics
+                .compio_splice_sampled_events_total
+                .with_label_values(&[shard.as_str(), phase, event])
+        };
         Some(Self {
-            shard: shard.clone(),
             connections: metrics
                 .compio_shard_connections
                 .with_label_values(&[&shard]),
@@ -497,7 +555,64 @@ impl CompioShardMetrics {
             dispatch_abort: metrics
                 .compio_dispatch_total
                 .with_label_values(&[&shard, "abort"]),
-            splice_events: metrics.compio_splice_events_total.clone(),
+            splice_events: CompioSpliceEventMetrics {
+                pipe_acquire_operation: splice_event("pipe_acquire", "operation"),
+                pipe_acquire_wait: splice_event("pipe_acquire", "wait"),
+                pipe_acquire_resize: splice_event("pipe_acquire", "resize"),
+                pipe_acquire_complete: splice_event("pipe_acquire", "complete"),
+                pipe_acquire_fallback: splice_event("pipe_acquire", "fallback"),
+                pipe_acquire_error: splice_event("pipe_acquire", "error"),
+                admission_operation_wait: splice_event("splice_admission", "operation_wait"),
+                admission_operation_acquired: splice_event(
+                    "splice_admission",
+                    "operation_acquired",
+                ),
+                admission_byte_wait: splice_event("splice_admission", "byte_wait"),
+                admission_byte_acquired: splice_event("splice_admission", "byte_acquired"),
+                admission_closed: splice_event("splice_admission", "closed"),
+                file_operation: splice_event("file_splice", "operation"),
+                file_complete: splice_event("file_splice", "complete"),
+                file_partial: splice_event("file_splice", "partial"),
+                file_eagain: splice_event("file_splice", "eagain"),
+                file_interrupted: splice_event("file_splice", "interrupted"),
+                file_fallback: splice_event("file_splice", "fallback"),
+                file_zero: splice_event("file_splice", "zero"),
+                file_error: splice_event("file_splice", "error"),
+                socket_operation: splice_event("socket_splice", "operation"),
+                socket_complete: splice_event("socket_splice", "complete"),
+                socket_partial: splice_event("socket_splice", "partial"),
+                socket_eagain: splice_event("socket_splice", "eagain"),
+                socket_interrupted: splice_event("socket_splice", "interrupted"),
+                socket_success: splice_event("socket_splice", "success"),
+                socket_zero: splice_event("socket_splice", "zero"),
+                socket_cancel: splice_event("socket_splice", "cancel"),
+                socket_error: splice_event("socket_splice", "error"),
+                socket_prefix_mismatch: splice_event("socket_splice", "prefix_mismatch"),
+                ready_wait: splice_event("socket_ready", "wait"),
+                ready_ready: splice_event("socket_ready", "ready"),
+                ready_cancel: splice_event("socket_ready", "cancel"),
+                ready_error: splice_event("socket_ready", "error"),
+            },
+            splice_stages: CompioSpliceStageMetrics {
+                pipe_acquire: metrics
+                    .compio_splice_stage_duration_us
+                    .with_label_values(&[shard.as_str(), "pipe_acquire"]),
+                admission: metrics
+                    .compio_splice_stage_duration_us
+                    .with_label_values(&[shard.as_str(), "splice_admission"]),
+                prefix_stage: metrics
+                    .compio_splice_stage_duration_us
+                    .with_label_values(&[shard.as_str(), "prefix_stage"]),
+                file_splice: metrics
+                    .compio_splice_stage_duration_us
+                    .with_label_values(&[shard.as_str(), "file_splice"]),
+                socket_splice: metrics
+                    .compio_splice_stage_duration_us
+                    .with_label_values(&[shard.as_str(), "socket_splice"]),
+                socket_ready: metrics
+                    .compio_splice_stage_duration_us
+                    .with_label_values(&[shard.as_str(), "socket_ready"]),
+            },
         })
     }
 
@@ -572,16 +687,88 @@ impl CompioShardMetrics {
     }
 
     pub(crate) fn record_splice_event(&self, phase: &'static str, event: &'static str) {
-        self.splice_events
-            .with_label_values(&[self.shard.as_str(), phase, event])
-            .inc();
+        let counter = match (phase, event) {
+            ("pipe_acquire", "operation") => &self.splice_events.pipe_acquire_operation,
+            ("pipe_acquire", "wait") => &self.splice_events.pipe_acquire_wait,
+            ("pipe_acquire", "resize") => &self.splice_events.pipe_acquire_resize,
+            ("pipe_acquire", "complete") => &self.splice_events.pipe_acquire_complete,
+            ("pipe_acquire", "fallback") => &self.splice_events.pipe_acquire_fallback,
+            ("pipe_acquire", "error") => &self.splice_events.pipe_acquire_error,
+            ("splice_admission", "operation_wait") => &self.splice_events.admission_operation_wait,
+            ("splice_admission", "operation_acquired") => {
+                &self.splice_events.admission_operation_acquired
+            }
+            ("splice_admission", "byte_wait") => &self.splice_events.admission_byte_wait,
+            ("splice_admission", "byte_acquired") => &self.splice_events.admission_byte_acquired,
+            ("splice_admission", "closed") => &self.splice_events.admission_closed,
+            ("file_splice", "operation") => &self.splice_events.file_operation,
+            ("file_splice", "complete") => &self.splice_events.file_complete,
+            ("file_splice", "partial") => &self.splice_events.file_partial,
+            ("file_splice", "eagain") => &self.splice_events.file_eagain,
+            ("file_splice", "interrupted") => &self.splice_events.file_interrupted,
+            ("file_splice", "fallback") => &self.splice_events.file_fallback,
+            ("file_splice", "zero") => &self.splice_events.file_zero,
+            ("file_splice", "error") => &self.splice_events.file_error,
+            ("socket_splice", "operation") => &self.splice_events.socket_operation,
+            ("socket_splice", "complete") => &self.splice_events.socket_complete,
+            ("socket_splice", "partial") => &self.splice_events.socket_partial,
+            ("socket_splice", "eagain") => &self.splice_events.socket_eagain,
+            ("socket_splice", "interrupted") => &self.splice_events.socket_interrupted,
+            ("socket_splice", "success") => &self.splice_events.socket_success,
+            ("socket_splice", "zero") => &self.splice_events.socket_zero,
+            ("socket_splice", "cancel") => &self.splice_events.socket_cancel,
+            ("socket_splice", "error") => &self.splice_events.socket_error,
+            ("socket_splice", "prefix_mismatch") => &self.splice_events.socket_prefix_mismatch,
+            ("socket_ready", "wait") => &self.splice_events.ready_wait,
+            ("socket_ready", "ready") => &self.splice_events.ready_ready,
+            ("socket_ready", "cancel") => &self.splice_events.ready_cancel,
+            ("socket_ready", "error") => &self.splice_events.ready_error,
+            _ => unreachable!("unregistered Compio splice metric phase/event"),
+        };
+        counter.inc();
+    }
+
+    pub(crate) fn splice_stage_timer(&self, stage: &'static str) -> RpcMetricTimer {
+        let histogram = match stage {
+            "pipe_acquire" => &self.splice_stages.pipe_acquire,
+            "splice_admission" => &self.splice_stages.admission,
+            "prefix_stage" => &self.splice_stages.prefix_stage,
+            "file_splice" => &self.splice_stages.file_splice,
+            "socket_splice" => &self.splice_stages.socket_splice,
+            "socket_ready" => &self.splice_stages.socket_ready,
+            _ => unreachable!("unregistered Compio splice stage"),
+        };
+        RpcMetricTimer::new(histogram.clone())
     }
 
     #[cfg(test)]
     pub(crate) fn splice_event_count(&self, phase: &'static str, event: &'static str) -> i64 {
-        self.splice_events
-            .with_label_values(&[self.shard.as_str(), phase, event])
-            .get()
+        self.splice_events_for_test(phase, event).get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn splice_stage_count(&self, stage: &'static str) -> u64 {
+        let histogram = match stage {
+            "pipe_acquire" => &self.splice_stages.pipe_acquire,
+            "splice_admission" => &self.splice_stages.admission,
+            "prefix_stage" => &self.splice_stages.prefix_stage,
+            "file_splice" => &self.splice_stages.file_splice,
+            "socket_splice" => &self.splice_stages.socket_splice,
+            "socket_ready" => &self.splice_stages.socket_ready,
+            _ => panic!("test requested unregistered Compio splice stage"),
+        };
+        histogram.get_sample_count()
+    }
+
+    #[cfg(test)]
+    fn splice_events_for_test(&self, phase: &'static str, event: &'static str) -> &Counter {
+        match (phase, event) {
+            ("socket_splice", "operation") => &self.splice_events.socket_operation,
+            ("socket_splice", "success") => &self.splice_events.socket_success,
+            ("socket_splice", "cancel") => &self.splice_events.socket_cancel,
+            ("file_splice", "eagain") => &self.splice_events.file_eagain,
+            _ => panic!("test requested unregistered Compio splice metric"),
+        }
     }
 }
 
@@ -691,6 +878,7 @@ mod tests {
         let queued_before = metrics.queued_operations.get();
         let waits_before = metrics.operation_waits.get();
         let splice_before = metrics.splice_event_count("socket_splice", "operation");
+        let stage_before = metrics.splice_stage_count("socket_splice");
         {
             let _active = metrics.active_guard(CompioReadResource::Operations, 1);
             assert_eq!(metrics.active_operations.get(), operations_before + 1);
@@ -707,5 +895,21 @@ mod tests {
             metrics.splice_event_count("socket_splice", "operation"),
             splice_before + 1
         );
+        for stage in [
+            "pipe_acquire",
+            "splice_admission",
+            "prefix_stage",
+            "file_splice",
+            "socket_splice",
+            "socket_ready",
+        ] {
+            let before = if stage == "socket_splice" {
+                stage_before
+            } else {
+                metrics.splice_stage_count(stage)
+            };
+            drop(metrics.splice_stage_timer(stage));
+            assert_eq!(metrics.splice_stage_count(stage), before + 1);
+        }
     }
 }

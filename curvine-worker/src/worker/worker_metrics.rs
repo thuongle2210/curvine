@@ -254,11 +254,11 @@ impl WorkerMetrics {
             )?,
             compio_splice_read_count: m::new_counter(
                 "compio_splice_read_count",
-                "Reads completed through the Compio splice route",
+                "Reads staged through the Compio file-to-pipe splice route",
             )?,
             compio_splice_read_bytes: m::new_counter(
                 "compio_splice_read_bytes",
-                "Payload bytes completed through the Compio splice route",
+                "Payload bytes staged through the Compio file-to-pipe splice route",
             )?,
             compio_read_count,
             compio_read_bytes,
@@ -408,10 +408,13 @@ impl WorkerMetrics {
         self.compio_splice_read_fallbacks.get()
     }
 
+    /// Number of reads whose payload was exactly staged through file->pipe.
+    /// Socket delivery is tracked separately by RPC response metrics.
     pub fn compio_splice_read_count(&self) -> i64 {
         self.compio_splice_read_count.get()
     }
 
+    /// Payload bytes exactly staged through file->pipe, before socket drain.
     pub fn compio_splice_read_bytes(&self) -> i64 {
         self.compio_splice_read_bytes.get()
     }

@@ -13,9 +13,9 @@
 // limitations under the License.
 
 use crate::message::{Message, PROTOCOL_USIZE};
-use crate::server::compio_read::{
-    encode_compio_splice_prefix, CompioReadGuard, CompioSplicePayload,
-};
+#[cfg(test)]
+use crate::server::compio_read::encode_compio_splice_prefix;
+use crate::server::compio_read::{CompioReadGuard, CompioSplicePayload};
 use crate::server::rpc_metrics::{RpcConnectionMetrics, RpcStage, RpcWriteMode};
 use bytes::BytesMut;
 use compio::buf::{BufResult, IoVectoredBuf};
@@ -278,6 +278,7 @@ impl CompioRpcFrame {
     /// Encode only the ORPC protocol and header for an external splice payload.
     /// The declared data length is explicit because the payload is not present
     /// in `Message::data`.
+    #[cfg(test)]
     pub(super) fn splice_prefix(
         &self,
         message: &Message,
@@ -473,14 +474,17 @@ impl CompioRpcFrame {
                 "Compio splice response message already owns an in-memory payload",
             ));
         }
-        let expected_prefix = self.splice_prefix(&message, bytes)?;
-        let expected_prefix_len = expected_prefix.len();
+        let mut protocol = [0u8; PROTOCOL_USIZE];
+        message.encode_protocol_with_len(&mut protocol.as_mut_slice(), bytes);
+        let expected_prefix_len = PROTOCOL_USIZE
+            .checked_add(message.header_len())
+            .ok_or_else(|| IOError::create("Compio splice prefix length overflow"))?;
         let expected_frame_len = expected_prefix_len
             .checked_add(bytes)
             .ok_or_else(|| IOError::create("Compio splice frame length overflow"))?;
         if payload.prefix_len() != expected_prefix_len
             || payload.frame_len() != expected_frame_len
-            || !payload.prefix_matches(&expected_prefix)
+            || !payload.prefix_matches(&protocol, message.header_bytes())
         {
             payload.record_splice_event("socket_splice", "prefix_mismatch");
             return Err(IOError::create(
@@ -488,17 +492,12 @@ impl CompioRpcFrame {
             ));
         }
         drop(serialize);
+        let socket_stage = payload.splice_stage_timer("socket_splice");
         #[cfg(feature = "compio-profile")]
         self.profile
             .record_prepare(prepare_started.elapsed().as_nanos() as u64, bytes, 1, true);
 
-        let poll_fd = match writer.to_poll_fd() {
-            Ok(poll_fd) => poll_fd,
-            Err(error) => {
-                payload.record_splice_event("socket_ready", "error");
-                return Err(IOError::with_msg(error, "create Compio socket poll handle"));
-            }
-        };
+        let mut poll_fd = None;
         let network = self
             .metrics
             .as_ref()
@@ -570,15 +569,31 @@ impl CompioRpcFrame {
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         payload.record_splice_event("socket_splice", "eagain");
                         payload.record_splice_event("socket_ready", "wait");
-                        let ready = std::future::poll_fn(|cx| poll_fd.poll_write_ready(cx))
-                            .with_cancel(token.clone());
+                        if poll_fd.is_none() {
+                            let poll_timer = payload.splice_stage_timer("socket_ready");
+                            poll_fd = Some(writer.to_poll_fd().map_err(|error| {
+                                payload.record_splice_event("socket_ready", "error");
+                                IOError::with_msg(error, "create Compio socket poll handle")
+                            })?);
+                            drop(poll_timer);
+                        }
+                        let ready_timer = payload.splice_stage_timer("socket_ready");
+                        let ready = std::future::poll_fn(|cx| {
+                            poll_fd
+                                .as_ref()
+                                .expect("Compio socket poll handle must exist")
+                                .poll_write_ready(cx)
+                        })
+                        .with_cancel(token.clone());
                         let cancelled = token.clone().wait();
                         futures::pin_mut!(ready, cancelled);
                         match select(ready.as_mut(), cancelled.as_mut()).await {
                             Either::Left((Ok(()), _)) if !token.is_cancelled() => {
+                                drop(ready_timer);
                                 payload.record_splice_event("socket_ready", "ready");
                             }
                             Either::Left((result, _)) => {
+                                drop(ready_timer);
                                 shutdown_splice_socket(writer);
                                 payload.record_splice_event(
                                     "socket_ready",
@@ -599,6 +614,7 @@ impl CompioRpcFrame {
                                 });
                             }
                             Either::Right(((), ready)) => {
+                                drop(ready_timer);
                                 shutdown_splice_socket(writer);
                                 payload.record_splice_event("socket_ready", "cancel");
                                 let _ = ready.await;
@@ -622,6 +638,7 @@ impl CompioRpcFrame {
                 .map_err(|error| IOError::with_msg(error, "Compio splice frame"))
         }
         .await;
+        drop(socket_stage);
         #[cfg(feature = "compio-profile")]
         self.profile
             .record_network(network_started.elapsed().as_nanos() as u64);
@@ -1157,7 +1174,7 @@ mod tests {
             let request = Builder::new_rpc(7).req_id(96).seq_id(4).build();
             let response = request.success();
             let selected = io
-                .read_local_file_selected(Some(seed), 0, len, false, &response)
+                .read_local_file_selected(Some(seed), 0, len, true, &response)
                 .await
                 .unwrap();
             let CompioReadResult::Splice(read) = selected else {

@@ -13,7 +13,9 @@
 // limitations under the License.
 
 use crate::message::{Message, MAX_FRAME_SIZE, PROTOCOL_USIZE};
-use crate::server::rpc_metrics::{CompioReadResource, CompioShardMetrics, GaugeGuard};
+use crate::server::rpc_metrics::{
+    CompioReadResource, CompioShardMetrics, GaugeGuard, RpcMetricTimer,
+};
 use bytes::BytesMut;
 use compio::buf::{BufResult, IntoInner, IoBuf, IoBufMut, SetLen};
 use compio::driver::{
@@ -1219,9 +1221,25 @@ impl CompioConnectionIo {
             .checked_add(len)
             .ok_or_else(|| CompioReadError::ordinary(IOError::create("Compio frame overflow")))?;
         let required_capacity = pool.required_capacity(prefix.len(), offset, len)?;
-        let splice_metrics = admission.metrics.clone();
-        // Buffered and splice reads use the same admission order: operation,
-        // then byte budget. Splice additionally waits for a shard-local pipe slot.
+        let splice_metrics = admission
+            .metrics
+            .as_ref()
+            .filter(|_| sample_metrics)
+            .cloned();
+        let pipe_timer = splice_metrics
+            .as_ref()
+            .map(|metrics| metrics.splice_stage_timer("pipe_acquire"));
+        let mut lease = pool
+            .acquire(required_capacity, splice_metrics.as_ref())
+            .await?;
+        drop(pipe_timer);
+
+        // Pipe-first avoids retaining operation/byte admission while waiting for
+        // a pipe slot; after the lease, use the same operation -> byte order as
+        // buffered reads.
+        let admission_timer = splice_metrics
+            .as_ref()
+            .map(|metrics| metrics.splice_stage_timer("splice_admission"));
         let operation = match admission.operations.try_acquire(1) {
             Ok(permit) => permit,
             Err(LocalAdmissionTryError::NoPermits) => {
@@ -1289,9 +1307,7 @@ impl CompioConnectionIo {
                 .map(|metrics| metrics.active_guard(CompioReadResource::Bytes, len)),
             len,
         );
-        let mut lease = pool
-            .acquire(required_capacity, splice_metrics.as_ref())
-            .await?;
+        drop(admission_timer);
 
         if self.cancellation.is_cancelled() {
             return Err(CompioReadError::cancelled(
@@ -1306,10 +1322,17 @@ impl CompioConnectionIo {
         lease.mark_dirty();
         let prefix_len = prefix.len();
         let started = Instant::now();
+        let prefix_timer = splice_metrics
+            .as_ref()
+            .map(|metrics| metrics.splice_stage_timer("prefix_stage"));
         lease.pipe().write_prefix(&prefix).map_err(|error| {
             CompioReadError::ordinary(IOError::with_msg(error, "Compio splice prefix write"))
         })?;
+        drop(prefix_timer);
         let staged_token = cancellation.token.clone();
+        let file_stage_timer = splice_metrics
+            .as_ref()
+            .map(|metrics| metrics.splice_stage_timer("file_splice"));
         let staged = async {
             let mut completed = 0usize;
             while completed < len {
@@ -1375,6 +1398,7 @@ impl CompioConnectionIo {
         .with_cancel(staged_token.clone());
 
         let staged_result = staged.await;
+        drop(file_stage_timer);
         if staged_token.is_cancelled() {
             return Err(CompioReadError::cancelled(
                 "Compio frame-to-pipe staging was cancelled",
@@ -1393,6 +1417,7 @@ impl CompioConnectionIo {
                     byte,
                     metrics: splice_metrics,
                     prefix,
+                    sampled: sample_metrics,
                     len,
                     prefix_len,
                     frame_len,
@@ -1671,6 +1696,7 @@ pub struct CompioSpliceBytes {
     byte: MeteredReadPermit,
     metrics: Option<CompioShardMetrics>,
     prefix: BytesMut,
+    sampled: bool,
     len: usize,
     prefix_len: usize,
     frame_len: usize,
@@ -1686,6 +1712,7 @@ impl CompioSpliceBytes {
                 byte: Some(self.byte),
                 metrics: self.metrics,
                 prefix: self.prefix,
+                sampled: self.sampled,
                 len: self.len,
                 prefix_len: self.prefix_len,
                 frame_len: self.frame_len,
@@ -1708,6 +1735,7 @@ pub struct CompioSplicePayload {
     byte: Option<MeteredReadPermit>,
     metrics: Option<CompioShardMetrics>,
     prefix: BytesMut,
+    sampled: bool,
     len: usize,
     prefix_len: usize,
     frame_len: usize,
@@ -1723,14 +1751,22 @@ impl CompioSplicePayload {
         self.prefix_len
     }
 
-    pub(crate) fn prefix_matches(&self, prefix: &[u8]) -> bool {
-        self.prefix.as_ref() == prefix
+    pub(crate) fn prefix_matches(&self, protocol: &[u8], header: Option<&[u8]>) -> bool {
+        let prefix = self.prefix.as_ref();
+        prefix.starts_with(protocol) && &prefix[protocol.len()..] == header.unwrap_or_default()
     }
 
     pub(crate) fn record_splice_event(&self, phase: &'static str, event: &'static str) {
-        if let Some(metrics) = &self.metrics {
+        if let Some(metrics) = self.metrics.as_ref().filter(|_| self.sampled) {
             metrics.record_splice_event(phase, event);
         }
+    }
+
+    pub(crate) fn splice_stage_timer(&self, stage: &'static str) -> Option<RpcMetricTimer> {
+        self.metrics
+            .as_ref()
+            .filter(|_| self.sampled)
+            .map(|metrics| metrics.splice_stage_timer(stage))
     }
 
     pub(crate) fn frame_len(&self) -> usize {
@@ -2090,7 +2126,7 @@ mod tests {
                 Some(pool.clone()),
             );
             let selected = io
-                .read_local_file_selected(Some(seed), 0, 4, false, &response)
+                .read_local_file_selected(Some(seed), 0, 4, true, &response)
                 .await
                 .unwrap();
             let CompioReadResult::BufferedFallback(read) = selected else {
@@ -2805,6 +2841,60 @@ mod tests {
             assert_eq!(&bytes[..], b"efgh");
             drop(second_guard);
             assert_eq!(admission.bytes.available_permits(), 4);
+        });
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn pipe_wait_does_not_hold_operation_or_byte_admission() {
+        let path = curvine_runtime::common::Utils::test_file();
+        if let Some(parent) = std::path::Path::new(&path).parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&path, b"abcdefgh").unwrap();
+        let runtime = compio::runtime::Runtime::new().unwrap();
+        let read_path = path.clone();
+        runtime.block_on(async move {
+            let admission = CompioShardReadAdmission::new(2, 8, None);
+            let cancellation = CompioShardReadCancellation::new();
+            let pool = CompioSplicePool::new(1);
+            let first = CompioConnectionIo::with_splice_pool(
+                Some(admission.clone()),
+                cancellation.clone(),
+                Some(pool.clone()),
+            );
+            let second = CompioConnectionIo::with_splice_pool(
+                Some(admission.clone()),
+                cancellation,
+                Some(pool),
+            );
+            let response = Builder::new_rpc(7).build().success();
+            let mut first_seed = Some(std::fs::File::open(&read_path).unwrap());
+            let first_payload = first
+                .try_splice_local_file(&mut first_seed, 0, 4, false, &response)
+                .await
+                .unwrap();
+            assert_eq!(admission.operations.available_permits(), 2);
+            assert_eq!(admission.bytes.available_permits(), 4);
+
+            let mut second_seed = Some(std::fs::File::open(&read_path).unwrap());
+            let second_payload = {
+                let second_future =
+                    second.try_splice_local_file(&mut second_seed, 4, 4, false, &response);
+                futures::pin_mut!(second_future);
+                assert!(matches!(
+                    futures::poll!(second_future.as_mut()),
+                    std::task::Poll::Pending
+                ));
+                assert_eq!(admission.operations.available_permits(), 2);
+                assert_eq!(admission.bytes.available_permits(), 4);
+                drop(first_payload);
+                second_future.as_mut().await.unwrap()
+            };
+            assert!(second_seed.is_none());
+            drop(second_payload);
+            assert_eq!(admission.operations.available_permits(), 2);
+            assert_eq!(admission.bytes.available_permits(), 8);
         });
         std::fs::remove_file(path).unwrap();
     }

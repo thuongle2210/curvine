@@ -810,8 +810,11 @@ async fn receive_watchdog(
         compio::time::sleep(poll_interval).await;
         if let Some(kind) = progress.timeout_kind(timeout, close_idle) {
             progress.expire();
+            // The timeout is terminal for this connection. Shut both directions
+            // so a stalled response splice/readiness future can complete and be
+            // awaited before its pipe and admission owners are released.
             unsafe {
-                libc::shutdown(fd, libc::SHUT_RD);
+                libc::shutdown(fd, libc::SHUT_RDWR);
             }
             return kind;
         }
