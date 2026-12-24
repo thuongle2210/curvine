@@ -6,6 +6,14 @@ Generated: 2026-12-24
 
 **The fixed warm screen is valid: 24/24 trials passed across three repetitions.**
 
+The checked-in reproduction bundle is in [`phase_6_1/`](./phase_6_1/README.md):
+
+- [`phase_6_1/COMMANDS.md`](./phase_6_1/COMMANDS.md) — setup and execution runbook;
+- [`phase_6_1/MANIFEST.md`](./phase_6_1/MANIFEST.md) — fixed identities, hardware, dataset, and trial corpus;
+- [`phase_6_1/config/`](./phase_6_1/config/) — sanitized lane/client TOML templates and renderer;
+- [`phase_6_1/fio/`](./phase_6_1/fio/) — deterministic 1/2/4/8/16-reader workload generator;
+- [`phase_6_1/scripts/`](./phase_6_1/scripts/) — host, cache, affinity, monitor, controller, and analyzer scripts.
+
 This report covers the first fair Phase 6.1 mechanism screen:
 
 - Compio same-shard buffered reads;
@@ -656,13 +664,13 @@ Raw artifacts are intentionally outside the Git repository. They include:
 - Worker/Master/FUSE logs;
 - invalid setup attempts and rejection reasons.
 
-No 60 GiB dataset, raw logs, monitor output, credentials, SSH keys, private endpoints, AWS account data, or environment dumps are committed.
+No 60 GiB dataset, raw logs, monitor output, credentials, SSH keys, private endpoints, AWS account data, or environment dumps are committed. Reusable controller/config/FIO assets are available in [`phase_6_1/`](./phase_6_1/README.md).
 
 ## Remaining Work and Limitations
 
 1. Run the requested additional fourth/fifth warm repetitions if a five-round aggregate is required.
-2. Add 256 KiB and `worker_threads=16` sensitivity cells.
-3. Add 3-Worker-core pressure cells or move Master to another host for clean 3-core isolation.
+2. Run the next 256 KiB warm stage with the same four mechanisms, 4/8 readers, 2 physical Worker cores, `worker_threads=8`, and three repetitions (24 trials). The checked-in renderer and FIO/controller scripts already support this stage; use separate saturation classification because a larger payload can approach the 10 Gbit/s link sooner.
+3. Add `worker_threads=16` sensitivity cells, then 3-Worker-core pressure cells or move Master to another host for clean 3-core isolation.
 4. Resolve or document the EBS volume-identity mismatch before production-volume claims.
 5. Add a 1/2-reader cold gp3 IOPS-knee diagnostic, or increase provisioned IOPS, before comparing cold mechanisms.
 6. Optionally add an untimed `strace` proof for Tokio `sendfile(2)` route selection; do not trace measured trials.
