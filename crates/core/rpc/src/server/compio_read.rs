@@ -1795,6 +1795,10 @@ impl CompioSplicePayload {
         self.len
     }
 
+    pub fn is_linked(&self) -> bool {
+        self.linked.is_some()
+    }
+
     pub(crate) fn prefix_len(&self) -> usize {
         self.prefix_len
     }
@@ -1940,10 +1944,17 @@ pub(crate) enum CompioReadPayload {
     Splice(CompioSplicePayload),
 }
 
-/// A normal Compio response plus an optional external read payload owner.
+/// Connection-local completion that commits a prepared business-handler
+/// transaction only after its external response has finished exactly.
+pub trait CompioResponseCompletion {
+    fn complete(self: Box<Self>, result: &IOResult<()>) -> IOResult<()>;
+}
+
+/// A normal Compio response plus optional external payload and completion owners.
 pub struct CompioResponse {
     message: Message,
     read_payload: Option<CompioReadPayload>,
+    completion: Option<Box<dyn CompioResponseCompletion>>,
 }
 
 impl CompioResponse {
@@ -1951,6 +1962,7 @@ impl CompioResponse {
         Self {
             message,
             read_payload: None,
+            completion: None,
         }
     }
 
@@ -1958,6 +1970,7 @@ impl CompioResponse {
         Self {
             message,
             read_payload: Some(CompioReadPayload::Buffered(byte_guard)),
+            completion: None,
         }
     }
 
@@ -1965,6 +1978,22 @@ impl CompioResponse {
         Self {
             message,
             read_payload: Some(CompioReadPayload::Splice(payload)),
+            completion: None,
+        }
+    }
+
+    pub fn with_pending_splice_payload<C>(
+        message: Message,
+        payload: CompioSplicePayload,
+        completion: C,
+    ) -> Self
+    where
+        C: CompioResponseCompletion + 'static,
+    {
+        Self {
+            message,
+            read_payload: Some(CompioReadPayload::Splice(payload)),
+            completion: Some(Box::new(completion)),
         }
     }
 
@@ -1975,17 +2004,29 @@ impl CompioResponse {
         }
     }
 
-    pub(crate) fn into_parts(mut self) -> (Message, Option<CompioReadPayload>) {
+    pub(crate) fn into_parts(
+        mut self,
+    ) -> (
+        Message,
+        Option<CompioReadPayload>,
+        Option<Box<dyn CompioResponseCompletion>>,
+    ) {
         (
             std::mem::replace(&mut self.message, Message::empty()),
             self.read_payload.take(),
+            self.completion.take(),
         )
     }
 
-    pub(crate) fn from_parts(message: Message, read_payload: Option<CompioReadPayload>) -> Self {
+    pub(crate) fn from_parts(
+        message: Message,
+        read_payload: Option<CompioReadPayload>,
+        completion: Option<Box<dyn CompioResponseCompletion>>,
+    ) -> Self {
         Self {
             message,
             read_payload,
+            completion,
         }
     }
 

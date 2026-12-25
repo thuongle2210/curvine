@@ -768,8 +768,8 @@ async fn request_loop<M: MessageHandler>(
             }
         };
         let result = if response.not_empty() {
-            let (message, read_payload) = response.into_parts();
-            match read_payload {
+            let (message, read_payload, completion) = response.into_parts();
+            let mut result = match read_payload {
                 Some(CompioReadPayload::Buffered(mut guard)) => {
                     let (result, reusable_buffer) =
                         frame.write_read(&mut writer, message, &mut guard).await;
@@ -786,7 +786,13 @@ async fn request_loop<M: MessageHandler>(
                     let (result, _) = frame.write(&mut writer, message).await;
                     result
                 }
+            };
+            if let Some(completion) = completion {
+                if let Err(error) = completion.complete(&result) {
+                    result = Err(error);
+                }
             }
+            result
         } else {
             Ok(())
         };
@@ -878,7 +884,7 @@ async fn dispatch_compio<M: MessageHandler>(
     };
 
     let external_payload_len = response.payload_len();
-    let (message, read_payload) = response.into_parts();
+    let (message, read_payload, completion) = response.into_parts();
     let response_limit = max_frame_size.min(MAX_FRAME_SIZE as usize);
     let declared_size =
         (crate::message::PROTOCOL_USIZE + message.header_len() + external_payload_len)
@@ -894,7 +900,11 @@ async fn dispatch_compio<M: MessageHandler>(
     } else {
         message
     };
-    Ok(CompioResponse::from_parts(message, read_payload))
+    Ok(CompioResponse::from_parts(
+        message,
+        read_payload,
+        completion,
+    ))
 }
 
 async fn dispatch<M: MessageHandler>(

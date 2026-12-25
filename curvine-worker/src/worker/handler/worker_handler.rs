@@ -13,6 +13,8 @@
 // limitations under the License.
 
 use crate::worker::block::BlockStore;
+#[cfg(all(feature = "compio-net", target_os = "linux"))]
+use crate::worker::handler::read_handler::CompioReadPlan;
 use crate::worker::handler::BlockHandler;
 use crate::worker::replication::worker_replication_handler::WorkerReplicationHandler;
 use crate::worker::task::TaskManager;
@@ -20,6 +22,8 @@ use curvine_core_error::err_box;
 use curvine_error::FsError;
 use curvine_error::FsResult;
 use curvine_fs_api::RpcCode;
+#[cfg(all(feature = "compio-net", target_os = "linux"))]
+use curvine_io::IOResult;
 use curvine_model::{
     CompatibilityPolicy, CompatibilityVerdict, TransferKind, TransferTaskInfo, TransferTaskResult,
 };
@@ -27,7 +31,9 @@ use curvine_proto::*;
 use curvine_rpc::handler::MessageHandler;
 use curvine_rpc::message::{Builder, Message, RequestStatus, ResponseStatus};
 #[cfg(all(feature = "compio-net", target_os = "linux"))]
-use curvine_rpc::server::{CompioConnectionIo, CompioDispatch, CompioReadResult, CompioResponse};
+use curvine_rpc::server::{
+    CompioConnectionIo, CompioDispatch, CompioReadResult, CompioResponse, CompioResponseCompletion,
+};
 use curvine_runtime::common::SerdeUtils;
 use curvine_runtime::runtime::Runtime;
 use curvine_runtime::sync::FastMutex;
@@ -49,6 +55,38 @@ pub enum ConnectionPeer {
     Known(ComponentInfoProto),
 }
 
+#[cfg(all(feature = "compio-net", target_os = "linux"))]
+struct PendingCompioSpliceRead {
+    handler: Arc<FastMutex<Option<(i64, BlockHandler)>>>,
+    request: Message,
+    plan: CompioReadPlan,
+    len: usize,
+    used_us: u64,
+}
+
+#[cfg(all(feature = "compio-net", target_os = "linux"))]
+impl CompioResponseCompletion for PendingCompioSpliceRead {
+    fn complete(self: Box<Self>, result: &IOResult<()>) -> IOResult<()> {
+        let mut handlers = self.handler.lock();
+        let reader = match handlers.as_mut() {
+            Some((_, BlockHandler::Reader(reader))) => reader,
+            _ => {
+                return Err(curvine_io::IOError::create(
+                    "pending Compio splice completion selected a non-reader handler",
+                ));
+            }
+        };
+        if let Err(error) = result {
+            reader.record_compio_read_error(&self.plan, error);
+            return Ok(());
+        }
+        reader
+            .commit_compio_splice_read(&self.request, &self.plan, self.len, self.used_us)
+            .map_err(|error| curvine_io::IOError::create(error.to_string()))?;
+        Ok(())
+    }
+}
+
 impl ConnectionPeer {
     /// Whether the peer declared the given capability. Allocation-free, so it
     /// is safe on a hot path; `Unknown`/`Legacy` peers declare nothing.
@@ -62,7 +100,7 @@ impl ConnectionPeer {
 
 pub struct WorkerHandler {
     pub store: BlockStore,
-    pub handler: FastMutex<Option<(i64, BlockHandler)>>,
+    pub handler: Arc<FastMutex<Option<(i64, BlockHandler)>>>,
     pub task_manager: Arc<TaskManager>,
     pub rt: Arc<Runtime>,
     pub replication_handler: WorkerReplicationHandler,
@@ -215,6 +253,22 @@ impl MessageHandler for WorkerHandler {
                 CompioReadResult::BufferedFallback(read) => (read, true),
                 CompioReadResult::Splice(read) => {
                     let (payload, used_us) = read.into_parts();
+                    if payload.is_linked() {
+                        let pending = PendingCompioSpliceRead {
+                            handler: self.handler.clone(),
+                            request: msg,
+                            plan,
+                            len: payload.len(),
+                            used_us,
+                        };
+                        return Ok(CompioDispatch::Handled(
+                            CompioResponse::with_pending_splice_payload(
+                                splice_response,
+                                payload,
+                                pending,
+                            ),
+                        ));
+                    }
                     let response = {
                         let mut handler = self.handler.lock();
                         let h = self.get_handler(&msg, &mut handler)?;

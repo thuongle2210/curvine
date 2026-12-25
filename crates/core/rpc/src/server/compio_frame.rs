@@ -806,26 +806,47 @@ async fn write_linked_splice(
     );
 
     payload.record_splice_event("linked_splice", "attempt");
-    let submitted =
-        compio::runtime::submit_linked(file_operation, socket_operation).with_cancel(token.clone());
+    let (file_submission, socket_submission) =
+        match compio::runtime::submit_linked(file_operation, socket_operation) {
+            Ok(pair) => {
+                payload.record_splice_event("linked_splice", "accepted");
+                pair
+            }
+            Err(error) => {
+                shutdown_splice_socket(writer);
+                payload.record_splice_event(
+                    "linked_splice",
+                    if error.kind() == std::io::ErrorKind::Other {
+                        "ambiguous"
+                    } else {
+                        "error"
+                    },
+                );
+                return Err(IOError::with_msg(error, "submit Compio linked splice pair"));
+            }
+        };
+    let submitted = async {
+        let (file, socket) = futures::join!(
+            file_submission.with_cancel(token.clone()),
+            socket_submission.with_cancel(token.clone())
+        );
+        (file.0, socket.0)
+    };
     let cancelled = token.clone().wait();
     futures::pin_mut!(submitted, cancelled);
-    let pair = match select(submitted.as_mut(), cancelled.as_mut()).await {
-        Either::Left((result, _)) => result,
+    let (file_result, socket_result) = match select(submitted.as_mut(), cancelled.as_mut()).await {
+        Either::Left((pair, _)) => pair,
         Either::Right(((), submitted)) => {
             shutdown_splice_socket(writer);
             payload.record_splice_event("linked_splice", "cancel");
             let _ = submitted.await;
+            payload.record_splice_event("linked_splice", "both_drained");
             return Err(IOError::create(
                 "Compio linked splice was cancelled before both CQEs completed",
             ));
         }
     };
-    let (file_result, socket_result) = pair.map_err(|error| {
-        shutdown_splice_socket(writer);
-        payload.record_splice_event("linked_splice", "error");
-        IOError::with_msg(error, "submit Compio linked splice pair")
-    })?;
+    payload.record_splice_event("linked_splice", "both_drained");
     payload.record_splice_event("linked_splice", "complete");
 
     let file_amount = match file_result {
@@ -854,7 +875,14 @@ async fn write_linked_splice(
             amount
         }
         Err(error) => {
-            payload.record_splice_event("socket_splice", "error");
+            payload.record_splice_event(
+                "socket_splice",
+                if error.kind() == std::io::ErrorKind::WouldBlock {
+                    "eagain"
+                } else {
+                    "error"
+                },
+            );
             shutdown_splice_socket(writer);
             return Err(IOError::with_msg(
                 error,
@@ -1146,7 +1174,9 @@ mod tests {
                 let (_server_rx, mut server_tx) = server.into_split();
                 let metrics = CompioShardMetrics::new(true, 7000 + sequence).unwrap();
                 let attempts = metrics.splice_event_count("linked_splice", "attempt");
+                let accepted = metrics.splice_event_count("linked_splice", "accepted");
                 let completions = metrics.splice_event_count("linked_splice", "complete");
+                let drained = metrics.splice_event_count("linked_splice", "both_drained");
                 let admission = CompioShardReadAdmission::new(1, len, Some(metrics.clone()));
                 let pool = CompioSplicePool::new(1);
                 let io = CompioConnectionIo::with_linked_splice_pool_and_frame_size(
@@ -1189,8 +1219,16 @@ mod tests {
                     attempts + 1
                 );
                 assert_eq!(
+                    metrics.splice_event_count("linked_splice", "accepted"),
+                    accepted + 1
+                );
+                assert_eq!(
                     metrics.splice_event_count("linked_splice", "complete"),
                     completions + 1
+                );
+                assert_eq!(
+                    metrics.splice_event_count("linked_splice", "both_drained"),
+                    drained + 1
                 );
 
                 let received = frame

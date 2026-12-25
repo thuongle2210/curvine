@@ -23,6 +23,7 @@ use curvine_server::worker::Worker;
 use curvine_tests::Testing;
 
 const READ_LEN: usize = 16 * 1024;
+const READS_PER_JOB: usize = 2;
 const JOBS: usize = 16;
 
 #[test]
@@ -38,6 +39,7 @@ fn compio_splice_read_preserves_exact_bytes_counts_and_path() -> CommonResult<()
             conf.worker.compio_max_connections_per_shard = 32;
             conf.worker.compio_async_read = true;
             conf.worker.compio_splice_read = true;
+            conf.worker.compio_linked_splice_read = true;
             conf.worker.compio_max_read_ops_per_shard = 256;
             conf.worker.compio_max_read_bytes_per_shard = "256MB".to_string();
             conf.worker.enable_send_file = true;
@@ -81,12 +83,14 @@ fn compio_splice_read_preserves_exact_bytes_counts_and_path() -> CommonResult<()
             let path = &path;
             let expected = &expected;
             async move {
-                let offset = ((job * 97 + 13) % (expected.len() / READ_LEN)) * READ_LEN;
+                let first_chunks = expected.len() / READ_LEN - READS_PER_JOB + 1;
+                let offset = ((job * 97 + 13) % first_chunks) * READ_LEN;
                 let mut reader = fs.open(path).await?;
                 reader.seek(offset as i64).await?;
-                let mut actual = vec![0u8; READ_LEN];
-                assert_eq!(reader.read_full(&mut actual).await?, READ_LEN);
-                assert_eq!(actual, expected[offset..offset + READ_LEN]);
+                let consecutive = READS_PER_JOB * READ_LEN;
+                let mut actual = vec![0u8; consecutive];
+                assert_eq!(reader.read_full(&mut actual).await?, consecutive);
+                assert_eq!(actual, expected[offset..offset + consecutive]);
                 reader.complete().await?;
                 Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
             }
@@ -96,18 +100,17 @@ fn compio_splice_read_preserves_exact_bytes_counts_and_path() -> CommonResult<()
             result?;
         }
 
-        assert_eq!(metrics.read_count() - reads_before, JOBS as i64);
-        assert_eq!(
-            metrics.read_bytes() - bytes_before,
-            (JOBS * READ_LEN) as i64
-        );
+        let expected_reads = (JOBS * READS_PER_JOB) as i64;
+        let expected_bytes = (JOBS * READS_PER_JOB * READ_LEN) as i64;
+        assert_eq!(metrics.read_count() - reads_before, expected_reads);
+        assert_eq!(metrics.read_bytes() - bytes_before, expected_bytes);
         assert_eq!(
             metrics.compio_read_count() - compio_reads_before,
-            JOBS as i64
+            expected_reads
         );
         assert_eq!(
             metrics.compio_read_bytes() - compio_bytes_before,
-            (JOBS * READ_LEN) as i64
+            expected_bytes
         );
         assert_eq!(
             metrics.compio_sync_read_fallback_count(),
@@ -119,11 +122,11 @@ fn compio_splice_read_preserves_exact_bytes_counts_and_path() -> CommonResult<()
         );
         assert_eq!(
             metrics.compio_splice_read_count() - splice_reads_before,
-            JOBS as i64
+            expected_reads
         );
         assert_eq!(
             metrics.compio_splice_read_bytes() - splice_bytes_before,
-            (JOBS * READ_LEN) as i64
+            expected_bytes
         );
         assert_eq!(metrics.compio_read_error_count(), errors_before);
         Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())

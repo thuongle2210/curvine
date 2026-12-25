@@ -156,7 +156,7 @@ impl HandlerService for WorkerService {
             .unwrap_or_default();
         WorkerHandler {
             store: self.store.clone(),
-            handler: FastMutex::new(None),
+            handler: Arc::new(FastMutex::new(None)),
             connection_peer: FastMutex::new(ConnectionPeer::Unknown),
             task_manager: self.task_manager.clone(),
             rt: self.rt.clone(),
