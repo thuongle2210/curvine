@@ -326,9 +326,21 @@ impl ReadHandler {
         used_us: u64,
         response: Message,
     ) -> FsResult<Message> {
+        self.commit_compio_splice_read(msg, plan, len, used_us)?;
+        Ok(response)
+    }
+
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    pub(crate) fn commit_compio_splice_read(
+        &mut self,
+        msg: &Message,
+        plan: &CompioReadPlan,
+        len: usize,
+        used_us: u64,
+    ) -> FsResult<()> {
         self.finish_compio_read_payload(msg, plan, len, used_us)?;
         self.metrics.record_compio_splice_read(len);
-        Ok(response)
+        Ok(())
     }
 
     #[cfg(all(feature = "compio-net", target_os = "linux"))]

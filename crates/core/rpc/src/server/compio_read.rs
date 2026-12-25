@@ -956,6 +956,7 @@ pub struct CompioConnectionIo {
     cancellation: Rc<CompioShardReadCancellation>,
     splice_pool: Option<Rc<CompioSplicePool>>,
     splice_unsupported: Cell<bool>,
+    linked_splice: bool,
     max_frame_size: usize,
 }
 
@@ -982,11 +983,28 @@ impl CompioConnectionIo {
         )
     }
 
+    #[cfg(test)]
     pub(super) fn with_splice_pool_and_frame_size(
         admission: Option<Rc<CompioShardReadAdmission>>,
         cancellation: Rc<CompioShardReadCancellation>,
         splice_pool: Option<Rc<CompioSplicePool>>,
         max_frame_size: usize,
+    ) -> Self {
+        Self::with_linked_splice_pool_and_frame_size(
+            admission,
+            cancellation,
+            splice_pool,
+            max_frame_size,
+            false,
+        )
+    }
+
+    pub(super) fn with_linked_splice_pool_and_frame_size(
+        admission: Option<Rc<CompioShardReadAdmission>>,
+        cancellation: Rc<CompioShardReadCancellation>,
+        splice_pool: Option<Rc<CompioSplicePool>>,
+        max_frame_size: usize,
+        linked_splice: bool,
     ) -> Self {
         let recycle_read_buffers = splice_pool.is_none();
         Self {
@@ -998,6 +1016,7 @@ impl CompioConnectionIo {
             cancellation,
             splice_pool,
             splice_unsupported: Cell::new(false),
+            linked_splice,
             max_frame_size,
         }
     }
@@ -1329,6 +1348,22 @@ impl CompioConnectionIo {
             CompioReadError::ordinary(IOError::with_msg(error, "Compio splice prefix write"))
         })?;
         drop(prefix_timer);
+        if self.linked_splice {
+            return Ok(CompioSpliceBytes {
+                lease,
+                cancellation,
+                byte,
+                operation: Some(operation),
+                linked: Some(CompioLinkedSplice { file, offset }),
+                metrics: splice_metrics,
+                prefix,
+                sampled: sample_metrics,
+                len,
+                prefix_len,
+                frame_len,
+                used_us: started.elapsed().as_micros() as u64,
+            });
+        }
         let staged_token = cancellation.token.clone();
         let file_stage_timer = splice_metrics
             .as_ref()
@@ -1415,6 +1450,8 @@ impl CompioConnectionIo {
                     lease,
                     cancellation,
                     byte,
+                    operation: None,
+                    linked: None,
                     metrics: splice_metrics,
                     prefix,
                     sampled: sample_metrics,
@@ -1687,13 +1724,20 @@ impl SetLen for AdmittedReadBuffer {
     }
 }
 
-/// A fully staged splice frame whose pipe and byte admission remain live through
-/// the socket write. The pipe starts with the ORPC prefix followed by exactly
-/// `len` payload bytes; the file-stage operation permit is already released.
+struct CompioLinkedSplice {
+    file: CompioLocalFile,
+    offset: u64,
+}
+
+/// A splice frame whose pipe and byte admission remain live through the socket
+/// write. Legacy frames contain the full prefix and payload; linked frames
+/// contain only the prefix until the linked file/socket pair completes.
 pub struct CompioSpliceBytes {
     lease: CompioSpliceLease,
     cancellation: CompioReadCancellation,
     byte: MeteredReadPermit,
+    operation: Option<MeteredReadPermit>,
+    linked: Option<CompioLinkedSplice>,
     metrics: Option<CompioShardMetrics>,
     prefix: BytesMut,
     sampled: bool,
@@ -1710,6 +1754,8 @@ impl CompioSpliceBytes {
                 lease: self.lease,
                 cancellation: self.cancellation,
                 byte: Some(self.byte),
+                operation: self.operation,
+                linked: self.linked,
                 metrics: self.metrics,
                 prefix: self.prefix,
                 sampled: self.sampled,
@@ -1733,6 +1779,8 @@ pub struct CompioSplicePayload {
     lease: CompioSpliceLease,
     cancellation: CompioReadCancellation,
     byte: Option<MeteredReadPermit>,
+    operation: Option<MeteredReadPermit>,
+    linked: Option<CompioLinkedSplice>,
     metrics: Option<CompioShardMetrics>,
     prefix: BytesMut,
     sampled: bool,
@@ -1747,6 +1795,10 @@ impl CompioSplicePayload {
         self.len
     }
 
+    pub fn is_linked(&self) -> bool {
+        self.linked.is_some()
+    }
+
     pub(crate) fn prefix_len(&self) -> usize {
         self.prefix_len
     }
@@ -1759,6 +1811,19 @@ impl CompioSplicePayload {
     pub(crate) fn record_splice_event(&self, phase: &'static str, event: &'static str) {
         if let Some(metrics) = self.metrics.as_ref().filter(|_| self.sampled) {
             metrics.record_splice_event(phase, event);
+        }
+    }
+
+    pub(crate) fn record_splice_events(
+        &self,
+        phase: &'static str,
+        event: &'static str,
+        count: usize,
+    ) {
+        if let Some(metrics) = self.metrics.as_ref().filter(|_| self.sampled) {
+            if count != 0 {
+                metrics.record_splice_events(phase, event, count);
+            }
         }
     }
 
@@ -1779,6 +1844,16 @@ impl CompioSplicePayload {
 
     pub(crate) fn read_fd(&self) -> compio::driver::SharedFd<File> {
         self.lease.pipe().read_fd()
+    }
+
+    pub(crate) fn write_fd(&self) -> compio::driver::SharedFd<File> {
+        self.lease.pipe().write_fd()
+    }
+
+    pub(crate) fn take_linked_file(&mut self) -> Option<(compio::driver::SharedFd<File>, u64)> {
+        self.linked
+            .take()
+            .map(|linked| (linked.file.inner.to_shared_fd(), linked.offset))
     }
 
     pub(crate) fn cancellation_token(&self) -> CancelToken {
@@ -1803,6 +1878,7 @@ impl CompioSplicePayload {
             ));
         }
         drop(self.byte.take());
+        drop(self.operation.take());
         self.record_splice_event("socket_splice", "success");
         self.lease.mark_empty();
         Ok(())
@@ -1881,7 +1957,7 @@ pub(crate) enum CompioReadPayload {
     Splice(CompioSplicePayload),
 }
 
-/// A normal Compio response plus an optional external read payload owner.
+/// A normal Compio response plus an optional external payload owner.
 pub struct CompioResponse {
     message: Message,
     read_payload: Option<CompioReadPayload>,
@@ -1928,6 +2004,13 @@ impl CompioResponse {
             message,
             read_payload,
         }
+    }
+
+    pub(crate) fn requires_compio_completion(&self) -> bool {
+        matches!(
+            self.read_payload,
+            Some(CompioReadPayload::Splice(ref payload)) if payload.is_linked()
+        )
     }
 
     pub(crate) fn not_empty(&self) -> bool {

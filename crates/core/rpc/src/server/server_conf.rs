@@ -43,6 +43,9 @@ pub struct ServerConf {
     /// Use the Compio shard's Linux splice path for eligible same-shard reads.
     /// Disabled by default and independent of the legacy `enable_splice` path.
     pub compio_splice_read: bool,
+    /// Submit the file-to-pipe and pipe-to-socket splice operations as one
+    /// io_uring linked pair. Disabled by default and requires splice reads.
+    pub compio_linked_splice_read: bool,
     /// In-flight file reads admitted by one shard.
     pub compio_max_read_ops_per_shard: usize,
     /// Read plus undrained response memory admitted by one shard.
@@ -95,6 +98,7 @@ impl ServerConf {
             compio_max_frame_size: crate::message::MAX_FRAME_SIZE as usize,
             compio_async_read: false,
             compio_splice_read: false,
+            compio_linked_splice_read: false,
             compio_max_read_ops_per_shard: 256,
             compio_max_read_bytes_per_shard: 256 * 1024 * 1024,
             hostname: hostname.into(),
@@ -137,6 +141,9 @@ impl ServerConf {
         }
         if self.compio_splice_read && !self.compio_async_read {
             return err_box!("Compio splice read requires asynchronous Compio reads");
+        }
+        if self.compio_linked_splice_read && !self.compio_splice_read {
+            return err_box!("Compio linked splice read requires Compio splice reads");
         }
         if self.network_backend == NetworkBackend::Compio {
             if self.timeout_ms == 0 {
@@ -232,6 +239,14 @@ mod tests {
     fn splice_read_is_opt_in_and_requires_compio_async_read() {
         let mut conf = ServerConf::with_port(0);
         assert!(!conf.compio_splice_read);
+        assert!(!conf.compio_linked_splice_read);
+        conf.compio_linked_splice_read = true;
+        assert!(conf
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("requires Compio splice reads"));
+        conf.compio_linked_splice_read = false;
         conf.compio_splice_read = true;
         assert!(conf
             .validate()

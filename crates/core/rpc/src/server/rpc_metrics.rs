@@ -439,6 +439,15 @@ struct CompioSpliceEventMetrics {
     socket_cancel: Counter,
     socket_error: Counter,
     socket_prefix_mismatch: Counter,
+    linked_attempt: Counter,
+    linked_accepted: Counter,
+    linked_complete: Counter,
+    linked_partial: Counter,
+    linked_ambiguous: Counter,
+    linked_both_drained: Counter,
+    linked_io_enter: Counter,
+    linked_cancel: Counter,
+    linked_error: Counter,
     ready_wait: Counter,
     ready_ready: Counter,
     ready_cancel: Counter,
@@ -588,6 +597,15 @@ impl CompioShardMetrics {
                 socket_cancel: splice_event("socket_splice", "cancel"),
                 socket_error: splice_event("socket_splice", "error"),
                 socket_prefix_mismatch: splice_event("socket_splice", "prefix_mismatch"),
+                linked_attempt: splice_event("linked_splice", "attempt"),
+                linked_accepted: splice_event("linked_splice", "accepted"),
+                linked_complete: splice_event("linked_splice", "complete"),
+                linked_partial: splice_event("linked_splice", "partial"),
+                linked_ambiguous: splice_event("linked_splice", "ambiguous"),
+                linked_both_drained: splice_event("linked_splice", "both_drained"),
+                linked_io_enter: splice_event("linked_splice", "io_uring_enter"),
+                linked_cancel: splice_event("linked_splice", "cancel"),
+                linked_error: splice_event("linked_splice", "error"),
                 ready_wait: splice_event("socket_ready", "wait"),
                 ready_ready: splice_event("socket_ready", "ready"),
                 ready_cancel: splice_event("socket_ready", "cancel"),
@@ -687,6 +705,15 @@ impl CompioShardMetrics {
     }
 
     pub(crate) fn record_splice_event(&self, phase: &'static str, event: &'static str) {
+        self.record_splice_events(phase, event, 1);
+    }
+
+    pub(crate) fn record_splice_events(
+        &self,
+        phase: &'static str,
+        event: &'static str,
+        count: usize,
+    ) {
         let counter = match (phase, event) {
             ("pipe_acquire", "operation") => &self.splice_events.pipe_acquire_operation,
             ("pipe_acquire", "wait") => &self.splice_events.pipe_acquire_wait,
@@ -719,13 +746,22 @@ impl CompioShardMetrics {
             ("socket_splice", "cancel") => &self.splice_events.socket_cancel,
             ("socket_splice", "error") => &self.splice_events.socket_error,
             ("socket_splice", "prefix_mismatch") => &self.splice_events.socket_prefix_mismatch,
+            ("linked_splice", "attempt") => &self.splice_events.linked_attempt,
+            ("linked_splice", "accepted") => &self.splice_events.linked_accepted,
+            ("linked_splice", "complete") => &self.splice_events.linked_complete,
+            ("linked_splice", "partial") => &self.splice_events.linked_partial,
+            ("linked_splice", "ambiguous") => &self.splice_events.linked_ambiguous,
+            ("linked_splice", "both_drained") => &self.splice_events.linked_both_drained,
+            ("linked_splice", "io_uring_enter") => &self.splice_events.linked_io_enter,
+            ("linked_splice", "cancel") => &self.splice_events.linked_cancel,
+            ("linked_splice", "error") => &self.splice_events.linked_error,
             ("socket_ready", "wait") => &self.splice_events.ready_wait,
             ("socket_ready", "ready") => &self.splice_events.ready_ready,
             ("socket_ready", "cancel") => &self.splice_events.ready_cancel,
             ("socket_ready", "error") => &self.splice_events.ready_error,
             _ => unreachable!("unregistered Compio splice metric phase/event"),
         };
-        counter.inc();
+        counter.inc_by(count as i64);
     }
 
     pub(crate) fn splice_stage_timer(&self, stage: &'static str) -> RpcMetricTimer {
@@ -766,7 +802,18 @@ impl CompioShardMetrics {
             ("socket_splice", "operation") => &self.splice_events.socket_operation,
             ("socket_splice", "success") => &self.splice_events.socket_success,
             ("socket_splice", "cancel") => &self.splice_events.socket_cancel,
+            ("socket_splice", "eagain") => &self.splice_events.socket_eagain,
+            ("socket_splice", "partial") => &self.splice_events.socket_partial,
             ("file_splice", "eagain") => &self.splice_events.file_eagain,
+            ("linked_splice", "attempt") => &self.splice_events.linked_attempt,
+            ("linked_splice", "accepted") => &self.splice_events.linked_accepted,
+            ("linked_splice", "complete") => &self.splice_events.linked_complete,
+            ("linked_splice", "partial") => &self.splice_events.linked_partial,
+            ("linked_splice", "ambiguous") => &self.splice_events.linked_ambiguous,
+            ("linked_splice", "both_drained") => &self.splice_events.linked_both_drained,
+            ("linked_splice", "io_uring_enter") => &self.splice_events.linked_io_enter,
+            ("linked_splice", "cancel") => &self.splice_events.linked_cancel,
+            ("linked_splice", "error") => &self.splice_events.linked_error,
             _ => panic!("test requested unregistered Compio splice metric"),
         }
     }
