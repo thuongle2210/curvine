@@ -96,6 +96,16 @@ impl<K, R> PushEntry<K, R> {
     }
 }
 
+/// A successfully published linked pair and its submission diagnostic.
+pub struct LinkedSubmission<T, U> {
+    /// Owner for the first linked operation.
+    pub first: Key<T>,
+    /// Owner for the second linked operation.
+    pub second: Key<U>,
+    /// Number of `io_uring_enter` calls required to publish the pair.
+    pub enter_count: usize,
+}
+
 /// Low-level actions of completion-based IO.
 /// It owns the operations to keep the driver safe.
 pub struct Proactor {
@@ -181,18 +191,6 @@ impl Proactor {
     /// The current driver type.
     pub fn driver_type(&self) -> DriverType {
         self.driver.driver_type()
-    }
-
-    /// Number of io_uring_enter calls performed by this driver.
-    pub fn io_uring_enter_count(&self) -> usize {
-        #[cfg(io_uring)]
-        {
-            self.driver.io_uring_enter_count()
-        }
-        #[cfg(not(io_uring))]
-        {
-            0
-        }
     }
 
     /// Attach an fd to the driver.
@@ -294,14 +292,19 @@ impl Proactor {
         &mut self,
         first: T,
         second: U,
-    ) -> io::Result<(Key<T>, Key<U>)> {
+    ) -> io::Result<LinkedSubmission<T, U>> {
         #[cfg(io_uring)]
         {
             let first = Key::new(first, self.default_extra().with_link(), self.driver_type());
             let second = Key::new(second, self.default_extra(), self.driver_type());
-            self.driver
+            let enter_count = self
+                .driver
                 .push_linked(first.clone().erase(), second.clone().erase())?;
-            Ok((first, second))
+            Ok(LinkedSubmission {
+                first,
+                second,
+                enter_count,
+            })
         }
         #[cfg(not(io_uring))]
         {

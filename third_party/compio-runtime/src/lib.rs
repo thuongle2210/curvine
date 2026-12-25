@@ -100,11 +100,6 @@ impl Runtime {
         self.driver.borrow().driver_type()
     }
 
-    /// Number of io_uring_enter calls performed by this runtime's driver.
-    pub fn io_uring_enter_count(&self) -> usize {
-        self.driver.borrow().io_uring_enter_count()
-    }
-
     /// Try to perform a function on the current runtime, and if no runtime is
     /// running, return the function back.
     pub fn try_with_current<T, F: FnOnce(&Self) -> T>(f: F) -> Result<T, F> {
@@ -245,13 +240,14 @@ impl Runtime {
         first: T,
         second: U,
         cancellation: &CancelToken,
-    ) -> io::Result<(Submit<T>, Submit<U>)> {
-        let (first, second) = self.driver.borrow_mut().push_linked(first, second)?;
-        cancellation.register(&first);
-        cancellation.register(&second);
+    ) -> io::Result<(Submit<T>, Submit<U>, usize)> {
+        let submission = self.driver.borrow_mut().push_linked(first, second)?;
+        cancellation.register(&submission.first);
+        cancellation.register(&submission.second);
         Ok((
-            Submit::submitted(self.driver.clone(), first),
-            Submit::submitted(self.driver.clone(), second),
+            Submit::submitted(self.driver.clone(), submission.first),
+            Submit::submitted(self.driver.clone(), submission.second),
+            submission.enter_count,
         ))
     }
 
@@ -554,13 +550,8 @@ pub fn submit_linked<T: OpCode + 'static, U: OpCode + 'static>(
     first: T,
     second: U,
     cancellation: &CancelToken,
-) -> io::Result<(Submit<T>, Submit<U>)> {
+) -> io::Result<(Submit<T>, Submit<U>, usize)> {
     Runtime::with_current(|r| r.submit_linked(first, second, cancellation))
-}
-
-/// Number of io_uring_enter calls performed by the current runtime's driver.
-pub fn io_uring_enter_count() -> usize {
-    Runtime::with_current(|runtime| runtime.io_uring_enter_count())
 }
 
 /// Submit a multishot operation to the current runtime, and return a stream for

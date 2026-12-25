@@ -806,16 +806,10 @@ async fn write_linked_splice(
     );
 
     payload.record_splice_event("linked_splice", "attempt");
-    let enter_before = compio::runtime::io_uring_enter_count();
-    let (file_submission, socket_submission) =
+    let (file_submission, socket_submission, enter_count) =
         match compio::runtime::submit_linked(file_operation, socket_operation, &token) {
             Ok(pair) => {
                 payload.record_splice_event("linked_splice", "accepted");
-                payload.record_splice_events(
-                    "linked_splice",
-                    "io_uring_enter",
-                    compio::runtime::io_uring_enter_count() - enter_before,
-                );
                 pair
             }
             Err(error) => {
@@ -829,6 +823,7 @@ async fn write_linked_splice(
                 return Err(IOError::with_msg(error, "submit Compio linked splice pair"));
             }
         };
+    payload.record_splice_events("linked_splice", "io_uring_enter", enter_count);
     let submitted = async {
         let (file, socket) = futures::join!(file_submission, socket_submission);
         (file.0, socket.0)

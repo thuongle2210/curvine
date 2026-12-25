@@ -71,7 +71,6 @@ pub(crate) struct Driver {
     /// Keys leaked via `into_raw()` into io_uring user_data, freed on drop.
     in_flight: HashSet<usize>,
     _p: PhantomData<ErasedKey>,
-    io_uring_enter_count: usize,
     #[cfg(test)]
     linked_drain_result: Option<io::Result<usize>>,
     #[cfg(test)]
@@ -147,7 +146,6 @@ impl Driver {
             flags,
             in_flight: HashSet::new(),
             _p: PhantomData,
-            io_uring_enter_count: 0,
             #[cfg(test)]
             linked_drain_result: None,
             #[cfg(test)]
@@ -157,10 +155,6 @@ impl Driver {
 
     pub fn driver_type(&self) -> DriverType {
         DriverType::IoUring
-    }
-
-    pub fn io_uring_enter_count(&self) -> usize {
-        self.io_uring_enter_count
     }
 
     #[allow(dead_code)]
@@ -240,7 +234,6 @@ impl Driver {
     /// The combined submit+wait. Used for zero-timeout drains and when
     /// `NO_IOWAIT` is unavailable.
     fn submit_and_wait(&mut self, want_sqe: usize, timeout: Option<Duration>) -> io::Result<usize> {
-        self.io_uring_enter_count = self.io_uring_enter_count.saturating_add(1);
         if let Some(duration) = timeout {
             let timespec = timespec(duration);
             let args = SubmitArgs::new().timespec(&timespec);
@@ -260,7 +253,6 @@ impl Driver {
         want_sqe: usize,
         timeout: Option<Duration>,
     ) -> io::Result<usize> {
-        self.io_uring_enter_count = self.io_uring_enter_count.saturating_add(1);
         // Publish the SQ tail and read how many staged SQEs to submit this call.
         let to_submit = self.inner.submission().len() as u32;
         let submitter = self.inner.submitter();
@@ -387,8 +379,9 @@ impl Driver {
         Ok(entry)
     }
 
-    pub fn push_linked(&mut self, first: ErasedKey, second: ErasedKey) -> io::Result<()> {
+    pub fn push_linked(&mut self, first: ErasedKey, second: ErasedKey) -> io::Result<usize> {
         instrument!(compio_log::Level::TRACE, "push_linked", ?first, ?second);
+        let mut enter_count = 0usize;
         validate_linked_submission_driver(self.inner.params().is_setup_sqpoll())?;
         let first_data = first.as_raw();
         let second_data = second.as_raw();
@@ -401,7 +394,7 @@ impl Driver {
             if squeue.capacity() - squeue.len() < entries.len() {
                 let pending_before = squeue.len();
                 drop(squeue);
-                self.io_uring_enter_count = self.io_uring_enter_count.saturating_add(1);
+                enter_count += 1;
                 let drained = self
                     .inner
                     .submitter()
@@ -445,7 +438,7 @@ impl Driver {
         self.in_flight.insert(second_data);
         first.into_raw();
         second.into_raw();
-        self.io_uring_enter_count = self.io_uring_enter_count.saturating_add(1);
+        enter_count += 1;
         let submitted = self
             .inner
             .submitter()
@@ -462,7 +455,7 @@ impl Driver {
                 "ambiguous linked submission: accepted {submitted} of {expected_batch} pending SQEs"
             )));
         }
-        Ok(())
+        Ok(enter_count)
     }
 
     fn push_raw(&mut self, entry: SEntry) -> io::Result<()> {
@@ -865,10 +858,8 @@ mod linked_tests {
         driver
             .push_raw(opcode::Nop::new().build().user_data(Driver::NOTIFY).into())
             .unwrap();
-        let before = driver.io_uring_enter_count();
         let first = ErasedKey::new(Nop, linked_extra().into(), DriverType::IoUring);
         let second = ErasedKey::new(Nop, IourExtra::new().into(), DriverType::IoUring);
-        driver.push_linked(first, second).unwrap();
-        assert_eq!(driver.io_uring_enter_count() - before, 1);
+        assert_eq!(driver.push_linked(first, second).unwrap(), 1);
     }
 }

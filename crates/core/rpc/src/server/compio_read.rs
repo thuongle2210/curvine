@@ -1821,7 +1821,9 @@ impl CompioSplicePayload {
         count: usize,
     ) {
         if let Some(metrics) = self.metrics.as_ref().filter(|_| self.sampled) {
-            metrics.record_splice_events(phase, event, count);
+            if count != 0 {
+                metrics.record_splice_events(phase, event, count);
+            }
         }
     }
 
