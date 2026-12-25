@@ -73,6 +73,8 @@ pub(crate) struct Driver {
     _p: PhantomData<ErasedKey>,
     io_uring_enter_count: usize,
     #[cfg(test)]
+    linked_drain_result: Option<io::Result<usize>>,
+    #[cfg(test)]
     linked_submit_result: Option<io::Result<usize>>,
 }
 
@@ -146,6 +148,8 @@ impl Driver {
             in_flight: HashSet::new(),
             _p: PhantomData,
             io_uring_enter_count: 0,
+            #[cfg(test)]
+            linked_drain_result: None,
             #[cfg(test)]
             linked_submit_result: None,
         })
@@ -395,9 +399,25 @@ impl Driver {
         {
             let squeue = self.inner.submission();
             if squeue.capacity() - squeue.len() < entries.len() {
+                let pending_before = squeue.len();
                 drop(squeue);
                 self.io_uring_enter_count = self.io_uring_enter_count.saturating_add(1);
-                self.inner.submitter().submit()?;
+                let drained = self
+                    .inner
+                    .submitter()
+                    .submit()
+                    .map_err(|error| ambiguous_submission_error("existing SQ drain", error))?;
+                #[cfg(test)]
+                let drained = self
+                    .linked_drain_result
+                    .take()
+                    .unwrap_or(Ok(drained))
+                    .map_err(|error| ambiguous_submission_error("existing SQ drain", error))?;
+                if drained != pending_before {
+                    return Err(io::Error::other(format!(
+                        "ambiguous existing SQ drain: accepted {drained} of {pending_before} pending SQEs"
+                    )));
+                }
                 self.inner.submission().sync();
                 let squeue = self.inner.submission();
                 if squeue.capacity() - squeue.len() < entries.len() {
@@ -426,12 +446,17 @@ impl Driver {
         first.into_raw();
         second.into_raw();
         self.io_uring_enter_count = self.io_uring_enter_count.saturating_add(1);
-        let submitted =
-            self.inner.submitter().submit().map_err(|error| {
-                io::Error::other(format!("ambiguous linked submission: {error}"))
-            })?;
+        let submitted = self
+            .inner
+            .submitter()
+            .submit()
+            .map_err(|error| ambiguous_submission_error("linked submission", error))?;
         #[cfg(test)]
-        let submitted = self.linked_submit_result.take().unwrap_or(Ok(submitted))?;
+        let submitted = self
+            .linked_submit_result
+            .take()
+            .unwrap_or(Ok(submitted))
+            .map_err(|error| ambiguous_submission_error("linked submission", error))?;
         if submitted != expected_batch {
             return Err(io::Error::other(format!(
                 "ambiguous linked submission: accepted {submitted} of {expected_batch} pending SQEs"
@@ -638,6 +663,10 @@ fn create_result(result: i32) -> io::Result<usize> {
     }
 }
 
+fn ambiguous_submission_error(operation: &str, error: io::Error) -> io::Error {
+    io::Error::other(format!("ambiguous {operation}: {error}"))
+}
+
 fn validate_linked_submission_driver(sqpoll: bool) -> io::Result<()> {
     if sqpoll {
         Err(io::Error::new(
@@ -764,6 +793,41 @@ mod linked_tests {
         assert_ambiguous(Some(Ok(0)));
         assert_ambiguous(Some(Ok(1)));
         assert_ambiguous(Some(Err(io::Error::other("injected submission failure"))));
+    }
+
+    #[test]
+    fn linked_pair_capacity_drain_error_is_ambiguous() {
+        let mut builder = ProactorBuilder::new();
+        builder.capacity(2);
+        let mut driver = Driver::new(&builder).unwrap();
+        driver
+            .push_raw(opcode::Nop::new().build().user_data(Driver::NOTIFY).into())
+            .unwrap();
+        assert_eq!(driver.inner.submission().len(), 1);
+        driver.linked_drain_result = Some(Err(io::Error::other("injected drain failure")));
+        let first = ErasedKey::new(Nop, linked_extra().into(), DriverType::IoUring);
+        let second = ErasedKey::new(Nop, IourExtra::new().into(), DriverType::IoUring);
+        let error = driver.push_linked(first, second).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert!(error.to_string().contains("drain failure"));
+        assert!(driver.in_flight.is_empty());
+    }
+
+    #[test]
+    fn linked_pair_capacity_drain_partial_acceptance_is_ambiguous() {
+        let mut builder = ProactorBuilder::new();
+        builder.capacity(2);
+        let mut driver = Driver::new(&builder).unwrap();
+        driver
+            .push_raw(opcode::Nop::new().build().user_data(Driver::NOTIFY).into())
+            .unwrap();
+        driver.linked_drain_result = Some(Ok(0));
+        let first = ErasedKey::new(Nop, linked_extra().into(), DriverType::IoUring);
+        let second = ErasedKey::new(Nop, IourExtra::new().into(), DriverType::IoUring);
+        let error = driver.push_linked(first, second).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert!(error.to_string().contains("accepted 0 of 1"));
+        assert!(driver.in_flight.is_empty());
     }
 
     #[test]
