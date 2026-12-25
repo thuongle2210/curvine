@@ -43,6 +43,12 @@ use crate::{
     panic::catch_unwind_io,
 };
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct DeferredLinkedBatch {
+    pairs: usize,
+    sqes: usize,
+}
+
 bitflags::bitflags! {
     /// Mutable driver state tracked as a small bit set.
     #[derive(Clone, Copy)]
@@ -79,7 +85,7 @@ pub(crate) struct Driver {
     linked_drain_result: Option<io::Result<usize>>,
     #[cfg(test)]
     linked_submit_result: Option<io::Result<usize>>,
-    deferred_linked_sqe: bool,
+    deferred_linked_batch: DeferredLinkedBatch,
     pending_linked: VecDeque<(ErasedKey, ErasedKey)>,
 }
 
@@ -156,7 +162,7 @@ impl Driver {
             linked_drain_result: None,
             #[cfg(test)]
             linked_submit_result: None,
-            deferred_linked_sqe: false,
+            deferred_linked_batch: DeferredLinkedBatch::default(),
             pending_linked: VecDeque::new(),
         })
     }
@@ -219,7 +225,7 @@ impl Driver {
         // submit-and-wait `enter`.
         let can_block = want_sqe > 0 && timeout != Some(Duration::ZERO);
         let pending = self.inner.submission().len();
-        let deferred_linked = self.deferred_linked_sqe;
+        let deferred_batch = self.deferred_linked_batch;
         let res = if self.flags.contains(DriverFlags::NO_IOWAIT) && can_block {
             self.submit_and_wait_no_iowait(want_sqe, timeout)
         } else {
@@ -228,11 +234,12 @@ impl Driver {
         trace!("submit result: {res:?}");
         match res {
             Ok(submitted) => {
-                if deferred_linked {
-                    self.deferred_linked_sqe = false;
+                if deferred_batch.sqes != 0 {
+                    self.deferred_linked_batch = DeferredLinkedBatch::default();
                     if submitted != pending {
                         error!(
-                            "aborting after ambiguous deferred linked submission: accepted {submitted} of {pending} pending SQEs"
+                            "aborting after ambiguous deferred linked submission: accepted {submitted} of {pending} pending SQEs covering {} linked pairs/{} linked SQEs",
+                            deferred_batch.pairs, deferred_batch.sqes,
                         );
                         std::process::abort();
                     }
@@ -246,8 +253,11 @@ impl Driver {
                 }
             }
             Err(e) => {
-                if deferred_linked {
-                    error!("aborting after deferred linked submission error: {e}");
+                if deferred_batch.sqes != 0 {
+                    error!(
+                        "aborting after deferred linked submission error covering {} linked pairs/{} linked SQEs: {e}",
+                        deferred_batch.pairs, deferred_batch.sqes,
+                    );
                     std::process::abort();
                 }
                 match e.raw_os_error() {
@@ -500,7 +510,8 @@ impl Driver {
         first.into_raw();
         second.into_raw();
         if defer {
-            self.deferred_linked_sqe = true;
+            self.deferred_linked_batch.pairs += 1;
+            self.deferred_linked_batch.sqes += 2;
             // Preserve the existing per-pair diagnostic meaning for callers.
             // The syscall itself is performed by the next normal runtime flush
             // and may serve multiple deferred pairs.
@@ -554,7 +565,8 @@ impl Driver {
         self.in_flight.insert(second_data);
         first.into_raw();
         second.into_raw();
-        self.deferred_linked_sqe = true;
+        self.deferred_linked_batch.pairs += 1;
+        self.deferred_linked_batch.sqes += 2;
         Ok(())
     }
 
@@ -965,7 +977,10 @@ mod linked_tests {
             .unwrap();
         assert_eq!(enter_count, 1);
         assert_eq!(driver.inner.submission().len(), 2);
-        assert!(driver.deferred_linked_sqe);
+        assert_eq!(
+            driver.deferred_linked_batch,
+            DeferredLinkedBatch { pairs: 1, sqes: 2 }
+        );
         assert_eq!(driver.in_flight.len(), 2);
 
         for _ in 0..100 {
@@ -975,7 +990,7 @@ mod linked_tests {
             }
         }
 
-        assert!(!driver.deferred_linked_sqe);
+        assert_eq!(driver.deferred_linked_batch, DeferredLinkedBatch::default());
         assert!(first.has_result());
         assert!(second.has_result());
     }
@@ -1045,6 +1060,10 @@ mod linked_tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(driver.inner.submission().len(), 4);
+        assert_eq!(
+            driver.deferred_linked_batch,
+            DeferredLinkedBatch { pairs: 2, sqes: 4 }
+        );
 
         for _ in 0..100 {
             driver.poll(Some(Duration::from_millis(1))).ok();
@@ -1061,6 +1080,7 @@ mod linked_tests {
                 .iter()
                 .all(|(first, second)| first.has_result() && second.has_result())
         );
+        assert_eq!(driver.deferred_linked_batch, DeferredLinkedBatch::default());
     }
 
     #[test]
