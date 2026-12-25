@@ -806,7 +806,7 @@ async fn write_linked_splice(
     );
 
     payload.record_splice_event("linked_splice", "attempt");
-    let (file_submission, socket_submission, enter_count) =
+    let (submitted, enter_count) =
         match compio::runtime::submit_linked(file_operation, socket_operation, &token) {
             Ok(pair) => {
                 payload.record_splice_event("linked_splice", "accepted");
@@ -824,26 +824,18 @@ async fn write_linked_splice(
             }
         };
     payload.record_splice_events("linked_splice", "io_uring_enter", enter_count);
-    let submitted = async {
-        let (file, socket) = futures::join!(file_submission, socket_submission);
-        (file.0, socket.0)
-    };
-    let cancelled = token.clone().wait();
-    futures::pin_mut!(submitted, cancelled);
-    let (file_result, socket_result) = match select(submitted.as_mut(), cancelled.as_mut()).await {
-        Either::Left((pair, _)) => pair,
-        Either::Right(((), submitted)) => {
-            shutdown_splice_socket(writer);
-            payload.record_splice_event("linked_splice", "cancel");
-            let _ = submitted.await;
-            payload.record_splice_event("linked_splice", "both_drained");
-            return Err(IOError::create(
-                "Compio linked splice was cancelled before both CQEs completed",
-            ));
-        }
-    };
+    let (file, socket) = submitted.await;
     payload.record_splice_event("linked_splice", "both_drained");
+    if token.is_cancelled() {
+        shutdown_splice_socket(writer);
+        payload.record_splice_event("linked_splice", "cancel");
+        return Err(IOError::create(
+            "Compio linked splice was cancelled before both CQEs completed",
+        ));
+    }
     payload.record_splice_event("linked_splice", "complete");
+    let file_result = file.0;
+    let socket_result = socket.0;
 
     let file_amount = match file_result {
         Ok(amount) => {

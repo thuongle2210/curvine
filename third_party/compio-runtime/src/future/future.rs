@@ -76,6 +76,36 @@ pin_project_lite::pin_project! {
     }
 }
 
+pin_project_lite::pin_project! {
+    /// A single future for an io_uring linked pair.
+    ///
+    /// The future retains each operation key and returns both terminal CQEs.
+    /// Cancellation is registered by the runtime before this future is returned;
+    /// resulting terminal CQEs wake the future, which stays pending until both
+    /// operations complete so their owned resources remain live.
+    pub struct LinkedSubmit<T: OpCode, U: OpCode> {
+        driver: Rc<RefCell<Proactor>>,
+        first: Option<Key<T>>,
+        second: Option<Key<U>>,
+        first_result: Option<BufResult<usize, T>>,
+        second_result: Option<BufResult<usize, U>>,
+        complete: bool,
+    }
+
+    impl<T: OpCode, U: OpCode> PinnedDrop for LinkedSubmit<T, U> {
+        fn drop(this: Pin<&mut Self>) {
+            let this = this.project();
+            let mut driver = this.driver.borrow_mut();
+            if let Some(key) = this.first.take() {
+                driver.cancel(key);
+            }
+            if let Some(key) = this.second.take() {
+                driver.cancel(key);
+            }
+        }
+    }
+}
+
 enum State<T: OpCode, E> {
     Idle { op: T },
     Submitted { key: Key<T>, _p: PhantomData<E> },
@@ -95,16 +125,6 @@ impl<T: OpCode> Submit<T, ()> {
         Submit {
             driver,
             state: Some(State::Idle { op }),
-        }
-    }
-
-    pub(crate) fn submitted(driver: Rc<RefCell<Proactor>>, key: Key<T>) -> Self {
-        Submit {
-            driver,
-            state: Some(State::Submitted {
-                key,
-                _p: PhantomData,
-            }),
         }
     }
 
@@ -131,6 +151,62 @@ impl<T: OpCode> Submit<T, ()> {
             driver,
             state: Some(state),
         }
+    }
+}
+
+impl<T: OpCode, U: OpCode> LinkedSubmit<T, U> {
+    pub(crate) fn new(driver: Rc<RefCell<Proactor>>, first: Key<T>, second: Key<U>) -> Self {
+        Self {
+            driver,
+            first: Some(first),
+            second: Some(second),
+            first_result: None,
+            second_result: None,
+            complete: false,
+        }
+    }
+}
+
+impl<T: OpCode + 'static, U: OpCode + 'static> Future for LinkedSubmit<T, U> {
+    type Output = (BufResult<usize, T>, BufResult<usize, U>);
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.project();
+        assert!(!*this.complete, "Cannot poll after ready");
+
+        if let Some(key) = this.first.take() {
+            match poll_task(&mut this.driver.borrow_mut(), cx.get_waker(), key) {
+                PushEntry::Pending(key) => *this.first = Some(key),
+                PushEntry::Ready(result) => *this.first_result = Some(result),
+            }
+        }
+        if let Some(key) = this.second.take() {
+            match poll_task(&mut this.driver.borrow_mut(), cx.get_waker(), key) {
+                PushEntry::Pending(key) => *this.second = Some(key),
+                PushEntry::Ready(result) => *this.second_result = Some(result),
+            }
+        }
+
+        match (this.first_result.take(), this.second_result.take()) {
+            (Some(first), Some(second)) => {
+                *this.complete = true;
+                Poll::Ready((first, second))
+            }
+            (first, second) => {
+                *this.first_result = first;
+                *this.second_result = second;
+                Poll::Pending
+            }
+        }
+    }
+}
+
+impl<T: OpCode, U: OpCode> FusedFuture for LinkedSubmit<T, U>
+where
+    LinkedSubmit<T, U>: Future,
+{
+    fn is_terminated(&self) -> bool {
+        self.complete
     }
 }
 

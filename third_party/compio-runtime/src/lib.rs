@@ -240,13 +240,12 @@ impl Runtime {
         first: T,
         second: U,
         cancellation: &CancelToken,
-    ) -> io::Result<(Submit<T>, Submit<U>, usize)> {
+    ) -> io::Result<(LinkedSubmit<T, U>, usize)> {
         let submission = self.driver.borrow_mut().push_linked(first, second)?;
         cancellation.register(&submission.first);
         cancellation.register(&submission.second);
         Ok((
-            Submit::submitted(self.driver.clone(), submission.first),
-            Submit::submitted(self.driver.clone(), submission.second),
+            LinkedSubmit::new(self.driver.clone(), submission.first, submission.second),
             submission.enter_count,
         ))
     }
@@ -550,7 +549,7 @@ pub fn submit_linked<T: OpCode + 'static, U: OpCode + 'static>(
     first: T,
     second: U,
     cancellation: &CancelToken,
-) -> io::Result<(Submit<T>, Submit<U>, usize)> {
+) -> io::Result<(LinkedSubmit<T, U>, usize)> {
     Runtime::with_current(|r| r.submit_linked(first, second, cancellation))
 }
 
