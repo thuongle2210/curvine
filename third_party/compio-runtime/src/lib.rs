@@ -241,7 +241,10 @@ impl Runtime {
         second: U,
         cancellation: &CancelToken,
     ) -> io::Result<(LinkedSubmit<T, U>, usize)> {
-        let submission = self.driver.borrow_mut().push_linked(first, second)?;
+        let submission = self
+            .driver
+            .borrow_mut()
+            .push_linked_deferred(first, second)?;
         cancellation.register(&submission.first);
         cancellation.register(&submission.second);
         Ok((

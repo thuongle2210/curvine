@@ -75,6 +75,7 @@ pub(crate) struct Driver {
     linked_drain_result: Option<io::Result<usize>>,
     #[cfg(test)]
     linked_submit_result: Option<io::Result<usize>>,
+    deferred_linked_sqe: bool,
 }
 
 impl Driver {
@@ -150,6 +151,7 @@ impl Driver {
             linked_drain_result: None,
             #[cfg(test)]
             linked_submit_result: None,
+            deferred_linked_sqe: false,
         })
     }
 
@@ -209,6 +211,8 @@ impl Driver {
         // `DriverFlags::NO_IOWAIT`) by carrying NO_IOWAIT on the same
         // submit-and-wait `enter`.
         let can_block = want_sqe > 0 && timeout != Some(Duration::ZERO);
+        let pending = self.inner.submission().len();
+        let deferred_linked = self.deferred_linked_sqe;
         let res = if self.flags.contains(DriverFlags::NO_IOWAIT) && can_block {
             self.submit_and_wait_no_iowait(want_sqe, timeout)
         } else {
@@ -216,18 +220,35 @@ impl Driver {
         };
         trace!("submit result: {res:?}");
         match res {
-            Ok(_) => {
+            Ok(submitted) => {
+                if deferred_linked {
+                    self.deferred_linked_sqe = false;
+                    if submitted != pending {
+                        error!(
+                            "aborting after ambiguous deferred linked submission: accepted {submitted} of {pending} pending SQEs"
+                        );
+                        std::process::abort();
+                    }
+                }
                 if want_sqe > 0 && self.inner.completion().is_empty() {
                     Err(io::ErrorKind::TimedOut.into())
                 } else {
                     Ok(())
                 }
             }
-            Err(e) => match e.raw_os_error() {
-                Some(libc::ETIME) => Err(io::ErrorKind::TimedOut.into()),
-                Some(libc::EBUSY) | Some(libc::EAGAIN) => Err(io::ErrorKind::Interrupted.into()),
-                _ => Err(e),
-            },
+            Err(e) => {
+                if deferred_linked {
+                    error!("aborting after deferred linked submission error: {e}");
+                    std::process::abort();
+                }
+                match e.raw_os_error() {
+                    Some(libc::ETIME) => Err(io::ErrorKind::TimedOut.into()),
+                    Some(libc::EBUSY) | Some(libc::EAGAIN) => {
+                        Err(io::ErrorKind::Interrupted.into())
+                    }
+                    _ => Err(e),
+                }
+            }
         }
     }
 
@@ -379,8 +400,19 @@ impl Driver {
         Ok(entry)
     }
 
-    pub fn push_linked(&mut self, first: ErasedKey, second: ErasedKey) -> io::Result<usize> {
-        instrument!(compio_log::Level::TRACE, "push_linked", ?first, ?second);
+    fn push_linked_inner(
+        &mut self,
+        first: ErasedKey,
+        second: ErasedKey,
+        defer: bool,
+    ) -> io::Result<usize> {
+        instrument!(
+            compio_log::Level::TRACE,
+            "push_linked",
+            ?first,
+            ?second,
+            defer
+        );
         let mut enter_count = 0usize;
         validate_linked_submission_driver(self.inner.params().is_setup_sqpoll())?;
         let first_data = first.as_raw();
@@ -438,6 +470,14 @@ impl Driver {
         self.in_flight.insert(second_data);
         first.into_raw();
         second.into_raw();
+        if defer {
+            self.deferred_linked_sqe = true;
+            // Preserve the existing per-pair diagnostic meaning for callers.
+            // The syscall itself is performed by the next normal runtime flush
+            // and may serve multiple deferred pairs.
+            return Ok(enter_count + 1);
+        }
+
         enter_count += 1;
         let submitted = self
             .inner
@@ -456,6 +496,18 @@ impl Driver {
             )));
         }
         Ok(enter_count)
+    }
+
+    pub fn push_linked(&mut self, first: ErasedKey, second: ErasedKey) -> io::Result<usize> {
+        self.push_linked_inner(first, second, false)
+    }
+
+    pub fn push_linked_deferred(
+        &mut self,
+        first: ErasedKey,
+        second: ErasedKey,
+    ) -> io::Result<usize> {
+        self.push_linked_inner(first, second, true)
     }
 
     fn push_raw(&mut self, entry: SEntry) -> io::Result<()> {
@@ -821,6 +873,63 @@ mod linked_tests {
         assert_eq!(error.kind(), io::ErrorKind::Other);
         assert!(error.to_string().contains("accepted 0 of 1"));
         assert!(driver.in_flight.is_empty());
+    }
+
+    #[test]
+    fn deferred_linked_pair_waits_for_normal_driver_flush() {
+        let mut driver = driver();
+        let first = Key::new(Nop, linked_extra(), DriverType::IoUring);
+        let second = Key::new(Nop, IourExtra::new(), DriverType::IoUring);
+        let enter_count = driver
+            .push_linked_deferred(first.clone().erase(), second.clone().erase())
+            .unwrap();
+        assert_eq!(enter_count, 1);
+        assert_eq!(driver.inner.submission().len(), 2);
+        assert!(driver.deferred_linked_sqe);
+        assert_eq!(driver.in_flight.len(), 2);
+
+        for _ in 0..100 {
+            driver.poll(Some(Duration::from_millis(1))).ok();
+            if first.has_result() && second.has_result() {
+                break;
+            }
+        }
+
+        assert!(!driver.deferred_linked_sqe);
+        assert!(first.has_result());
+        assert!(second.has_result());
+    }
+
+    #[test]
+    fn deferred_linked_pairs_share_one_normal_flush() {
+        let mut driver = driver();
+        let pairs = (0..2)
+            .map(|_| {
+                let first = Key::new(Nop, linked_extra(), DriverType::IoUring);
+                let second = Key::new(Nop, IourExtra::new(), DriverType::IoUring);
+                driver
+                    .push_linked_deferred(first.clone().erase(), second.clone().erase())
+                    .unwrap();
+                (first, second)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(driver.inner.submission().len(), 4);
+
+        for _ in 0..100 {
+            driver.poll(Some(Duration::from_millis(1))).ok();
+            if pairs
+                .iter()
+                .all(|(first, second)| first.has_result() && second.has_result())
+            {
+                break;
+            }
+        }
+
+        assert!(
+            pairs
+                .iter()
+                .all(|(first, second)| first.has_result() && second.has_result())
+        );
     }
 
     #[test]
