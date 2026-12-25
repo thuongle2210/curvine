@@ -59,6 +59,12 @@ pub trait MessageHandler: Send + Sync + 'static {
         async move { Ok(crate::server::CompioDispatch::Fallback(msg)) }
     }
 
+    /// Complete a connection-local Compio transaction after response send.
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    fn compio_complete(&self, _result: &curvine_io::IOResult<()>) -> curvine_io::IOResult<()> {
+        Ok(())
+    }
+
     fn get_rt(&self, _msg: &Message) -> Option<&Runtime> {
         None
     }

@@ -183,6 +183,18 @@ impl Proactor {
         self.driver.driver_type()
     }
 
+    /// Number of io_uring_enter calls performed by this driver.
+    pub fn io_uring_enter_count(&self) -> usize {
+        #[cfg(io_uring)]
+        {
+            self.driver.io_uring_enter_count()
+        }
+        #[cfg(not(io_uring))]
+        {
+            0
+        }
+    }
+
     /// Attach an fd to the driver.
     ///
     /// ## Platform specific

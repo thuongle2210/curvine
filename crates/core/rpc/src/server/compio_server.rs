@@ -559,6 +559,19 @@ fn shard_main<M: MessageHandler>(
                             }
                         };
                         let fd = stream.as_raw_fd();
+                        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+                        if flags < 0
+                            || (flags & libc::O_NONBLOCK == 0
+                                && unsafe {
+                                    libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK)
+                                } < 0)
+                        {
+                            log::warn!(
+                                "attach socket to Compio shard failed: {}",
+                                std::io::Error::last_os_error()
+                            );
+                            return;
+                        }
                         let metrics_guard = shard_metrics
                             .as_ref()
                             .map(CompioShardMetrics::connection_guard);
@@ -768,7 +781,8 @@ async fn request_loop<M: MessageHandler>(
             }
         };
         let result = if response.not_empty() {
-            let (message, read_payload, completion) = response.into_parts();
+            let requires_completion = response.requires_compio_completion();
+            let (message, read_payload) = response.into_parts();
             let mut result = match read_payload {
                 Some(CompioReadPayload::Buffered(mut guard)) => {
                     let (result, reusable_buffer) =
@@ -787,8 +801,8 @@ async fn request_loop<M: MessageHandler>(
                     result
                 }
             };
-            if let Some(completion) = completion {
-                if let Err(error) = completion.complete(&result) {
+            if requires_completion {
+                if let Err(error) = handler.compio_complete(&result) {
                     result = Err(error);
                 }
             }
@@ -884,7 +898,7 @@ async fn dispatch_compio<M: MessageHandler>(
     };
 
     let external_payload_len = response.payload_len();
-    let (message, read_payload, completion) = response.into_parts();
+    let (message, read_payload) = response.into_parts();
     let response_limit = max_frame_size.min(MAX_FRAME_SIZE as usize);
     let declared_size =
         (crate::message::PROTOCOL_USIZE + message.header_len() + external_payload_len)
@@ -900,11 +914,7 @@ async fn dispatch_compio<M: MessageHandler>(
     } else {
         message
     };
-    Ok(CompioResponse::from_parts(
-        message,
-        read_payload,
-        completion,
-    ))
+    Ok(CompioResponse::from_parts(message, read_payload))
 }
 
 async fn dispatch<M: MessageHandler>(

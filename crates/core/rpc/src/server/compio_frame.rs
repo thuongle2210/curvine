@@ -806,30 +806,31 @@ async fn write_linked_splice(
     );
 
     payload.record_splice_event("linked_splice", "attempt");
+    let enter_before = compio::runtime::io_uring_enter_count();
     let (file_submission, socket_submission) =
-        match compio::runtime::submit_linked(file_operation, socket_operation) {
+        match compio::runtime::submit_linked(file_operation, socket_operation, &token) {
             Ok(pair) => {
                 payload.record_splice_event("linked_splice", "accepted");
+                payload.record_splice_events(
+                    "linked_splice",
+                    "io_uring_enter",
+                    compio::runtime::io_uring_enter_count() - enter_before,
+                );
                 pair
             }
             Err(error) => {
                 shutdown_splice_socket(writer);
-                payload.record_splice_event(
-                    "linked_splice",
-                    if error.kind() == std::io::ErrorKind::Other {
-                        "ambiguous"
-                    } else {
-                        "error"
-                    },
-                );
+                if error.kind() == std::io::ErrorKind::Other {
+                    payload.record_splice_event("linked_splice", "ambiguous");
+                    log::error!("aborting Compio shard after ambiguous linked submission: {error}");
+                    std::process::abort();
+                }
+                payload.record_splice_event("linked_splice", "error");
                 return Err(IOError::with_msg(error, "submit Compio linked splice pair"));
             }
         };
     let submitted = async {
-        let (file, socket) = futures::join!(
-            file_submission.with_cancel(token.clone()),
-            socket_submission.with_cancel(token.clone())
-        );
+        let (file, socket) = futures::join!(file_submission, socket_submission);
         (file.0, socket.0)
     };
     let cancelled = token.clone().wait();
@@ -1051,10 +1052,143 @@ mod tests {
     use compio::io::AsyncWriteExt;
     use compio::net::{TcpListener, TcpStream};
     use curvine_io::DataSlice;
+    use std::io;
     use std::time::Duration;
 
     fn runtime() -> compio::runtime::Runtime {
         compio::runtime::RuntimeBuilder::new().build().unwrap()
+    }
+
+    fn set_nonblocking(fd: i32) {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        assert!(flags >= 0, "F_GETFL failed: {}", io::Error::last_os_error());
+        assert_ne!(
+            unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+            -1,
+            "F_SETFL O_NONBLOCK failed: {}",
+            io::Error::last_os_error()
+        );
+    }
+
+    fn set_socket_buffer(fd: i32, option: i32, bytes: i32) {
+        let result = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                option,
+                (&bytes as *const i32).cast(),
+                std::mem::size_of_val(&bytes) as libc::socklen_t,
+            )
+        };
+        assert_eq!(
+            result,
+            0,
+            "setsockopt failed: {}",
+            io::Error::last_os_error()
+        );
+    }
+
+    fn fill_socket_send_buffer(fd: i32) -> usize {
+        let block = [0xa5u8; 16 * 1024];
+        let mut total = 0usize;
+        loop {
+            let sent =
+                unsafe { libc::send(fd, block.as_ptr().cast(), block.len(), libc::MSG_DONTWAIT) };
+            if sent > 0 {
+                total += sent as usize;
+                continue;
+            }
+            if sent == 0 {
+                panic!("socket accepted zero filler bytes");
+            }
+            let error = io::Error::last_os_error();
+            assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+            assert!(total > 0, "socket did not accept any filler bytes");
+            return total;
+        }
+    }
+
+    fn receive_exact(fd: i32, expected: usize) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut total = 0usize;
+        let mut buffer = [0u8; 16 * 1024];
+        while total < expected {
+            let received = unsafe {
+                libc::recv(
+                    fd,
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len().min(expected - total),
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            if received > 0 {
+                assert!(buffer[..received as usize].iter().all(|byte| *byte == 0xa5));
+                total += received as usize;
+                continue;
+            }
+            if received == 0 {
+                panic!("socket closed after only {total}/{expected} filler bytes");
+            }
+            let error = io::Error::last_os_error();
+            assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out receiving {expected} filler bytes after {total}"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    fn receive_until_eof(fd: i32) -> Vec<u8> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut received_bytes = Vec::new();
+        let mut buffer = [0u8; 16 * 1024];
+        loop {
+            let received = unsafe {
+                libc::recv(
+                    fd,
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len(),
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            if received == 0 {
+                return received_bytes;
+            }
+            if received > 0 {
+                received_bytes.extend_from_slice(&buffer[..received as usize]);
+                continue;
+            }
+            let error = io::Error::last_os_error();
+            assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for socket EOF"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    fn receive_eof(fd: i32) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut byte = 0u8;
+        loop {
+            let received =
+                unsafe { libc::recv(fd, (&mut byte as *mut u8).cast(), 1, libc::MSG_DONTWAIT) };
+            if received == 0 {
+                return;
+            }
+            if received > 0 {
+                panic!("linked frame bytes reached a saturated socket");
+            }
+            let error = io::Error::last_os_error();
+            assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for socket EOF"
+            );
+            std::thread::yield_now();
+        }
     }
 
     #[test]
@@ -1177,6 +1311,7 @@ mod tests {
                 let accepted = metrics.splice_event_count("linked_splice", "accepted");
                 let completions = metrics.splice_event_count("linked_splice", "complete");
                 let drained = metrics.splice_event_count("linked_splice", "both_drained");
+                let enters = metrics.splice_event_count("linked_splice", "io_uring_enter");
                 let admission = CompioShardReadAdmission::new(1, len, Some(metrics.clone()));
                 let pool = CompioSplicePool::new(1);
                 let io = CompioConnectionIo::with_linked_splice_pool_and_frame_size(
@@ -1229,6 +1364,10 @@ mod tests {
                 assert_eq!(
                     metrics.splice_event_count("linked_splice", "both_drained"),
                     drained + 1
+                );
+                assert_eq!(
+                    metrics.splice_event_count("linked_splice", "io_uring_enter"),
+                    enters + 1
                 );
 
                 let received = frame
@@ -1314,6 +1453,248 @@ mod tests {
                 .await
                 .unwrap()
                 .is_none());
+            drop(payload);
+            assert_eq!(pool.available_pipe_count(), 0);
+            assert_eq!(admission.available_operations(), 1);
+            assert_eq!(admission.available_bytes(), 16);
+        });
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn linked_splice_socket_eagain_retires_without_frame_bytes() {
+        let path = curvine_runtime::common::Utils::test_file();
+        if let Some(parent) = std::path::Path::new(&path).parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let payload_len = 16 * 1024;
+        std::fs::write(&path, vec![0x5cu8; payload_len]).unwrap();
+        let read_path = path.clone();
+
+        runtime().block_on(async move {
+            let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let address = listener.local_addr().unwrap();
+            let (client, (server, _)) =
+                futures::try_join!(TcpStream::connect(address), listener.accept()).unwrap();
+            set_socket_buffer(client.as_raw_fd(), libc::SO_RCVBUF, 4096);
+            set_socket_buffer(server.as_raw_fd(), libc::SO_SNDBUF, 4096);
+            set_nonblocking(server.as_raw_fd());
+            let filler = fill_socket_send_buffer(server.as_raw_fd());
+            let client_fd = client.as_raw_fd();
+            let (_client_rx, _client_tx) = client.into_split();
+            let (_server_rx, mut server_tx) = server.into_split();
+
+            let metrics = CompioShardMetrics::new(true, 7100).unwrap();
+            let eagain_before = metrics.splice_event_count("socket_splice", "eagain");
+            let drained_before = metrics.splice_event_count("linked_splice", "both_drained");
+            let admission = CompioShardReadAdmission::new(1, payload_len, Some(metrics.clone()));
+            let pool = CompioSplicePool::new(1);
+            let io = CompioConnectionIo::with_linked_splice_pool_and_frame_size(
+                Some(admission.clone()),
+                CompioShardReadCancellation::new(),
+                Some(pool.clone()),
+                1024 * 1024,
+                true,
+            );
+            let response = Builder::new_rpc(7).req_id(10).build().success();
+            let CompioReadResult::Splice(read) = io
+                .read_local_file_selected(
+                    Some(std::fs::File::open(&read_path).unwrap()),
+                    0,
+                    payload_len,
+                    true,
+                    &response,
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("linked read did not select splice")
+            };
+            let (mut payload, _) = read.into_parts();
+            let error = compio::time::timeout(
+                Duration::from_secs(10),
+                CompioRpcFrame::new(1024 * 1024).unwrap().write_splice(
+                    &mut server_tx,
+                    response,
+                    &mut payload,
+                ),
+            )
+            .await
+            .expect("linked saturated-socket splice timed out")
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("WouldBlock")
+                    || error.to_string().contains("temporarily unavailable")
+            );
+            assert_eq!(
+                metrics.splice_event_count("socket_splice", "eagain"),
+                eagain_before + 1
+            );
+            assert_eq!(
+                metrics.splice_event_count("linked_splice", "both_drained"),
+                drained_before + 1
+            );
+            assert_eq!(payload.remaining(), PROTOCOL_USIZE + payload_len);
+            assert_eq!(admission.available_operations(), 0);
+            assert_eq!(admission.available_bytes(), 0);
+
+            receive_exact(client_fd, filler);
+            receive_eof(client_fd);
+            drop(payload);
+            assert_eq!(pool.available_pipe_count(), 0);
+            assert_eq!(admission.available_operations(), 1);
+            assert_eq!(admission.available_bytes(), payload_len);
+        });
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn linked_splice_partial_socket_cqe_retires_without_followup_frame() {
+        let path = curvine_runtime::common::Utils::test_file();
+        if let Some(parent) = std::path::Path::new(&path).parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let payload_len = 256 * 1024;
+        std::fs::write(&path, vec![0x6du8; payload_len]).unwrap();
+        let read_path = path.clone();
+
+        runtime().block_on(async move {
+            let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let address = listener.local_addr().unwrap();
+            let (client, (server, _)) =
+                futures::try_join!(TcpStream::connect(address), listener.accept()).unwrap();
+            set_socket_buffer(client.as_raw_fd(), libc::SO_RCVBUF, 4096);
+            set_socket_buffer(server.as_raw_fd(), libc::SO_SNDBUF, 4096);
+            set_nonblocking(server.as_raw_fd());
+            let filler = fill_socket_send_buffer(server.as_raw_fd());
+            let client_fd = client.as_raw_fd();
+            let released = filler;
+            receive_exact(client_fd, released);
+            std::thread::sleep(Duration::from_millis(100));
+            let (_client_rx, _client_tx) = client.into_split();
+            let (_server_rx, mut server_tx) = server.into_split();
+
+            let metrics = CompioShardMetrics::new(true, 7101).unwrap();
+            let partial_before = metrics.splice_event_count("socket_splice", "partial");
+            let drained_before = metrics.splice_event_count("linked_splice", "both_drained");
+            let admission = CompioShardReadAdmission::new(1, payload_len, Some(metrics.clone()));
+            let pool = CompioSplicePool::new(1);
+            let io = CompioConnectionIo::with_linked_splice_pool_and_frame_size(
+                Some(admission.clone()),
+                CompioShardReadCancellation::new(),
+                Some(pool.clone()),
+                1024 * 1024,
+                true,
+            );
+            let response = Builder::new_rpc(7).req_id(11).build().success();
+            let CompioReadResult::Splice(read) = io
+                .read_local_file_selected(
+                    Some(std::fs::File::open(&read_path).unwrap()),
+                    0,
+                    payload_len,
+                    true,
+                    &response,
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("linked read did not select splice")
+            };
+            let (mut payload, _) = read.into_parts();
+            let error = compio::time::timeout(
+                Duration::from_secs(10),
+                CompioRpcFrame::new(1024 * 1024).unwrap().write_splice(
+                    &mut server_tx,
+                    response,
+                    &mut payload,
+                ),
+            )
+            .await
+            .expect("linked partial-socket splice timed out")
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("completed partially"),
+                "unexpected linked socket result: {error}"
+            );
+            assert_eq!(
+                metrics.splice_event_count("socket_splice", "partial"),
+                partial_before + 1
+            );
+            assert_eq!(
+                metrics.splice_event_count("linked_splice", "both_drained"),
+                drained_before + 1
+            );
+
+            receive_exact(client_fd, filler - released);
+            let trailing = receive_until_eof(client_fd);
+            assert!(
+                !trailing.is_empty() && trailing.len() < PROTOCOL_USIZE + payload_len,
+                "expected a partial linked frame, received {} trailing bytes",
+                trailing.len()
+            );
+            drop(payload);
+            assert_eq!(pool.available_pipe_count(), 0);
+            assert_eq!(admission.available_operations(), 1);
+            assert_eq!(admission.available_bytes(), payload_len);
+        });
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn linked_splice_eof_is_terminal_and_retires_resources() {
+        let path = curvine_runtime::common::Utils::test_file();
+        if let Some(parent) = std::path::Path::new(&path).parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&path, []).unwrap();
+        let read_path = path.clone();
+
+        runtime().block_on(async move {
+            let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let address = listener.local_addr().unwrap();
+            let (_client, (server, _)) =
+                futures::try_join!(TcpStream::connect(address), listener.accept()).unwrap();
+            let (_server_rx, mut server_tx) = server.into_split();
+            let admission = CompioShardReadAdmission::new(1, 16, None);
+            let pool = CompioSplicePool::new(1);
+            let io = CompioConnectionIo::with_linked_splice_pool_and_frame_size(
+                Some(admission.clone()),
+                CompioShardReadCancellation::new(),
+                Some(pool.clone()),
+                1024 * 1024,
+                true,
+            );
+            let response = Builder::new_rpc(7).req_id(12).build().success();
+            let CompioReadResult::Splice(read) = io
+                .read_local_file_selected(
+                    Some(std::fs::File::open(&read_path).unwrap()),
+                    0,
+                    16,
+                    false,
+                    &response,
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("linked read did not select splice")
+            };
+            let (mut payload, _) = read.into_parts();
+            let error = CompioRpcFrame::new(1024 * 1024)
+                .unwrap()
+                .write_splice(&mut server_tx, response, &mut payload)
+                .await
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("file CQE 0/16")
+                    && error.to_string().contains("Operation canceled"),
+                "unexpected EOF result: {error}"
+            );
             drop(payload);
             assert_eq!(pool.available_pipe_count(), 0);
             assert_eq!(admission.available_operations(), 1);

@@ -30,8 +30,7 @@ mod compio_read;
 #[cfg(all(feature = "compio-net", target_os = "linux"))]
 pub use self::compio_read::{
     CompioConnectionIo, CompioDispatch, CompioReadBytes, CompioReadError, CompioReadGuard,
-    CompioReadResult, CompioResponse, CompioResponseCompletion, CompioSpliceBytes,
-    CompioSplicePayload,
+    CompioReadResult, CompioResponse, CompioSpliceBytes, CompioSplicePayload,
 };
 
 #[cfg(all(feature = "compio-net", target_os = "linux"))]

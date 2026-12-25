@@ -71,6 +71,9 @@ pub(crate) struct Driver {
     /// Keys leaked via `into_raw()` into io_uring user_data, freed on drop.
     in_flight: HashSet<usize>,
     _p: PhantomData<ErasedKey>,
+    io_uring_enter_count: usize,
+    #[cfg(test)]
+    linked_submit_result: Option<io::Result<usize>>,
 }
 
 impl Driver {
@@ -142,11 +145,18 @@ impl Driver {
             flags,
             in_flight: HashSet::new(),
             _p: PhantomData,
+            io_uring_enter_count: 0,
+            #[cfg(test)]
+            linked_submit_result: None,
         })
     }
 
     pub fn driver_type(&self) -> DriverType {
         DriverType::IoUring
+    }
+
+    pub fn io_uring_enter_count(&self) -> usize {
+        self.io_uring_enter_count
     }
 
     #[allow(dead_code)]
@@ -225,7 +235,8 @@ impl Driver {
 
     /// The combined submit+wait. Used for zero-timeout drains and when
     /// `NO_IOWAIT` is unavailable.
-    fn submit_and_wait(&self, want_sqe: usize, timeout: Option<Duration>) -> io::Result<usize> {
+    fn submit_and_wait(&mut self, want_sqe: usize, timeout: Option<Duration>) -> io::Result<usize> {
+        self.io_uring_enter_count = self.io_uring_enter_count.saturating_add(1);
         if let Some(duration) = timeout {
             let timespec = timespec(duration);
             let args = SubmitArgs::new().timespec(&timespec);
@@ -245,6 +256,7 @@ impl Driver {
         want_sqe: usize,
         timeout: Option<Duration>,
     ) -> io::Result<usize> {
+        self.io_uring_enter_count = self.io_uring_enter_count.saturating_add(1);
         // Publish the SQ tail and read how many staged SQEs to submit this call.
         let to_submit = self.inner.submission().len() as u32;
         let submitter = self.inner.submitter();
@@ -373,28 +385,7 @@ impl Driver {
 
     pub fn push_linked(&mut self, first: ErasedKey, second: ErasedKey) -> io::Result<()> {
         instrument!(compio_log::Level::TRACE, "push_linked", ?first, ?second);
-        if self.inner.params().is_setup_sqpoll() {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "linked submission is not supported with SQPOLL",
-            ));
-        }
-        while !self.inner.submission().is_empty() {
-            match self.inner.submitter().submit() {
-                Ok(submitted) if submitted > 0 => {
-                    self.inner.submission().sync();
-                }
-                Ok(_) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        "could not drain the submission queue for linked submission",
-                    ));
-                }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error),
-            }
-        }
-
+        validate_linked_submission_driver(self.inner.params().is_setup_sqpoll())?;
         let first_data = first.as_raw();
         let second_data = second.as_raw();
         let entries = [
@@ -402,13 +393,24 @@ impl Driver {
             self.linked_entry(&second)?.user_data(second_data as _),
         ];
         {
-            let mut squeue = self.inner.submission();
+            let squeue = self.inner.submission();
             if squeue.capacity() - squeue.len() < entries.len() {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "linked submission requires two submission queue entries",
-                ));
+                drop(squeue);
+                self.io_uring_enter_count = self.io_uring_enter_count.saturating_add(1);
+                self.inner.submitter().submit()?;
+                self.inner.submission().sync();
+                let squeue = self.inner.submission();
+                if squeue.capacity() - squeue.len() < entries.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "linked submission requires two submission queue entries",
+                    ));
+                }
             }
+        }
+        let expected_batch = self.inner.submission().len() + entries.len();
+        {
+            let mut squeue = self.inner.submission();
             // SAFETY: both operations retain their buffers and descriptors in
             // the keys leaked below until their terminal CQEs are consumed.
             unsafe {
@@ -423,14 +425,16 @@ impl Driver {
         self.in_flight.insert(second_data);
         first.into_raw();
         second.into_raw();
+        self.io_uring_enter_count = self.io_uring_enter_count.saturating_add(1);
         let submitted =
             self.inner.submitter().submit().map_err(|error| {
                 io::Error::other(format!("ambiguous linked submission: {error}"))
             })?;
-        if submitted != entries.len() {
+        #[cfg(test)]
+        let submitted = self.linked_submit_result.take().unwrap_or(Ok(submitted))?;
+        if submitted != expected_batch {
             return Err(io::Error::other(format!(
-                "ambiguous linked submission: accepted {submitted} of {} SQEs",
-                entries.len()
+                "ambiguous linked submission: accepted {submitted} of {expected_batch} pending SQEs"
             )));
         }
         Ok(())
@@ -634,8 +638,173 @@ fn create_result(result: i32) -> io::Result<usize> {
     }
 }
 
+fn validate_linked_submission_driver(sqpoll: bool) -> io::Result<()> {
+    if sqpoll {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "linked submission is not supported with SQPOLL",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 fn timespec(duration: std::time::Duration) -> Timespec {
     Timespec::new()
         .sec(duration.as_secs())
         .nsec(duration.subsec_nanos())
+}
+
+#[cfg(test)]
+mod linked_tests {
+    use super::*;
+    use crate::Key;
+    use io_uring::{opcode, squeue::Flags};
+
+    struct Nop;
+
+    unsafe impl IourOpCode for Nop {
+        type Control = ();
+
+        fn create_entry(&mut self, _: &mut Self::Control) -> OpEntry {
+            opcode::Nop::new().build().into()
+        }
+    }
+
+    struct InvalidFd;
+
+    unsafe impl IourOpCode for InvalidFd {
+        type Control = ();
+
+        fn create_entry(&mut self, _: &mut Self::Control) -> OpEntry {
+            opcode::Read::new(io_uring::types::Fd(-1), std::ptr::null_mut(), 1)
+                .build()
+                .into()
+        }
+    }
+
+    struct Blocking;
+
+    unsafe impl IourOpCode for Blocking {
+        type Control = ();
+
+        fn create_entry(&mut self, _: &mut Self::Control) -> OpEntry {
+            OpEntry::Blocking
+        }
+    }
+
+    fn driver() -> Driver {
+        let mut builder = ProactorBuilder::new();
+        builder.capacity(64);
+        Driver::new(&builder).unwrap()
+    }
+
+    fn linked_extra() -> IourExtra {
+        let mut extra = IourExtra::new();
+        extra.set_link();
+        extra
+    }
+
+    fn entry_for<T: IourOpCode + 'static>(op: T, extra: IourExtra) -> SEntry {
+        let driver = DriverType::IoUring;
+        let key = Key::new(op, extra, driver);
+        match key.borrow().create_entry::<false>() {
+            OpEntry::Submission(entry) => entry.into(),
+            #[cfg(feature = "io-uring-sqe128")]
+            OpEntry::Submission128(entry) => entry,
+            OpEntry::Blocking => panic!("test operation unexpectedly blocks"),
+        }
+    }
+
+    fn sqe_flags(entry: &SEntry) -> Flags {
+        // io_uring_sqe.flags is the second byte. Entry is repr(C) over that
+        // kernel structure and has no public flags getter in io-uring 0.7.
+        let flags = unsafe { *std::ptr::addr_of!(*entry).cast::<u8>().add(1) };
+        Flags::from_bits_retain(flags)
+    }
+
+    #[test]
+    fn linked_pair_sets_io_link_on_first_sqe_only() {
+        let first = entry_for(Nop, linked_extra());
+        let second = entry_for(Nop, IourExtra::new());
+        assert!(sqe_flags(&first).contains(Flags::IO_LINK));
+        assert!(!sqe_flags(&second).contains(Flags::IO_LINK));
+    }
+
+    #[test]
+    fn linked_pair_rejects_blocking_operation() {
+        let mut driver = driver();
+        let first = ErasedKey::new(Blocking, IourExtra::new().into(), DriverType::IoUring);
+        let second = ErasedKey::new(Nop, IourExtra::new().into(), DriverType::IoUring);
+        let error = driver.push_linked(first, second).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+    }
+
+    #[test]
+    fn linked_pair_rejects_sqpoll_policy() {
+        assert!(validate_linked_submission_driver(false).is_ok());
+        assert_eq!(
+            validate_linked_submission_driver(true).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+    }
+
+    fn assert_ambiguous(result: Option<io::Result<usize>>) {
+        let mut driver = driver();
+        driver.linked_submit_result = result;
+        let first = ErasedKey::new(Nop, linked_extra().into(), DriverType::IoUring);
+        let second = ErasedKey::new(Nop, IourExtra::new().into(), DriverType::IoUring);
+        let error = driver.push_linked(first, second).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert_eq!(driver.in_flight.len(), 2);
+    }
+
+    #[test]
+    fn linked_pair_rejects_incomplete_and_failed_submission_counts() {
+        assert_ambiguous(Some(Ok(0)));
+        assert_ambiguous(Some(Ok(1)));
+        assert_ambiguous(Some(Err(io::Error::other("injected submission failure"))));
+    }
+
+    #[test]
+    fn linked_pair_invalid_fd_produces_two_terminal_results() {
+        let mut driver = driver();
+        let first = Key::new(InvalidFd, linked_extra(), DriverType::IoUring);
+        let second = Key::new(Nop, IourExtra::new(), DriverType::IoUring);
+        driver
+            .push_linked(first.clone().erase(), second.clone().erase())
+            .unwrap();
+        for _ in 0..100 {
+            driver.poll(Some(Duration::from_millis(1))).ok();
+            driver.poll_entries();
+            if first.has_result() && second.has_result() {
+                break;
+            }
+        }
+        assert!(first.has_result());
+        assert!(second.has_result());
+        let first_result = first.take_result();
+        let second_result = second.take_result();
+        assert_eq!(
+            first_result.0.unwrap_err().raw_os_error(),
+            Some(libc::EBADF)
+        );
+        assert_eq!(
+            second_result.0.unwrap_err().raw_os_error(),
+            Some(libc::ECANCELED)
+        );
+    }
+
+    #[test]
+    fn linked_pair_appends_to_existing_sq_in_one_enter() {
+        let mut driver = driver();
+        driver
+            .push_raw(opcode::Nop::new().build().user_data(Driver::NOTIFY).into())
+            .unwrap();
+        let before = driver.io_uring_enter_count();
+        let first = ErasedKey::new(Nop, linked_extra().into(), DriverType::IoUring);
+        let second = ErasedKey::new(Nop, IourExtra::new().into(), DriverType::IoUring);
+        driver.push_linked(first, second).unwrap();
+        assert_eq!(driver.io_uring_enter_count() - before, 1);
+    }
 }

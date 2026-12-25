@@ -31,9 +31,7 @@ use curvine_proto::*;
 use curvine_rpc::handler::MessageHandler;
 use curvine_rpc::message::{Builder, Message, RequestStatus, ResponseStatus};
 #[cfg(all(feature = "compio-net", target_os = "linux"))]
-use curvine_rpc::server::{
-    CompioConnectionIo, CompioDispatch, CompioReadResult, CompioResponse, CompioResponseCompletion,
-};
+use curvine_rpc::server::{CompioConnectionIo, CompioDispatch, CompioReadResult, CompioResponse};
 use curvine_runtime::common::SerdeUtils;
 use curvine_runtime::runtime::Runtime;
 use curvine_runtime::sync::FastMutex;
@@ -56,35 +54,11 @@ pub enum ConnectionPeer {
 }
 
 #[cfg(all(feature = "compio-net", target_os = "linux"))]
-struct PendingCompioSpliceRead {
-    handler: Arc<FastMutex<Option<(i64, BlockHandler)>>>,
+pub(crate) struct PendingCompioSpliceRead {
     request: Message,
     plan: CompioReadPlan,
     len: usize,
     used_us: u64,
-}
-
-#[cfg(all(feature = "compio-net", target_os = "linux"))]
-impl CompioResponseCompletion for PendingCompioSpliceRead {
-    fn complete(self: Box<Self>, result: &IOResult<()>) -> IOResult<()> {
-        let mut handlers = self.handler.lock();
-        let reader = match handlers.as_mut() {
-            Some((_, BlockHandler::Reader(reader))) => reader,
-            _ => {
-                return Err(curvine_io::IOError::create(
-                    "pending Compio splice completion selected a non-reader handler",
-                ));
-            }
-        };
-        if let Err(error) = result {
-            reader.record_compio_read_error(&self.plan, error);
-            return Ok(());
-        }
-        reader
-            .commit_compio_splice_read(&self.request, &self.plan, self.len, self.used_us)
-            .map_err(|error| curvine_io::IOError::create(error.to_string()))?;
-        Ok(())
-    }
 }
 
 impl ConnectionPeer {
@@ -100,7 +74,9 @@ impl ConnectionPeer {
 
 pub struct WorkerHandler {
     pub store: BlockStore,
-    pub handler: Arc<FastMutex<Option<(i64, BlockHandler)>>>,
+    pub handler: FastMutex<Option<(i64, BlockHandler)>>,
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    pub(crate) pending_compio_read: FastMutex<Option<PendingCompioSpliceRead>>,
     pub task_manager: Arc<TaskManager>,
     pub rt: Arc<Runtime>,
     pub replication_handler: WorkerReplicationHandler,
@@ -255,18 +231,18 @@ impl MessageHandler for WorkerHandler {
                     let (payload, used_us) = read.into_parts();
                     if payload.is_linked() {
                         let pending = PendingCompioSpliceRead {
-                            handler: self.handler.clone(),
                             request: msg,
                             plan,
                             len: payload.len(),
                             used_us,
                         };
+                        let mut pending_slot = self.pending_compio_read.lock();
+                        if pending_slot.is_some() {
+                            return err_box!("Compio connection already has a pending splice read");
+                        }
+                        *pending_slot = Some(pending);
                         return Ok(CompioDispatch::Handled(
-                            CompioResponse::with_pending_splice_payload(
-                                splice_response,
-                                payload,
-                                pending,
-                            ),
+                            CompioResponse::with_splice_payload(splice_response, payload),
                         ));
                     }
                     let response = {
@@ -318,6 +294,35 @@ impl MessageHandler for WorkerHandler {
                 response, guard,
             )))
         }
+    }
+
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    fn compio_complete(&self, result: &IOResult<()>) -> IOResult<()> {
+        let pending = self.pending_compio_read.lock().take().ok_or_else(|| {
+            curvine_io::IOError::create("Compio splice completion called without a pending read")
+        })?;
+        let mut handlers = self.handler.lock();
+        let reader = match handlers.as_mut() {
+            Some((_, BlockHandler::Reader(reader))) => reader,
+            _ => {
+                return Err(curvine_io::IOError::create(
+                    "pending Compio splice completion selected a non-reader handler",
+                ));
+            }
+        };
+        if let Err(error) = result {
+            reader.record_compio_read_error(&pending.plan, error);
+            return Ok(());
+        }
+        reader
+            .commit_compio_splice_read(
+                &pending.request,
+                &pending.plan,
+                pending.len,
+                pending.used_us,
+            )
+            .map_err(|error| curvine_io::IOError::create(error.to_string()))?;
+        Ok(())
     }
 }
 

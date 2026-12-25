@@ -1814,6 +1814,17 @@ impl CompioSplicePayload {
         }
     }
 
+    pub(crate) fn record_splice_events(
+        &self,
+        phase: &'static str,
+        event: &'static str,
+        count: usize,
+    ) {
+        if let Some(metrics) = self.metrics.as_ref().filter(|_| self.sampled) {
+            metrics.record_splice_events(phase, event, count);
+        }
+    }
+
     pub(crate) fn splice_stage_timer(&self, stage: &'static str) -> Option<RpcMetricTimer> {
         self.metrics
             .as_ref()
@@ -1944,17 +1955,10 @@ pub(crate) enum CompioReadPayload {
     Splice(CompioSplicePayload),
 }
 
-/// Connection-local completion that commits a prepared business-handler
-/// transaction only after its external response has finished exactly.
-pub trait CompioResponseCompletion {
-    fn complete(self: Box<Self>, result: &IOResult<()>) -> IOResult<()>;
-}
-
-/// A normal Compio response plus optional external payload and completion owners.
+/// A normal Compio response plus an optional external payload owner.
 pub struct CompioResponse {
     message: Message,
     read_payload: Option<CompioReadPayload>,
-    completion: Option<Box<dyn CompioResponseCompletion>>,
 }
 
 impl CompioResponse {
@@ -1962,7 +1966,6 @@ impl CompioResponse {
         Self {
             message,
             read_payload: None,
-            completion: None,
         }
     }
 
@@ -1970,7 +1973,6 @@ impl CompioResponse {
         Self {
             message,
             read_payload: Some(CompioReadPayload::Buffered(byte_guard)),
-            completion: None,
         }
     }
 
@@ -1978,22 +1980,6 @@ impl CompioResponse {
         Self {
             message,
             read_payload: Some(CompioReadPayload::Splice(payload)),
-            completion: None,
-        }
-    }
-
-    pub fn with_pending_splice_payload<C>(
-        message: Message,
-        payload: CompioSplicePayload,
-        completion: C,
-    ) -> Self
-    where
-        C: CompioResponseCompletion + 'static,
-    {
-        Self {
-            message,
-            read_payload: Some(CompioReadPayload::Splice(payload)),
-            completion: Some(Box::new(completion)),
         }
     }
 
@@ -2004,30 +1990,25 @@ impl CompioResponse {
         }
     }
 
-    pub(crate) fn into_parts(
-        mut self,
-    ) -> (
-        Message,
-        Option<CompioReadPayload>,
-        Option<Box<dyn CompioResponseCompletion>>,
-    ) {
+    pub(crate) fn into_parts(mut self) -> (Message, Option<CompioReadPayload>) {
         (
             std::mem::replace(&mut self.message, Message::empty()),
             self.read_payload.take(),
-            self.completion.take(),
         )
     }
 
-    pub(crate) fn from_parts(
-        message: Message,
-        read_payload: Option<CompioReadPayload>,
-        completion: Option<Box<dyn CompioResponseCompletion>>,
-    ) -> Self {
+    pub(crate) fn from_parts(message: Message, read_payload: Option<CompioReadPayload>) -> Self {
         Self {
             message,
             read_payload,
-            completion,
         }
+    }
+
+    pub(crate) fn requires_compio_completion(&self) -> bool {
+        matches!(
+            self.read_payload,
+            Some(CompioReadPayload::Splice(ref payload)) if payload.is_linked()
+        )
     }
 
     pub(crate) fn not_empty(&self) -> bool {
