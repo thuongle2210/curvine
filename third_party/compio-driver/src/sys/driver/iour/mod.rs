@@ -533,18 +533,31 @@ impl Driver {
         Ok(enter_count)
     }
 
-    fn publish_linked_pair(&mut self, first: ErasedKey, second: ErasedKey) -> io::Result<()> {
+    fn publish_linked_pair(
+        &mut self,
+        first: ErasedKey,
+        second: ErasedKey,
+    ) -> Result<(), (io::Error, ErasedKey, ErasedKey)> {
         let first_data = first.as_raw();
         let second_data = second.as_raw();
-        let entries = [
-            self.linked_entry(&first)?.user_data(first_data as _),
-            self.linked_entry(&second)?.user_data(second_data as _),
-        ];
+        let first_entry = match self.linked_entry(&first) {
+            Ok(entry) => entry.user_data(first_data as _),
+            Err(error) => return Err((error, first, second)),
+        };
+        let second_entry = match self.linked_entry(&second) {
+            Ok(entry) => entry.user_data(second_data as _),
+            Err(error) => return Err((error, first, second)),
+        };
+        let entries = [first_entry, second_entry];
         let mut squeue = self.inner.submission();
         if squeue.capacity() - squeue.len() < entries.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "linked submission requires two submission queue entries",
+            return Err((
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "linked submission requires two submission queue entries",
+                ),
+                first,
+                second,
             ));
         }
         // SAFETY: the pair has two consecutive free SQ slots. Both keys remain
@@ -576,7 +589,7 @@ impl Driver {
             let Some((first, second)) = self.pending_linked.pop_front() else {
                 break;
             };
-            if let Err(error) = self.publish_linked_pair(first.clone(), second.clone()) {
+            if let Err((error, first, second)) = self.publish_linked_pair(first, second) {
                 self.pending_linked.push_front((first, second));
                 return Err(error);
             }
