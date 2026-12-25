@@ -60,6 +60,12 @@ bitflags::bitflags! {
     }
 }
 
+struct PendingLinked {
+    entries: [SEntry; 2],
+    first: ErasedKey,
+    second: ErasedKey,
+}
+
 /// Low-level driver of io-uring.
 pub(crate) struct Driver {
     // Wrapped in `ManuallyDrop` so that `Drop` can close the ring *before*
@@ -80,7 +86,7 @@ pub(crate) struct Driver {
     #[cfg(test)]
     linked_submit_result: Option<io::Result<usize>>,
     deferred_linked_pairs: usize,
-    pending_linked: VecDeque<(ErasedKey, ErasedKey)>,
+    pending_linked: VecDeque<PendingLinked>,
 }
 
 impl Driver {
@@ -370,18 +376,16 @@ impl Driver {
         // TODO: Add a direct pending-key index only if cancellation stress shows
         // this linear lookup is measurable. Pre-submission cancellation is an
         // abnormal path, so keep the normal driver state and hot path minimal.
-        if let Some(index) = self
-            .pending_linked
-            .iter()
-            .position(|(first, second)| first.as_raw() == user_data || second.as_raw() == user_data)
-        {
-            let (first, second) = self
+        if let Some(index) = self.pending_linked.iter().position(|pending| {
+            pending.first.as_raw() == user_data || pending.second.as_raw() == user_data
+        }) {
+            let pending = self
                 .pending_linked
                 .remove(index)
                 .expect("pending linked pair disappeared");
             let cancelled = || Err(io::Error::from_raw_os_error(libc::ECANCELED));
-            first.set_result(cancelled());
-            second.set_result(cancelled());
+            pending.first.set_result(cancelled());
+            pending.second.set_result(cancelled());
             return;
         }
         unsafe {
@@ -459,7 +463,11 @@ impl Driver {
             if squeue.capacity() - squeue.len() < entries.len() {
                 if defer {
                     drop(squeue);
-                    self.pending_linked.push_back((first, second));
+                    self.pending_linked.push_back(PendingLinked {
+                        entries,
+                        first,
+                        second,
+                    });
                     return Ok(enter_count + 1);
                 }
                 let pending_before = squeue.len();
@@ -538,20 +546,15 @@ impl Driver {
 
     fn publish_linked_pair(
         &mut self,
-        first: ErasedKey,
-        second: ErasedKey,
-    ) -> Result<(), (io::Error, ErasedKey, ErasedKey)> {
+        pending: PendingLinked,
+    ) -> Result<(), (io::Error, PendingLinked)> {
+        let PendingLinked {
+            entries,
+            first,
+            second,
+        } = pending;
         let first_data = first.as_raw();
         let second_data = second.as_raw();
-        let first_entry = match self.linked_entry(&first) {
-            Ok(entry) => entry.user_data(first_data as _),
-            Err(error) => return Err((error, first, second)),
-        };
-        let second_entry = match self.linked_entry(&second) {
-            Ok(entry) => entry.user_data(second_data as _),
-            Err(error) => return Err((error, first, second)),
-        };
-        let entries = [first_entry, second_entry];
         let mut squeue = self.inner.submission();
         if squeue.capacity() - squeue.len() < entries.len() {
             return Err((
@@ -559,8 +562,11 @@ impl Driver {
                     io::ErrorKind::WouldBlock,
                     "linked submission requires two submission queue entries",
                 ),
-                first,
-                second,
+                PendingLinked {
+                    entries,
+                    first,
+                    second,
+                },
             ));
         }
         // SAFETY: the pair has two consecutive free SQ slots. Both keys remain
@@ -592,11 +598,11 @@ impl Driver {
             if available < 2 {
                 break;
             }
-            let Some((first, second)) = self.pending_linked.pop_front() else {
+            let Some(pending) = self.pending_linked.pop_front() else {
                 break;
             };
-            if let Err((error, first, second)) = self.publish_linked_pair(first, second) {
-                self.pending_linked.push_front((first, second));
+            if let Err((error, pending)) = self.publish_linked_pair(pending) {
+                self.pending_linked.push_front(pending);
                 return Err(error);
             }
         }
