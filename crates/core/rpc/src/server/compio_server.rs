@@ -898,22 +898,28 @@ async fn dispatch_compio<M: MessageHandler>(
     };
 
     let external_payload_len = response.payload_len();
+    let pending_completion = response.requires_compio_completion();
     let (message, read_payload) = response.into_parts();
     let response_limit = max_frame_size.min(MAX_FRAME_SIZE as usize);
     let declared_size =
         (crate::message::PROTOCOL_USIZE + message.header_len() + external_payload_len)
             .saturating_sub(std::mem::size_of::<i32>());
-    let message = if declared_size > response_limit {
+    if declared_size > response_limit {
         let error = CommonErrorExt::from(format!(
             "request({}) response frame is {} bytes, over the {} byte limit",
             message.req_id(),
             declared_size,
             response_limit
         ));
-        message.error_ext(&error)
-    } else {
-        message
-    };
+        if pending_completion {
+            let abort = Err(IOError::with_msg(
+                std::io::Error::other(error.to_string()),
+                "Compio response rejected before splice submission",
+            ));
+            handler.compio_complete(&abort)?;
+        }
+        return Ok(CompioResponse::from_message(message.error_ext(&error)));
+    }
     Ok(CompioResponse::from_parts(message, read_payload))
 }
 
@@ -993,18 +999,25 @@ fn call_sync<M: MessageHandler>(handler: Arc<M>, request: Message) -> Message {
 
 #[cfg(test)]
 mod tests {
-    use super::CompioServer;
+    use super::{dispatch_compio, CompioServer};
     use crate::handler::{HandlerService, MessageHandler};
     use crate::message::{Builder, Message};
-    use crate::server::ServerConf;
+    use crate::server::compio_read::{
+        CompioShardReadAdmission, CompioShardReadCancellation, CompioSplicePool,
+    };
+    use crate::server::{
+        CompioConnectionIo, CompioDispatch, CompioReadResult, CompioResponse, ServerConf,
+    };
     use crate::NetworkBackend;
     use bytes::BytesMut;
     use curvine_core_error::CommonErrorExt;
-    use curvine_io::DataSlice;
+    use curvine_io::{DataSlice, IOResult};
     use curvine_net::net::NetUtils;
     use curvine_runtime::runtime::{RpcRuntime, Runtime};
+    use std::future::Future;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{mpsc, Arc};
     use std::thread;
     use std::time::{Duration, Instant};
@@ -1025,6 +1038,58 @@ mod tests {
                 None,
                 DataSlice::Buffer(BytesMut::from(message.data.as_slice())),
             ))
+        }
+    }
+
+    struct OversizedLinkedResponse {
+        path: String,
+        pending: Arc<AtomicBool>,
+    }
+
+    impl MessageHandler for OversizedLinkedResponse {
+        type Error = CommonErrorExt;
+
+        fn handle(&self, message: &Message) -> Result<Message, Self::Error> {
+            Ok(message.success())
+        }
+
+        #[allow(clippy::manual_async_fn)]
+        fn compio_handle(
+            &self,
+            message: Message,
+            io: &CompioConnectionIo,
+        ) -> impl Future<Output = Result<CompioDispatch, Self::Error>> {
+            let path = self.path.clone();
+            let pending = self.pending.clone();
+            async move {
+                let response = message.success();
+                let read = io
+                    .read_local_file_selected(
+                        Some(std::fs::File::open(path).unwrap()),
+                        0,
+                        16 * 1024,
+                        false,
+                        &response,
+                    )
+                    .await
+                    .unwrap();
+                let CompioReadResult::Splice(read) = read else {
+                    panic!("test did not select linked splice")
+                };
+                let (payload, _) = read.into_parts();
+                assert!(pending
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok());
+                Ok(CompioDispatch::Handled(
+                    CompioResponse::with_splice_payload(response, payload),
+                ))
+            }
+        }
+
+        fn compio_complete(&self, result: &IOResult<()>) -> IOResult<()> {
+            assert!(result.is_err());
+            assert!(self.pending.swap(false, Ordering::AcqRel));
+            Ok(())
         }
     }
 
@@ -1054,6 +1119,52 @@ mod tests {
         conf.compio_max_frame_size = 1024 * 1024;
         conf.close_idle = false;
         conf
+    }
+
+    #[test]
+    fn oversized_linked_response_aborts_pending_transaction_before_send() {
+        let path = curvine_runtime::common::Utils::test_file();
+        if let Some(parent) = std::path::Path::new(&path).parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&path, vec![0x7bu8; 16 * 1024]).unwrap();
+        let pending = Arc::new(AtomicBool::new(false));
+        let handler = Arc::new(OversizedLinkedResponse {
+            path: path.clone(),
+            pending: pending.clone(),
+        });
+        let rt = Arc::new(Runtime::new("compio-oversized-linked", 1, 1));
+        compio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(async move {
+                let admission = CompioShardReadAdmission::new(1, 16 * 1024, None);
+                let pool = CompioSplicePool::new(1);
+                let io = CompioConnectionIo::with_linked_splice_pool_and_frame_size(
+                    Some(admission.clone()),
+                    CompioShardReadCancellation::new(),
+                    Some(pool.clone()),
+                    1024 * 1024,
+                    true,
+                );
+                let response = dispatch_compio(
+                    &rt,
+                    &handler,
+                    &io,
+                    Builder::new_rpc(7).req_id(93).build(),
+                    1024,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+                assert!(!response.requires_compio_completion());
+                assert!(response.not_empty());
+                assert!(!pending.load(Ordering::Acquire));
+                assert_eq!(pool.available_pipe_count(), 0);
+                assert_eq!(admission.available_operations(), 1);
+                assert_eq!(admission.available_bytes(), 16 * 1024);
+            });
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
