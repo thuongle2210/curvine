@@ -1,6 +1,10 @@
 use std::{
-    collections::HashSet, marker::PhantomData, mem::ManuallyDrop, panic::AssertUnwindSafe,
-    sync::Arc, time::Duration,
+    collections::{HashSet, VecDeque},
+    marker::PhantomData,
+    mem::ManuallyDrop,
+    panic::AssertUnwindSafe,
+    sync::Arc,
+    time::Duration,
 };
 
 use crate::sys::{extra::IourExtra, prelude::*};
@@ -76,6 +80,7 @@ pub(crate) struct Driver {
     #[cfg(test)]
     linked_submit_result: Option<io::Result<usize>>,
     deferred_linked_sqe: bool,
+    pending_linked: VecDeque<(ErasedKey, ErasedKey)>,
 }
 
 impl Driver {
@@ -152,6 +157,7 @@ impl Driver {
             #[cfg(test)]
             linked_submit_result: None,
             deferred_linked_sqe: false,
+            pending_linked: VecDeque::new(),
         })
     }
 
@@ -194,6 +200,7 @@ impl Driver {
     // Auto means that it choose to wait or not automatically.
     fn submit_auto(&mut self, timeout: Option<Duration>, need_wait: bool) -> io::Result<()> {
         instrument!(compio_log::Level::TRACE, "submit_auto", ?timeout);
+        self.pump_pending_linked()?;
 
         // when taskrun is true, there are completed cqes wait to handle, no need to
         // block the submit
@@ -230,6 +237,8 @@ impl Driver {
                         std::process::abort();
                     }
                 }
+                self.inner.submission().sync();
+                self.pump_pending_linked()?;
                 if want_sqe > 0 && self.inner.completion().is_empty() {
                     Err(io::ErrorKind::TimedOut.into())
                 } else {
@@ -351,6 +360,21 @@ impl Driver {
     pub fn cancel(&mut self, key: ErasedKey) {
         instrument!(compio_log::Level::TRACE, "cancel", ?key);
         trace!("cancel RawOp");
+        let user_data = key.as_raw();
+        if let Some(index) = self
+            .pending_linked
+            .iter()
+            .position(|(first, second)| first.as_raw() == user_data || second.as_raw() == user_data)
+        {
+            let (first, second) = self
+                .pending_linked
+                .remove(index)
+                .expect("pending linked pair disappeared");
+            let cancelled = || Err(io::Error::from_raw_os_error(libc::ECANCELED));
+            first.set_result(cancelled());
+            second.set_result(cancelled());
+            return;
+        }
         unsafe {
             #[allow(clippy::useless_conversion)]
             if self
@@ -424,6 +448,11 @@ impl Driver {
         {
             let squeue = self.inner.submission();
             if squeue.capacity() - squeue.len() < entries.len() {
+                if defer {
+                    drop(squeue);
+                    self.pending_linked.push_back((first, second));
+                    return Ok(enter_count + 1);
+                }
                 let pending_before = squeue.len();
                 drop(squeue);
                 enter_count += 1;
@@ -496,6 +525,57 @@ impl Driver {
             )));
         }
         Ok(enter_count)
+    }
+
+    fn publish_linked_pair(&mut self, first: ErasedKey, second: ErasedKey) -> io::Result<()> {
+        let first_data = first.as_raw();
+        let second_data = second.as_raw();
+        let entries = [
+            self.linked_entry(&first)?.user_data(first_data as _),
+            self.linked_entry(&second)?.user_data(second_data as _),
+        ];
+        let mut squeue = self.inner.submission();
+        if squeue.capacity() - squeue.len() < entries.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "linked submission requires two submission queue entries",
+            ));
+        }
+        // SAFETY: the pair has two consecutive free SQ slots. Both keys remain
+        // owned by the runtime future and are leaked for CQE user_data below.
+        unsafe {
+            squeue
+                .push_multiple(&entries)
+                .expect("linked submission capacity was checked")
+        };
+        squeue.sync();
+        drop(squeue);
+        self.in_flight.insert(first_data);
+        self.in_flight.insert(second_data);
+        first.into_raw();
+        second.into_raw();
+        self.deferred_linked_sqe = true;
+        Ok(())
+    }
+
+    fn pump_pending_linked(&mut self) -> io::Result<()> {
+        loop {
+            let available = {
+                let squeue = self.inner.submission();
+                squeue.capacity() - squeue.len()
+            };
+            if available < 2 {
+                break;
+            }
+            let Some((first, second)) = self.pending_linked.pop_front() else {
+                break;
+            };
+            if let Err(error) = self.publish_linked_pair(first.clone(), second.clone()) {
+                self.pending_linked.push_front((first, second));
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     pub fn push_linked(&mut self, first: ErasedKey, second: ErasedKey) -> io::Result<usize> {
@@ -898,6 +978,57 @@ mod linked_tests {
         assert!(!driver.deferred_linked_sqe);
         assert!(first.has_result());
         assert!(second.has_result());
+    }
+
+    #[test]
+    fn deferred_linked_pair_waits_when_sq_has_only_one_free_slot() {
+        let mut builder = ProactorBuilder::new();
+        builder.capacity(2);
+        let mut driver = Driver::new(&builder).unwrap();
+        driver
+            .push_raw(opcode::Nop::new().build().user_data(Driver::NOTIFY).into())
+            .unwrap();
+        let first = Key::new(Nop, linked_extra(), DriverType::IoUring);
+        let second = Key::new(Nop, IourExtra::new(), DriverType::IoUring);
+
+        driver
+            .push_linked_deferred(first.clone().erase(), second.clone().erase())
+            .unwrap();
+        assert_eq!(driver.inner.submission().len(), 1);
+        assert_eq!(driver.pending_linked.len(), 1);
+
+        driver.poll(Some(Duration::from_millis(1))).ok();
+        for _ in 0..100 {
+            driver.poll(Some(Duration::from_millis(1))).ok();
+            if first.has_result() && second.has_result() {
+                break;
+            }
+        }
+        assert!(driver.pending_linked.is_empty());
+        assert!(first.has_result());
+        assert!(second.has_result());
+    }
+
+    #[test]
+    fn deferred_linked_pair_cancels_before_sq_publication() {
+        let mut builder = ProactorBuilder::new();
+        builder.capacity(2);
+        let mut driver = Driver::new(&builder).unwrap();
+        driver
+            .push_raw(opcode::Nop::new().build().user_data(Driver::NOTIFY).into())
+            .unwrap();
+        let first = Key::new(Nop, linked_extra(), DriverType::IoUring);
+        let second = Key::new(Nop, IourExtra::new(), DriverType::IoUring);
+        driver
+            .push_linked_deferred(first.clone().erase(), second.clone().erase())
+            .unwrap();
+
+        driver.cancel(first.clone().erase());
+        assert!(driver.pending_linked.is_empty());
+        assert!(first.has_result());
+        assert!(second.has_result());
+        assert!(first.take_result().0.is_err());
+        assert!(second.take_result().0.is_err());
     }
 
     #[test]
