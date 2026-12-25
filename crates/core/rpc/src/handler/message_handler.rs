@@ -65,6 +65,12 @@ pub trait MessageHandler: Send + Sync + 'static {
         Ok(())
     }
 
+    /// Abort a transaction only if one was abandoned before response send.
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    fn compio_abort_pending(&self, _error: &curvine_io::IOError) -> curvine_io::IOResult<()> {
+        Ok(())
+    }
+
     fn get_rt(&self, _msg: &Message) -> Option<&Runtime> {
         None
     }

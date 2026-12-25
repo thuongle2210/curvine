@@ -61,6 +61,13 @@ pub(crate) struct PendingCompioSpliceRead {
     used_us: u64,
 }
 
+#[cfg(all(feature = "compio-net", target_os = "linux"))]
+fn take_pending_compio_read<T>(slot: &FastMutex<Option<T>>) -> IOResult<T> {
+    slot.lock().take().ok_or_else(|| {
+        curvine_io::IOError::create("Compio splice completion called without a pending read")
+    })
+}
+
 impl ConnectionPeer {
     /// Whether the peer declared the given capability. Allocation-free, so it
     /// is safe on a hot path; `Unknown`/`Legacy` peers declare nothing.
@@ -297,10 +304,23 @@ impl MessageHandler for WorkerHandler {
     }
 
     #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    fn compio_abort_pending(&self, error: &curvine_io::IOError) -> IOResult<()> {
+        let Some(pending) = self.pending_compio_read.lock().take() else {
+            return Ok(());
+        };
+        let mut handlers = self.handler.lock();
+        if let Some((_, BlockHandler::Reader(reader))) = handlers.as_mut() {
+            reader.record_compio_read_error(&pending.plan, error);
+            return Ok(());
+        }
+        Err(curvine_io::IOError::create(
+            "abandoned Compio splice transaction selected a non-reader handler",
+        ))
+    }
+
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
     fn compio_complete(&self, result: &IOResult<()>) -> IOResult<()> {
-        let pending = self.pending_compio_read.lock().take().ok_or_else(|| {
-            curvine_io::IOError::create("Compio splice completion called without a pending read")
-        })?;
+        let pending = take_pending_compio_read(&self.pending_compio_read)?;
         let mut handlers = self.handler.lock();
         let reader = match handlers.as_mut() {
             Some((_, BlockHandler::Reader(reader))) => reader,
@@ -714,6 +734,8 @@ fn transfer_task_state_code(state: curvine_model::WorkerTaskState) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    use super::take_pending_compio_read;
     use super::{submit_task_kind, BlockWriteRequest, ConnectionPeer, WorkerHandler};
     use curvine_fs_api::RpcCode;
     use curvine_model::TransferKind;
@@ -723,6 +745,17 @@ mod tests {
         QueryTransferTaskRequest, StorageTypeProto,
     };
     use curvine_rpc::message::{Builder, RequestStatus};
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    use curvine_runtime::sync::FastMutex;
+
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    #[test]
+    fn duplicate_compio_completion_rejects_missing_pending_transaction() {
+        let slot = FastMutex::new(Some(42));
+        assert_eq!(take_pending_compio_read(&slot).unwrap(), 42);
+        let error = take_pending_compio_read(&slot).unwrap_err();
+        assert!(error.to_string().contains("without a pending read"));
+    }
 
     #[test]
     fn unsupported_submit_task_kinds_are_rejected_for_redispatch() {

@@ -893,6 +893,8 @@ async fn dispatch_compio<M: MessageHandler>(
             if let Some(metrics) = &shard_metrics {
                 metrics.record_dispatch(CompioDispatchRoute::Abort);
             }
+            let io_error = IOError::create(error.to_string());
+            handler.compio_abort_pending(&io_error)?;
             CompioResponse::from_message(Builder::protocol(protocol).build().error_ext(&error))
         }
     };
@@ -1041,6 +1043,38 @@ mod tests {
         }
     }
 
+    struct AbandonedCompioTransaction {
+        pending: Arc<AtomicBool>,
+    }
+
+    impl MessageHandler for AbandonedCompioTransaction {
+        type Error = CommonErrorExt;
+
+        fn handle(&self, message: &Message) -> Result<Message, Self::Error> {
+            Ok(message.success())
+        }
+
+        #[allow(clippy::manual_async_fn)]
+        fn compio_handle(
+            &self,
+            _message: Message,
+            _io: &CompioConnectionIo,
+        ) -> impl Future<Output = Result<CompioDispatch, Self::Error>> {
+            let pending = self.pending.clone();
+            async move {
+                assert!(pending.swap(true, Ordering::AcqRel) == false);
+                Err(CommonErrorExt::from(
+                    "abandoned after pending transaction creation".to_string(),
+                ))
+            }
+        }
+
+        fn compio_abort_pending(&self, _error: &curvine_io::IOError) -> IOResult<()> {
+            assert!(self.pending.swap(false, Ordering::AcqRel));
+            Ok(())
+        }
+    }
+
     struct OversizedLinkedResponse {
         path: String,
         pending: Arc<AtomicBool>,
@@ -1119,6 +1153,40 @@ mod tests {
         conf.compio_max_frame_size = 1024 * 1024;
         conf.close_idle = false;
         conf
+    }
+
+    #[test]
+    fn abandoned_pending_transaction_is_aborted_on_handler_error() {
+        let pending = Arc::new(AtomicBool::new(false));
+        let handler = Arc::new(AbandonedCompioTransaction {
+            pending: pending.clone(),
+        });
+        let rt = Arc::new(Runtime::new("compio-abandoned-pending", 1, 1));
+        compio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(async move {
+                let io = CompioConnectionIo::with_linked_splice_pool_and_frame_size(
+                    None,
+                    CompioShardReadCancellation::new(),
+                    None,
+                    1024 * 1024,
+                    true,
+                );
+                let response = dispatch_compio(
+                    &rt,
+                    &handler,
+                    &io,
+                    Builder::new_rpc(7).req_id(94).build(),
+                    1024 * 1024,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+                assert!(response.not_empty());
+                assert!(!response.requires_compio_completion());
+                assert!(!pending.load(Ordering::Acquire));
+            });
     }
 
     #[test]
