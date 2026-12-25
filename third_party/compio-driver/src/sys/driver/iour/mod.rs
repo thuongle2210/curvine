@@ -367,6 +367,9 @@ impl Driver {
         instrument!(compio_log::Level::TRACE, "cancel", ?key);
         trace!("cancel RawOp");
         let user_data = key.as_raw();
+        // TODO: Add a direct pending-key index only if cancellation stress shows
+        // this linear lookup is measurable. Pre-submission cancellation is an
+        // abnormal path, so keep the normal driver state and hot path minimal.
         if let Some(index) = self
             .pending_linked
             .iter()
