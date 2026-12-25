@@ -505,139 +505,143 @@ impl CompioRpcFrame {
             .map(|metrics| metrics.network_timer(RpcWriteMode::Splice));
         #[cfg(feature = "compio-profile")]
         let network_started = Instant::now();
-        let result = async {
-            loop {
-                let remaining = payload.remaining();
-                if remaining == 0 {
-                    break;
-                }
-                let token = payload.cancellation_token();
-                if token.is_cancelled() {
-                    shutdown_splice_socket(writer);
-                    payload.record_splice_event("socket_splice", "cancel");
-                    return Err(IOError::create(
-                        "Compio pipe-to-socket splice was cancelled",
-                    ));
-                }
-
-                payload.record_splice_event("socket_splice", "operation");
-                let operation = Splice::new(
-                    payload.read_fd(),
-                    -1,
-                    writer.to_shared_fd(),
-                    -1,
-                    remaining,
-                    SpliceFlags::NONBLOCK,
-                );
-                let submitted = compio::runtime::submit(operation).with_cancel(token.clone());
-                let cancelled = token.clone().wait();
-                futures::pin_mut!(submitted, cancelled);
-                let result = match select(submitted.as_mut(), cancelled.as_mut()).await {
-                    Either::Left((BufResult(result, _), _)) => result,
-                    Either::Right(((), submitted)) => {
+        let result = if let Some((file, offset)) = payload.take_linked_file() {
+            write_linked_splice(writer, payload, file, offset).await
+        } else {
+            async {
+                loop {
+                    let remaining = payload.remaining();
+                    if remaining == 0 {
+                        break;
+                    }
+                    let token = payload.cancellation_token();
+                    if token.is_cancelled() {
                         shutdown_splice_socket(writer);
                         payload.record_splice_event("socket_splice", "cancel");
-                        let _ = submitted.await;
                         return Err(IOError::create(
                             "Compio pipe-to-socket splice was cancelled",
                         ));
                     }
-                };
-                if token.is_cancelled() {
-                    shutdown_splice_socket(writer);
-                    payload.record_splice_event("socket_splice", "cancel");
-                    return Err(IOError::create(
-                        "Compio pipe-to-socket splice was cancelled",
-                    ));
-                }
-                match result {
-                    Ok(0) => {
-                        payload.record_splice_event("socket_splice", "zero");
+
+                    payload.record_splice_event("socket_splice", "operation");
+                    let operation = Splice::new(
+                        payload.read_fd(),
+                        -1,
+                        writer.to_shared_fd(),
+                        -1,
+                        remaining,
+                        SpliceFlags::NONBLOCK,
+                    );
+                    let submitted = compio::runtime::submit(operation).with_cancel(token.clone());
+                    let cancelled = token.clone().wait();
+                    futures::pin_mut!(submitted, cancelled);
+                    let result = match select(submitted.as_mut(), cancelled.as_mut()).await {
+                        Either::Left((BufResult(result, _), _)) => result,
+                        Either::Right(((), submitted)) => {
+                            shutdown_splice_socket(writer);
+                            payload.record_splice_event("socket_splice", "cancel");
+                            let _ = submitted.await;
+                            return Err(IOError::create(
+                                "Compio pipe-to-socket splice was cancelled",
+                            ));
+                        }
+                    };
+                    if token.is_cancelled() {
+                        shutdown_splice_socket(writer);
+                        payload.record_splice_event("socket_splice", "cancel");
                         return Err(IOError::create(
-                            "Compio pipe-to-socket splice transferred zero bytes",
+                            "Compio pipe-to-socket splice was cancelled",
                         ));
                     }
-                    Ok(amount) => {
-                        payload.record_splice_event("socket_splice", "complete");
-                        if amount < remaining {
-                            payload.record_splice_event("socket_splice", "partial");
+                    match result {
+                        Ok(0) => {
+                            payload.record_splice_event("socket_splice", "zero");
+                            return Err(IOError::create(
+                                "Compio pipe-to-socket splice transferred zero bytes",
+                            ));
                         }
-                        payload
-                            .advance(amount)
-                            .map_err(|error| IOError::with_msg(error, "Compio splice frame"))?;
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        payload.record_splice_event("socket_splice", "eagain");
-                        payload.record_splice_event("socket_ready", "wait");
-                        if poll_fd.is_none() {
-                            let poll_timer = payload.splice_stage_timer("socket_ready");
-                            poll_fd = Some(writer.to_poll_fd().map_err(|error| {
-                                payload.record_splice_event("socket_ready", "error");
-                                IOError::with_msg(error, "create Compio socket poll handle")
-                            })?);
-                            drop(poll_timer);
+                        Ok(amount) => {
+                            payload.record_splice_event("socket_splice", "complete");
+                            if amount < remaining {
+                                payload.record_splice_event("socket_splice", "partial");
+                            }
+                            payload
+                                .advance(amount)
+                                .map_err(|error| IOError::with_msg(error, "Compio splice frame"))?;
                         }
-                        let ready_timer = payload.splice_stage_timer("socket_ready");
-                        let ready = std::future::poll_fn(|cx| {
-                            poll_fd
-                                .as_ref()
-                                .expect("Compio socket poll handle must exist")
-                                .poll_write_ready(cx)
-                        })
-                        .with_cancel(token.clone());
-                        let cancelled = token.clone().wait();
-                        futures::pin_mut!(ready, cancelled);
-                        match select(ready.as_mut(), cancelled.as_mut()).await {
-                            Either::Left((Ok(()), _)) if !token.is_cancelled() => {
-                                drop(ready_timer);
-                                payload.record_splice_event("socket_ready", "ready");
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            payload.record_splice_event("socket_splice", "eagain");
+                            payload.record_splice_event("socket_ready", "wait");
+                            if poll_fd.is_none() {
+                                let poll_timer = payload.splice_stage_timer("socket_ready");
+                                poll_fd = Some(writer.to_poll_fd().map_err(|error| {
+                                    payload.record_splice_event("socket_ready", "error");
+                                    IOError::with_msg(error, "create Compio socket poll handle")
+                                })?);
+                                drop(poll_timer);
                             }
-                            Either::Left((result, _)) => {
-                                drop(ready_timer);
-                                shutdown_splice_socket(writer);
-                                payload.record_splice_event(
-                                    "socket_ready",
-                                    if token.is_cancelled() {
-                                        "cancel"
-                                    } else {
-                                        "error"
-                                    },
-                                );
-                                return Err(match result {
-                                    Ok(()) => {
-                                        IOError::create("Compio socket readiness was cancelled")
-                                    }
-                                    Err(error) => IOError::with_msg(
-                                        error,
-                                        "Compio wait for socket write readiness",
-                                    ),
-                                });
-                            }
-                            Either::Right(((), ready)) => {
-                                drop(ready_timer);
-                                shutdown_splice_socket(writer);
-                                payload.record_splice_event("socket_ready", "cancel");
-                                let _ = ready.await;
-                                return Err(IOError::create(
-                                    "Compio socket readiness was cancelled",
-                                ));
+                            let ready_timer = payload.splice_stage_timer("socket_ready");
+                            let ready = std::future::poll_fn(|cx| {
+                                poll_fd
+                                    .as_ref()
+                                    .expect("Compio socket poll handle must exist")
+                                    .poll_write_ready(cx)
+                            })
+                            .with_cancel(token.clone());
+                            let cancelled = token.clone().wait();
+                            futures::pin_mut!(ready, cancelled);
+                            match select(ready.as_mut(), cancelled.as_mut()).await {
+                                Either::Left((Ok(()), _)) if !token.is_cancelled() => {
+                                    drop(ready_timer);
+                                    payload.record_splice_event("socket_ready", "ready");
+                                }
+                                Either::Left((result, _)) => {
+                                    drop(ready_timer);
+                                    shutdown_splice_socket(writer);
+                                    payload.record_splice_event(
+                                        "socket_ready",
+                                        if token.is_cancelled() {
+                                            "cancel"
+                                        } else {
+                                            "error"
+                                        },
+                                    );
+                                    return Err(match result {
+                                        Ok(()) => {
+                                            IOError::create("Compio socket readiness was cancelled")
+                                        }
+                                        Err(error) => IOError::with_msg(
+                                            error,
+                                            "Compio wait for socket write readiness",
+                                        ),
+                                    });
+                                }
+                                Either::Right(((), ready)) => {
+                                    drop(ready_timer);
+                                    shutdown_splice_socket(writer);
+                                    payload.record_splice_event("socket_ready", "cancel");
+                                    let _ = ready.await;
+                                    return Err(IOError::create(
+                                        "Compio socket readiness was cancelled",
+                                    ));
+                                }
                             }
                         }
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
-                        payload.record_splice_event("socket_splice", "interrupted");
-                    }
-                    Err(error) => {
-                        payload.record_splice_event("socket_splice", "error");
-                        return Err(IOError::with_msg(error, "Compio pipe-to-socket splice"));
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                            payload.record_splice_event("socket_splice", "interrupted");
+                        }
+                        Err(error) => {
+                            payload.record_splice_event("socket_splice", "error");
+                            return Err(IOError::with_msg(error, "Compio pipe-to-socket splice"));
+                        }
                     }
                 }
+                payload
+                    .finish()
+                    .map_err(|error| IOError::with_msg(error, "Compio splice frame"))
             }
-            payload
-                .finish()
-                .map_err(|error| IOError::with_msg(error, "Compio splice frame"))
-        }
-        .await;
+            .await
+        };
         drop(socket_stage);
         #[cfg(feature = "compio-profile")]
         self.profile
@@ -773,6 +777,115 @@ impl CompioRpcFrame {
         message.encode_protocol(&mut protocol.as_mut_slice());
         Ok(CompioWriteBuffer { protocol, message })
     }
+}
+
+async fn write_linked_splice(
+    writer: &TcpStream,
+    payload: &mut CompioSplicePayload,
+    file: compio::driver::SharedFd<std::fs::File>,
+    offset: u64,
+) -> IOResult<()> {
+    let token = payload.cancellation_token();
+    let offset = i64::try_from(offset)
+        .map_err(|_| IOError::create("Compio linked splice offset overflow"))?;
+    let file_operation = Splice::new(
+        file,
+        offset,
+        payload.write_fd(),
+        -1,
+        payload.len(),
+        SpliceFlags::NONBLOCK,
+    );
+    let socket_operation = Splice::new(
+        payload.read_fd(),
+        -1,
+        writer.to_shared_fd(),
+        -1,
+        payload.frame_len(),
+        SpliceFlags::NONBLOCK,
+    );
+
+    payload.record_splice_event("linked_splice", "attempt");
+    let submitted =
+        compio::runtime::submit_linked(file_operation, socket_operation).with_cancel(token.clone());
+    let cancelled = token.clone().wait();
+    futures::pin_mut!(submitted, cancelled);
+    let pair = match select(submitted.as_mut(), cancelled.as_mut()).await {
+        Either::Left((result, _)) => result,
+        Either::Right(((), submitted)) => {
+            shutdown_splice_socket(writer);
+            payload.record_splice_event("linked_splice", "cancel");
+            let _ = submitted.await;
+            return Err(IOError::create(
+                "Compio linked splice was cancelled before both CQEs completed",
+            ));
+        }
+    };
+    let (file_result, socket_result) = pair.map_err(|error| {
+        shutdown_splice_socket(writer);
+        payload.record_splice_event("linked_splice", "error");
+        IOError::with_msg(error, "submit Compio linked splice pair")
+    })?;
+    payload.record_splice_event("linked_splice", "complete");
+
+    let file_amount = match file_result {
+        Ok(amount) => {
+            payload.record_splice_event("file_splice", "complete");
+            if amount != payload.len() {
+                payload.record_splice_event("file_splice", "partial");
+            }
+            amount
+        }
+        Err(error) => {
+            payload.record_splice_event("file_splice", "error");
+            shutdown_splice_socket(writer);
+            return Err(IOError::with_msg(
+                error,
+                "Compio linked file-to-pipe splice",
+            ));
+        }
+    };
+    let socket_amount = match socket_result {
+        Ok(amount) => {
+            payload.record_splice_event("socket_splice", "complete");
+            if amount != payload.frame_len() {
+                payload.record_splice_event("socket_splice", "partial");
+            }
+            amount
+        }
+        Err(error) => {
+            payload.record_splice_event("socket_splice", "error");
+            shutdown_splice_socket(writer);
+            return Err(IOError::with_msg(
+                error,
+                format!(
+                    "Compio linked pipe-to-socket splice after file CQE {file_amount}/{}",
+                    payload.len()
+                ),
+            ));
+        }
+    };
+
+    if file_amount != payload.len() || socket_amount != payload.frame_len() {
+        shutdown_splice_socket(writer);
+        payload.record_splice_event("linked_splice", "partial");
+        return Err(IOError::create(format!(
+            "Compio linked splice completed partially: file={file_amount}/{} socket={socket_amount}/{}",
+            payload.len(),
+            payload.frame_len()
+        )));
+    }
+    if token.is_cancelled() {
+        shutdown_splice_socket(writer);
+        payload.record_splice_event("linked_splice", "cancel");
+        return Err(IOError::create("Compio linked splice was cancelled"));
+    }
+    payload
+        .advance(socket_amount)
+        .map_err(|error| IOError::with_msg(error, "Compio linked splice frame"))?;
+    payload
+        .finish()
+        .map_err(|error| IOError::with_msg(error, "Compio linked splice frame"))
 }
 
 fn shutdown_splice_socket(writer: &TcpStream) {
@@ -1001,6 +1114,232 @@ mod tests {
             drop(payload);
             assert_eq!(admission.available_operations(), 1);
             assert_eq!(admission.available_bytes(), 16 * 1024);
+        });
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn linked_splice_round_trips_exact_frames_for_target_sizes() {
+        let path = curvine_runtime::common::Utils::test_file();
+        if let Some(parent) = std::path::Path::new(&path).parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let largest = 256 * 1024 + 16;
+        let contents = (0..largest)
+            .map(|index| ((index * 29 + 7) & 0xff) as u8)
+            .collect::<Vec<_>>();
+        std::fs::write(&path, &contents).unwrap();
+        let read_path = path.clone();
+
+        runtime().block_on(async move {
+            for (sequence, len) in [4 * 1024, 16 * 1024, 64 * 1024, 256 * 1024]
+                .into_iter()
+                .enumerate()
+            {
+                let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                    .await
+                    .unwrap();
+                let address = listener.local_addr().unwrap();
+                let (client, (server, _)) =
+                    futures::try_join!(TcpStream::connect(address), listener.accept()).unwrap();
+                let (mut client_rx, _client_tx) = client.into_split();
+                let (_server_rx, mut server_tx) = server.into_split();
+                let metrics = CompioShardMetrics::new(true, 7000 + sequence).unwrap();
+                let attempts = metrics.splice_event_count("linked_splice", "attempt");
+                let completions = metrics.splice_event_count("linked_splice", "complete");
+                let admission = CompioShardReadAdmission::new(1, len, Some(metrics.clone()));
+                let pool = CompioSplicePool::new(1);
+                let io = CompioConnectionIo::with_linked_splice_pool_and_frame_size(
+                    Some(admission.clone()),
+                    CompioShardReadCancellation::new(),
+                    Some(pool.clone()),
+                    1024 * 1024,
+                    true,
+                );
+                let request = Builder::new_rpc(19)
+                    .req_id(100 + sequence as i64)
+                    .seq_id(sequence as i32)
+                    .build();
+                let response = request.success();
+                let selected = io
+                    .read_local_file_selected(
+                        Some(std::fs::File::open(&read_path).unwrap()),
+                        sequence as u64 + 1,
+                        len,
+                        true,
+                        &response,
+                    )
+                    .await
+                    .unwrap();
+                let CompioReadResult::Splice(read) = selected else {
+                    panic!("eligible linked read did not select splice")
+                };
+                let (mut payload, _) = read.into_parts();
+                assert_eq!(admission.available_operations(), 0);
+                let frame = CompioRpcFrame::new(1024 * 1024).unwrap();
+                frame
+                    .write_splice(&mut server_tx, response, &mut payload)
+                    .await
+                    .unwrap();
+                assert_eq!(payload.remaining(), 0);
+                assert_eq!(admission.available_operations(), 1);
+                assert_eq!(admission.available_bytes(), len);
+                assert_eq!(
+                    metrics.splice_event_count("linked_splice", "attempt"),
+                    attempts + 1
+                );
+                assert_eq!(
+                    metrics.splice_event_count("linked_splice", "complete"),
+                    completions + 1
+                );
+
+                let received = frame
+                    .read(
+                        &mut client_rx,
+                        &CompioReadProgress::new(),
+                        Duration::from_secs(2),
+                        false,
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let start = sequence + 1;
+                assert_eq!(
+                    received.data_bytes().unwrap(),
+                    &contents[start..start + len]
+                );
+                drop(payload);
+                assert_eq!(pool.available_pipe_count(), 1);
+            }
+        });
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn linked_splice_short_first_cqe_is_terminal_without_socket_bytes() {
+        let path = curvine_runtime::common::Utils::test_file();
+        if let Some(parent) = std::path::Path::new(&path).parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&path, &[1u8; 8]).unwrap();
+        let read_path = path.clone();
+
+        runtime().block_on(async move {
+            let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let address = listener.local_addr().unwrap();
+            let (client, (server, _)) =
+                futures::try_join!(TcpStream::connect(address), listener.accept()).unwrap();
+            let (mut client_rx, _client_tx) = client.into_split();
+            let (_server_rx, mut server_tx) = server.into_split();
+            let admission = CompioShardReadAdmission::new(1, 16, None);
+            let pool = CompioSplicePool::new(1);
+            let io = CompioConnectionIo::with_linked_splice_pool_and_frame_size(
+                Some(admission.clone()),
+                CompioShardReadCancellation::new(),
+                Some(pool.clone()),
+                1024 * 1024,
+                true,
+            );
+            let response = Builder::new_rpc(7).req_id(9).build().success();
+            let CompioReadResult::Splice(read) = io
+                .read_local_file_selected(
+                    Some(std::fs::File::open(&read_path).unwrap()),
+                    0,
+                    16,
+                    false,
+                    &response,
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("linked read did not select splice")
+            };
+            let (mut payload, _) = read.into_parts();
+            let frame = CompioRpcFrame::new(1024 * 1024).unwrap();
+            let error = frame
+                .write_splice(&mut server_tx, response, &mut payload)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("file CQE 8/16"));
+            assert_eq!(payload.remaining(), PROTOCOL_USIZE + 16);
+            assert_eq!(admission.available_operations(), 0);
+            assert_eq!(admission.available_bytes(), 0);
+            assert!(frame
+                .read(
+                    &mut client_rx,
+                    &CompioReadProgress::new(),
+                    Duration::from_secs(2),
+                    false,
+                )
+                .await
+                .unwrap()
+                .is_none());
+            drop(payload);
+            assert_eq!(pool.available_pipe_count(), 0);
+            assert_eq!(admission.available_operations(), 1);
+            assert_eq!(admission.available_bytes(), 16);
+        });
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn linked_splice_cancellation_drains_both_cqes_before_release() {
+        let path = curvine_runtime::common::Utils::test_file();
+        if let Some(parent) = std::path::Path::new(&path).parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&path, &[5u8; 64 * 1024]).unwrap();
+        let read_path = path.clone();
+
+        runtime().block_on(async move {
+            let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let address = listener.local_addr().unwrap();
+            let (client, (server, _)) =
+                futures::try_join!(TcpStream::connect(address), listener.accept()).unwrap();
+            let (_client_rx, _client_tx) = client.into_split();
+            let (_server_rx, mut server_tx) = server.into_split();
+            let admission = CompioShardReadAdmission::new(1, 64 * 1024, None);
+            let cancellation = CompioShardReadCancellation::new();
+            let pool = CompioSplicePool::new(1);
+            let io = CompioConnectionIo::with_linked_splice_pool_and_frame_size(
+                Some(admission.clone()),
+                cancellation.clone(),
+                Some(pool.clone()),
+                1024 * 1024,
+                true,
+            );
+            let response = Builder::new_rpc(7).req_id(9).build().success();
+            let CompioReadResult::Splice(read) = io
+                .read_local_file_selected(
+                    Some(std::fs::File::open(&read_path).unwrap()),
+                    0,
+                    64 * 1024,
+                    false,
+                    &response,
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("linked read did not select splice")
+            };
+            let (mut payload, _) = read.into_parts();
+            cancellation.cancel_all();
+            let error = CompioRpcFrame::new(1024 * 1024)
+                .unwrap()
+                .write_splice(&mut server_tx, response, &mut payload)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("cancel"));
+            assert_eq!(admission.available_operations(), 0);
+            assert_eq!(admission.available_bytes(), 0);
+            drop(payload);
+            assert_eq!(pool.available_pipe_count(), 0);
+            assert_eq!(admission.available_operations(), 1);
+            assert_eq!(admission.available_bytes(), 64 * 1024);
         });
         std::fs::remove_file(path).unwrap();
     }
