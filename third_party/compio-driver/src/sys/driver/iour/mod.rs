@@ -581,6 +581,9 @@ impl Driver {
     }
 
     fn pump_pending_linked(&mut self) -> io::Result<()> {
+        if self.pending_linked.is_empty() {
+            return Ok(());
+        }
         loop {
             let available = {
                 let squeue = self.inner.submission();
