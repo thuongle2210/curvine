@@ -545,9 +545,11 @@ pub fn submit<T: OpCode + 'static>(op: T) -> Submit<T> {
     Runtime::with_current(|r| r.submit(op))
 }
 
-/// Submit an io_uring linked pair to the current runtime.
+/// Submit two operations as an io_uring linked pair to the current runtime.
 ///
-/// The future only completes after both linked CQEs are terminal.
+/// The returned future yields both operation results after both have reached
+/// terminal CQEs. The supplied cancellation token is registered for both
+/// operations.
 pub fn submit_linked<T: OpCode + 'static, U: OpCode + 'static>(
     first: T,
     second: U,

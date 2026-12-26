@@ -81,8 +81,8 @@ pin_project_lite::pin_project! {
     ///
     /// The future retains each operation key and returns both terminal CQEs.
     /// Cancellation is registered by the runtime before this future is returned;
-    /// resulting terminal CQEs wake the future, which stays pending until both
-    /// operations complete so their owned resources remain live.
+    /// the future stays pending until both operations complete so their owned
+    /// resources remain live.
     pub struct LinkedSubmit<T: OpCode, U: OpCode> {
         driver: Rc<RefCell<Proactor>>,
         first: Option<Key<T>>,

@@ -285,7 +285,7 @@ impl Proactor {
     /// Atomically register an io_uring linked pair.
     ///
     /// The first operation receives `IOSQE_IO_LINK`. Both submission entries
-    /// are enqueued in one operation and either both are owned by the driver or
+    /// are enqueued together, and either both are owned by the driver or
     /// neither is submitted. Cancellation and polling remain independent after
     /// successful registration.
     pub fn push_linked<T: sys::OpCode + 'static, U: sys::OpCode + 'static>(
@@ -318,10 +318,10 @@ impl Proactor {
 
     /// Queue an io_uring linked pair for the next normal driver flush.
     ///
-    /// The pair is consecutive and the first operation receives `IOSQE_IO_LINK`,
-    /// but this method does not enter the kernel itself. The driver's next
-    /// `poll` or `flush` validates the complete submission before allowing
-    /// completions to be observed.
+    /// The pair is consecutive and the first operation receives
+    /// `IOSQE_IO_LINK`, but this method does not enter the kernel itself. The
+    /// driver's next `poll` or `flush` validates the complete submission before
+    /// allowing completions to be observed.
     pub fn push_linked_deferred<T: sys::OpCode + 'static, U: sys::OpCode + 'static>(
         &mut self,
         first: T,
