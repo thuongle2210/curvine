@@ -1273,6 +1273,9 @@ impl CompioConnectionIo {
         // Pipe-first avoids retaining operation/byte admission while waiting for
         // a pipe slot; after the lease, use the same operation -> byte order as
         // buffered reads.
+        // TODO: Add diagnostics for a mixed-size convoy where a pipe is held while
+        // byte admission waits and a smaller fitting request is blocked. Only add
+        // fit-aware multi-resource coordination if real workload data shows it.
         let admission_timer = splice_metrics
             .as_ref()
             .map(|metrics| metrics.splice_stage_timer("splice_admission"));
