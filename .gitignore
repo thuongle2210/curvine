@@ -1,5 +1,7 @@
 target/
 testing/
+/third_party/
+
 .idea/
 .vscode
 resources/
