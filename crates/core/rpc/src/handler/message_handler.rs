@@ -23,6 +23,7 @@ use std::future::Future;
 /// Message Processors.
 pub trait MessageHandler: Send + Sync + 'static {
     type Error: ErrorExt + Send + Sync;
+    type CompioState: Default;
 
     // Whether to process requests synchronously, default to true
     #[allow(unused)]
@@ -55,19 +56,28 @@ pub trait MessageHandler: Send + Sync + 'static {
         &self,
         msg: Message,
         _io: &crate::server::CompioConnectionIo,
+        _state: &mut Self::CompioState,
     ) -> impl Future<Output = Result<crate::server::CompioDispatch, Self::Error>> {
         async move { Ok(crate::server::CompioDispatch::Fallback(msg)) }
     }
 
     /// Complete a connection-local Compio transaction after response send.
     #[cfg(all(feature = "compio-net", target_os = "linux"))]
-    fn compio_complete(&self, _result: &curvine_io::IOResult<()>) -> curvine_io::IOResult<()> {
+    fn compio_complete(
+        &self,
+        _result: &curvine_io::IOResult<()>,
+        _state: &mut Self::CompioState,
+    ) -> curvine_io::IOResult<()> {
         Ok(())
     }
 
     /// Abort a transaction only if one was abandoned before response send.
     #[cfg(all(feature = "compio-net", target_os = "linux"))]
-    fn compio_abort_pending(&self, _error: &curvine_io::IOError) -> curvine_io::IOResult<()> {
+    fn compio_abort_pending(
+        &self,
+        _error: &curvine_io::IOError,
+        _state: &mut Self::CompioState,
+    ) -> curvine_io::IOResult<()> {
         Ok(())
     }
 
@@ -81,6 +91,7 @@ pub struct TestMessageHandler;
 
 impl MessageHandler for TestMessageHandler {
     type Error = CommonErrorExt;
+    type CompioState = ();
 
     fn handle(&self, msg: &Message) -> Result<Message, Self::Error> {
         info!("request = {:?}", msg);

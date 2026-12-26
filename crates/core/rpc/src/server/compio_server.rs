@@ -740,6 +740,7 @@ async fn request_loop<M: MessageHandler>(
 ) -> IOResult<()> {
     let frame = CompioRpcFrame::with_metrics(config.max_frame_size, rpc_metrics.clone())?;
     let (mut reader, mut writer) = stream.into_split();
+    let mut connection_state = M::CompioState::default();
     loop {
         let Some(mut request) = frame
             .read(&mut reader, &progress, config.timeout, config.close_idle)
@@ -768,6 +769,7 @@ async fn request_loop<M: MessageHandler>(
             config.max_frame_size,
             rpc_metrics.clone(),
             shard_metrics.clone(),
+            &mut connection_state,
         )
         .await;
         let response = match response {
@@ -802,7 +804,7 @@ async fn request_loop<M: MessageHandler>(
                 }
             };
             if requires_completion {
-                if let Err(error) = handler.compio_complete(&result) {
+                if let Err(error) = handler.compio_complete(&result, &mut connection_state) {
                     result = Err(error);
                 }
             }
@@ -852,6 +854,7 @@ async fn dispatch_compio<M: MessageHandler>(
     max_frame_size: usize,
     rpc_metrics: Option<RpcConnectionMetrics>,
     shard_metrics: Option<CompioShardMetrics>,
+    connection_state: &mut M::CompioState,
 ) -> IOResult<CompioResponse> {
     let sampled = request.stage_metrics_sampled();
     let timing_metrics = rpc_metrics.as_ref().filter(|_| sampled).cloned();
@@ -863,7 +866,9 @@ async fn dispatch_compio<M: MessageHandler>(
         let _execution = timing_metrics
             .as_ref()
             .map(|metrics| metrics.timer(RpcStage::HandlerExecution));
-        handler.compio_handle(request, compio_io).await
+        handler
+            .compio_handle(request, compio_io, connection_state)
+            .await
     };
     let response = match handler_result {
         Ok(CompioDispatch::Fallback(request)) => {
@@ -894,7 +899,7 @@ async fn dispatch_compio<M: MessageHandler>(
                 metrics.record_dispatch(CompioDispatchRoute::Abort);
             }
             let io_error = IOError::create(error.to_string());
-            handler.compio_abort_pending(&io_error)?;
+            handler.compio_abort_pending(&io_error, connection_state)?;
             CompioResponse::from_message(Builder::protocol(protocol).build().error_ext(&error))
         }
     };
@@ -918,7 +923,7 @@ async fn dispatch_compio<M: MessageHandler>(
                 std::io::Error::other(error.to_string()),
                 "Compio response rejected before splice submission",
             ));
-            handler.compio_complete(&abort)?;
+            handler.compio_complete(&abort, connection_state)?;
         }
         return Ok(CompioResponse::from_message(message.error_ext(&error)));
     }
@@ -1030,6 +1035,7 @@ mod tests {
 
     impl MessageHandler for EchoOnBlockingThread {
         type Error = CommonErrorExt;
+        type CompioState = ();
 
         fn handle(&self, message: &Message) -> Result<Message, Self::Error> {
             assert!(message.time.is_some());
@@ -1049,6 +1055,7 @@ mod tests {
 
     impl MessageHandler for AbandonedCompioTransaction {
         type Error = CommonErrorExt;
+        type CompioState = ();
 
         fn handle(&self, message: &Message) -> Result<Message, Self::Error> {
             Ok(message.success())
@@ -1059,6 +1066,7 @@ mod tests {
             &self,
             _message: Message,
             _io: &CompioConnectionIo,
+            _state: &mut (),
         ) -> impl Future<Output = Result<CompioDispatch, Self::Error>> {
             let pending = self.pending.clone();
             async move {
@@ -1069,7 +1077,11 @@ mod tests {
             }
         }
 
-        fn compio_abort_pending(&self, _error: &curvine_io::IOError) -> IOResult<()> {
+        fn compio_abort_pending(
+            &self,
+            _error: &curvine_io::IOError,
+            _state: &mut (),
+        ) -> IOResult<()> {
             assert!(self.pending.swap(false, Ordering::AcqRel));
             Ok(())
         }
@@ -1082,6 +1094,7 @@ mod tests {
 
     impl MessageHandler for OversizedLinkedResponse {
         type Error = CommonErrorExt;
+        type CompioState = ();
 
         fn handle(&self, message: &Message) -> Result<Message, Self::Error> {
             Ok(message.success())
@@ -1092,6 +1105,7 @@ mod tests {
             &self,
             message: Message,
             io: &CompioConnectionIo,
+            _state: &mut (),
         ) -> impl Future<Output = Result<CompioDispatch, Self::Error>> {
             let path = self.path.clone();
             let pending = self.pending.clone();
@@ -1120,7 +1134,7 @@ mod tests {
             }
         }
 
-        fn compio_complete(&self, result: &IOResult<()>) -> IOResult<()> {
+        fn compio_complete(&self, result: &IOResult<()>, _state: &mut ()) -> IOResult<()> {
             assert!(result.is_err());
             assert!(self.pending.swap(false, Ordering::AcqRel));
             Ok(())
@@ -1180,6 +1194,7 @@ mod tests {
                     1024 * 1024,
                     None,
                     None,
+                    &mut (),
                 )
                 .await
                 .unwrap();
@@ -1222,6 +1237,7 @@ mod tests {
                     1024,
                     None,
                     None,
+                    &mut (),
                 )
                 .await
                 .unwrap();

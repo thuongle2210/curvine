@@ -62,8 +62,14 @@ pub(crate) struct PendingCompioSpliceRead {
 }
 
 #[cfg(all(feature = "compio-net", target_os = "linux"))]
-fn take_pending_compio_read<T>(slot: &FastMutex<Option<T>>) -> IOResult<T> {
-    slot.lock().take().ok_or_else(|| {
+#[derive(Default)]
+pub struct CompioConnectionState {
+    pending_read: Option<PendingCompioSpliceRead>,
+}
+
+#[cfg(all(feature = "compio-net", target_os = "linux"))]
+fn take_pending_compio_read<T>(slot: &mut Option<T>) -> IOResult<T> {
+    slot.take().ok_or_else(|| {
         curvine_io::IOError::create("Compio splice completion called without a pending read")
     })
 }
@@ -82,8 +88,6 @@ impl ConnectionPeer {
 pub struct WorkerHandler {
     pub store: BlockStore,
     pub handler: FastMutex<Option<(i64, BlockHandler)>>,
-    #[cfg(all(feature = "compio-net", target_os = "linux"))]
-    pub(crate) pending_compio_read: FastMutex<Option<PendingCompioSpliceRead>>,
     pub task_manager: Arc<TaskManager>,
     pub rt: Arc<Runtime>,
     pub replication_handler: WorkerReplicationHandler,
@@ -108,6 +112,10 @@ pub struct WorkerHandler {
 
 impl MessageHandler for WorkerHandler {
     type Error = FsError;
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    type CompioState = CompioConnectionState;
+    #[cfg(not(all(feature = "compio-net", target_os = "linux")))]
+    type CompioState = ();
 
     fn handle(&self, msg: &Message) -> FsResult<Message> {
         Self::before_dispatch(msg)?;
@@ -163,6 +171,7 @@ impl MessageHandler for WorkerHandler {
         &self,
         msg: Message,
         io: &CompioConnectionIo,
+        state: &mut CompioConnectionState,
     ) -> impl Future<Output = FsResult<CompioDispatch>> {
         async move {
             if RpcCode::from(msg.code()) != RpcCode::ReadBlock || !self.compio_async_read {
@@ -243,11 +252,10 @@ impl MessageHandler for WorkerHandler {
                             len: payload.len(),
                             used_us,
                         };
-                        let mut pending_slot = self.pending_compio_read.lock();
-                        if pending_slot.is_some() {
+                        if state.pending_read.is_some() {
                             return err_box!("Compio connection already has a pending splice read");
                         }
-                        *pending_slot = Some(pending);
+                        state.pending_read = Some(pending);
                         return Ok(CompioDispatch::Handled(
                             CompioResponse::with_splice_payload(splice_response, payload),
                         ));
@@ -304,8 +312,12 @@ impl MessageHandler for WorkerHandler {
     }
 
     #[cfg(all(feature = "compio-net", target_os = "linux"))]
-    fn compio_abort_pending(&self, error: &curvine_io::IOError) -> IOResult<()> {
-        let Some(pending) = self.pending_compio_read.lock().take() else {
+    fn compio_abort_pending(
+        &self,
+        error: &curvine_io::IOError,
+        state: &mut CompioConnectionState,
+    ) -> IOResult<()> {
+        let Some(pending) = state.pending_read.take() else {
             return Ok(());
         };
         let mut handlers = self.handler.lock();
@@ -319,8 +331,12 @@ impl MessageHandler for WorkerHandler {
     }
 
     #[cfg(all(feature = "compio-net", target_os = "linux"))]
-    fn compio_complete(&self, result: &IOResult<()>) -> IOResult<()> {
-        let pending = take_pending_compio_read(&self.pending_compio_read)?;
+    fn compio_complete(
+        &self,
+        result: &IOResult<()>,
+        state: &mut CompioConnectionState,
+    ) -> IOResult<()> {
+        let pending = take_pending_compio_read(&mut state.pending_read)?;
         let mut handlers = self.handler.lock();
         let reader = match handlers.as_mut() {
             Some((_, BlockHandler::Reader(reader))) => reader,
@@ -746,14 +762,11 @@ mod tests {
     };
     use curvine_rpc::message::{Builder, RequestStatus};
     #[cfg(all(feature = "compio-net", target_os = "linux"))]
-    use curvine_runtime::sync::FastMutex;
-
-    #[cfg(all(feature = "compio-net", target_os = "linux"))]
     #[test]
     fn duplicate_compio_completion_rejects_missing_pending_transaction() {
-        let slot = FastMutex::new(Some(42));
-        assert_eq!(take_pending_compio_read(&slot).unwrap(), 42);
-        let error = take_pending_compio_read(&slot).unwrap_err();
+        let mut slot = Some(42);
+        assert_eq!(take_pending_compio_read(&mut slot).unwrap(), 42);
+        let error = take_pending_compio_read(&mut slot).unwrap_err();
         assert!(error.to_string().contains("without a pending read"));
     }
 
