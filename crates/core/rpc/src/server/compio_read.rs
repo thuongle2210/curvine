@@ -1795,6 +1795,10 @@ impl CompioSplicePayload {
         self.len
     }
 
+    pub fn is_linked(&self) -> bool {
+        self.linked.is_some()
+    }
+
     pub(crate) fn prefix_len(&self) -> usize {
         self.prefix_len
     }
@@ -1807,6 +1811,19 @@ impl CompioSplicePayload {
     pub(crate) fn record_splice_event(&self, phase: &'static str, event: &'static str) {
         if let Some(metrics) = self.metrics.as_ref().filter(|_| self.sampled) {
             metrics.record_splice_event(phase, event);
+        }
+    }
+
+    pub(crate) fn record_splice_events(
+        &self,
+        phase: &'static str,
+        event: &'static str,
+        count: usize,
+    ) {
+        if let Some(metrics) = self.metrics.as_ref().filter(|_| self.sampled) {
+            if count != 0 {
+                metrics.record_splice_events(phase, event, count);
+            }
         }
     }
 
@@ -1940,7 +1957,7 @@ pub(crate) enum CompioReadPayload {
     Splice(CompioSplicePayload),
 }
 
-/// A normal Compio response plus an optional external read payload owner.
+/// A normal Compio response plus an optional external payload owner.
 pub struct CompioResponse {
     message: Message,
     read_payload: Option<CompioReadPayload>,
@@ -1987,6 +2004,13 @@ impl CompioResponse {
             message,
             read_payload,
         }
+    }
+
+    pub(crate) fn requires_compio_completion(&self) -> bool {
+        matches!(
+            self.read_payload,
+            Some(CompioReadPayload::Splice(ref payload)) if payload.is_linked()
+        )
     }
 
     pub(crate) fn not_empty(&self) -> bool {
