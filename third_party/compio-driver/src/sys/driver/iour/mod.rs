@@ -31,7 +31,7 @@ cfg_select! {
 
 use flume::{Receiver, Sender};
 use io_uring::{
-    IoUring,
+    EnterFlags, IoUring,
     cqueue::more,
     opcode::{AsyncCancel, PollAdd},
     types::{Fd, SubmitArgs, Timespec},
@@ -42,6 +42,23 @@ use crate::{
     key::{BorrowedKey, ErasedKey},
     panic::catch_unwind_io,
 };
+
+bitflags::bitflags! {
+    /// Mutable driver state tracked as a small bit set.
+    #[derive(Clone, Copy)]
+    struct DriverFlags: u8 {
+        /// The multishot notifier `PollAdd` is no longer armed and must be
+        /// re-pushed before the next wait.
+        const NEED_PUSH_NOTIFIER = 1 << 0;
+        /// Set `IORING_ENTER_NO_IOWAIT` on blocking waits so an idle ring is not
+        /// charged as iowait. Enabled only when SQPOLL is unused and the kernel
+        /// reports `IORING_FEAT_NO_IOWAIT` (since 6.15).
+        ///
+        /// See io_uring_enter(2):
+        /// <https://man7.org/linux/man-pages/man2/io_uring_enter.2.html>
+        const NO_IOWAIT = 1 << 1;
+    }
+}
 
 struct PendingLinked {
     entries: [SEntry; 2],
@@ -60,7 +77,7 @@ pub(crate) struct Driver {
     pool: AsyncifyPool,
     completed_tx: Sender<Entry>,
     completed_rx: Receiver<Entry>,
-    need_push_notifier: bool,
+    flags: DriverFlags,
     /// Keys leaked via `into_raw()` into io_uring user_data, freed on drop.
     in_flight: HashSet<usize>,
     _p: PhantomData<ErasedKey>,
@@ -123,13 +140,22 @@ impl Driver {
 
         let (completed_tx, completed_rx) = flume::unbounded();
 
+        // NO_IOWAIT needs kernel 6.15+ (the IORING_FEAT_NO_IOWAIT feature bit)
+        // and is meaningless under SQPOLL: the polling thread, not an `enter`
+        // wait, drives submission, so there is no CQE wait to mark.
+        let mut flags = DriverFlags::NEED_PUSH_NOTIFIER;
+        flags.set(
+            DriverFlags::NO_IOWAIT,
+            builder.sqpoll_idle.is_none() && inner.params().is_feature_no_iowait(),
+        );
+
         Ok(Self {
             inner: ManuallyDrop::new(inner),
             notifier,
             completed_tx,
             completed_rx,
             pool: builder.create_or_get_thread_pool(),
-            need_push_notifier: true,
+            flags,
             in_flight: HashSet::new(),
             _p: PhantomData,
             #[cfg(test)]
@@ -190,17 +216,20 @@ impl Driver {
             1
         };
 
+        // Only a wait that can actually sleep is charged as iowait; a zero
+        // timeout (the drain calls from `push_raw`/`flush`) returns immediately,
+        // so it keeps the plain combined path.
+        //
+        // On the sleeping path, opt out of iowait accounting (see
+        // `DriverFlags::NO_IOWAIT`) by carrying NO_IOWAIT on the same
+        // submit-and-wait `enter`.
+        let can_block = want_sqe > 0 && timeout != Some(Duration::ZERO);
         let pending = self.inner.submission().len();
         let deferred_linked_pairs = self.deferred_linked_pairs;
-        let res = {
-            // Last part of submission queue, wait till timeout.
-            if let Some(duration) = timeout {
-                let timespec = timespec(duration);
-                let args = SubmitArgs::new().timespec(&timespec);
-                self.inner.submitter().submit_with_args(want_sqe, &args)
-            } else {
-                self.inner.submit_and_wait(want_sqe)
-            }
+        let res = if self.flags.contains(DriverFlags::NO_IOWAIT) && can_block {
+            self.submit_and_wait_no_iowait(want_sqe, timeout)
+        } else {
+            self.submit_and_wait(want_sqe, timeout)
         };
         trace!("submit result: {res:?}");
         match res {
@@ -244,6 +273,48 @@ impl Driver {
         }
     }
 
+    /// The combined submit+wait. Used for zero-timeout drains and when
+    /// `NO_IOWAIT` is unavailable.
+    fn submit_and_wait(&mut self, want_sqe: usize, timeout: Option<Duration>) -> io::Result<usize> {
+        if let Some(duration) = timeout {
+            let timespec = timespec(duration);
+            let args = SubmitArgs::new().timespec(&timespec);
+            self.inner.submitter().submit_with_args(want_sqe, &args)
+        } else {
+            self.inner.submit_and_wait(want_sqe)
+        }
+    }
+
+    /// Submit the pending SQEs and wait on completions in a single `enter`
+    /// carrying `IORING_ENTER_NO_IOWAIT` so the wait is not charged as iowait
+    /// (see `DriverFlags::NO_IOWAIT`). The crate's `submit_*` helpers cannot add
+    /// custom `EnterFlags`, so this drops to the raw `enter` with
+    /// `to_submit = sq_len()` instead of the combined `submit_and_wait`.
+    fn submit_and_wait_no_iowait(
+        &mut self,
+        want_sqe: usize,
+        timeout: Option<Duration>,
+    ) -> io::Result<usize> {
+        // Publish the SQ tail and read how many staged SQEs to submit this call.
+        let to_submit = self.inner.submission().len() as u32;
+        let submitter = self.inner.submitter();
+        if let Some(duration) = timeout {
+            let timespec = timespec(duration);
+            let args = SubmitArgs::new().timespec(&timespec);
+            let flags = EnterFlags::EXT_ARG | EnterFlags::GETEVENTS | EnterFlags::NO_IOWAIT;
+            // SAFETY: `args` outlives the call; the SQ is synced and holds
+            // `to_submit` valid SQEs.
+            unsafe { submitter.enter(to_submit, want_sqe as u32, flags.bits(), Some(&args)) }
+        } else {
+            let flags = EnterFlags::GETEVENTS | EnterFlags::NO_IOWAIT;
+            // SAFETY: the SQ is synced and holds `to_submit` valid SQEs; no arg
+            // payload is referenced.
+            unsafe {
+                submitter.enter::<libc::sigset_t>(to_submit, want_sqe as u32, flags.bits(), None)
+            }
+        }
+    }
+
     fn poll_blocking(&mut self) -> bool {
         let mut has_entry = false;
         while let Ok(entry) = self.completed_rx.try_recv() {
@@ -262,7 +333,7 @@ impl Driver {
                 Self::NOTIFY => {
                     let flags = entry.flags();
                     if !more(flags) {
-                        self.need_push_notifier = true;
+                        self.flags.insert(DriverFlags::NEED_PUSH_NOTIFIER);
                     }
                     if let Err(e) = self.notifier.clear() {
                         error!("failed to clear notifier: {e:?}");
@@ -302,8 +373,9 @@ impl Driver {
         instrument!(compio_log::Level::TRACE, "cancel", ?key);
         trace!("cancel RawOp");
         let user_data = key.as_raw();
-        // Pre-submission cancellation is an abnormal path, so keep the normal
-        // driver state and hot path minimal.
+        // TODO: Add a direct pending-key index only if cancellation stress shows
+        // this linear lookup is measurable. Pre-submission cancellation is an
+        // abnormal path, so keep the normal driver state and hot path minimal.
         if let Some(index) = self.pending_linked.iter().position(|pending| {
             pending.first.as_raw() == user_data || pending.second.as_raw() == user_data
         }) {
@@ -446,8 +518,9 @@ impl Driver {
         second.into_raw();
         if defer {
             self.deferred_linked_pairs += 1;
-            // Preserve the per-pair diagnostic meaning; the next normal driver
-            // flush performs the syscall and may submit multiple pairs.
+            // Preserve the existing per-pair diagnostic meaning for callers.
+            // The syscall itself is performed by the next normal runtime flush
+            // and may serve multiple deferred pairs.
             return Ok(enter_count + 1);
         }
 
@@ -649,7 +722,7 @@ impl Driver {
 
         let need_wait = !self.notifier.reset();
 
-        if self.need_push_notifier {
+        if self.flags.contains(DriverFlags::NEED_PUSH_NOTIFIER) {
             #[allow(clippy::useless_conversion)]
             self.push_raw(
                 PollAdd::new(Fd(self.notifier.as_raw_fd()), libc::POLLIN as _)
@@ -658,7 +731,7 @@ impl Driver {
                     .user_data(Self::NOTIFY)
                     .into(),
             )?;
-            self.need_push_notifier = false;
+            self.flags.remove(DriverFlags::NEED_PUSH_NOTIFIER);
         }
 
         self.submit_auto(timeout, need_wait)?;
@@ -732,7 +805,15 @@ fn create_entry(cq_entry: CEntry) -> Entry {
 
 fn create_result(result: i32) -> io::Result<usize> {
     if result < 0 {
-        Err(io::Error::from_raw_os_error(-result))
+        // ENOBUFS indicates the io_uring buffer pool has no available buffer.
+        if -result == libc::ENOBUFS {
+            Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                "buffer ring has no available buffer",
+            ))
+        } else {
+            Err(io::Error::from_raw_os_error(-result))
+        }
     } else {
         Ok(result as _)
     }
@@ -810,7 +891,8 @@ mod linked_tests {
     }
 
     fn entry_for<T: IourOpCode + 'static>(op: T, extra: IourExtra) -> SEntry {
-        let key = Key::new(op, extra, DriverType::IoUring);
+        let driver = DriverType::IoUring;
+        let key = Key::new(op, extra, driver);
         match key.borrow().create_entry::<false>() {
             OpEntry::Submission(entry) => entry.into(),
             #[cfg(feature = "io-uring-sqe128")]
