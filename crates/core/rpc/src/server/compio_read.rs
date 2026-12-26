@@ -51,6 +51,22 @@ const MAX_REUSABLE_READ_BUFFER_BYTES: usize = 128 * 1024;
 // 256 KiB client reads. The policy applies to page-rounded prefix plus file-page
 // occupancy; larger requirements retain the exact buffered fallback path.
 const MAX_COMPIO_SPLICE_PIPE_BYTES: usize = 1024 * 1024;
+const SPLICE_PIPE_BUCKETS: [usize; 7] = [
+    8 * 1024,
+    16 * 1024,
+    32 * 1024,
+    64 * 1024,
+    128 * 1024,
+    256 * 1024,
+    MAX_COMPIO_SPLICE_PIPE_BYTES,
+];
+
+fn splice_pipe_bucket(capacity: usize) -> usize {
+    SPLICE_PIPE_BUCKETS
+        .iter()
+        .position(|limit| capacity <= *limit)
+        .unwrap_or(SPLICE_PIPE_BUCKETS.len() - 1)
+}
 
 fn page_count_for_bytes(page_size: usize, len: usize) -> io::Result<usize> {
     len.checked_add(page_size.saturating_sub(1))
@@ -249,7 +265,7 @@ impl CompioSplicePipe {
 /// on one proactor thread. The resource is deliberately `!Send`.
 pub(super) struct CompioSplicePool {
     slots: Rc<LocalAdmissionResource>,
-    available: RefCell<VecDeque<CompioSplicePipe>>,
+    available: RefCell<[VecDeque<CompioSplicePipe>; SPLICE_PIPE_BUCKETS.len()]>,
     page_size: usize,
 }
 
@@ -264,7 +280,7 @@ impl CompioSplicePool {
             .unwrap_or(4096);
         Rc::new(Self {
             slots: LocalAdmissionResource::new(max_slots),
-            available: RefCell::new(VecDeque::new()),
+            available: RefCell::new(std::array::from_fn(|_| VecDeque::new())),
             page_size,
         })
     }
@@ -286,7 +302,7 @@ impl CompioSplicePool {
 
     #[cfg(test)]
     pub(super) fn available_pipe_count(&self) -> usize {
-        self.available.borrow().len()
+        self.available.borrow().iter().map(VecDeque::len).sum()
     }
 
     async fn acquire(
@@ -326,28 +342,29 @@ impl CompioSplicePool {
                 return Err(CompioReadError::cancelled("Compio splice pool closed"));
             }
         };
-        let mut pipe = {
+        let available_pipe = {
             let mut available = self.available.borrow_mut();
-            if let Some(position) = available
-                .iter()
-                .position(|pipe| pipe.capacity >= required_capacity)
-            {
-                available
-                    .remove(position)
-                    .expect("selected Compio splice pipe must exist")
-            } else if let Some(pipe) = available.pop_front() {
-                pipe
-            } else {
-                match CompioSplicePipe::new() {
-                    Ok(pipe) => pipe,
-                    Err(error) => {
-                        if let Some(metrics) = metrics {
-                            metrics.record_splice_event("pipe_acquire", "error");
-                        }
-                        return Err(CompioReadError::ordinary(error));
+            let required_bucket = splice_pipe_bucket(required_capacity);
+            available[required_bucket..]
+                .iter_mut()
+                .find_map(VecDeque::pop_front)
+                .or_else(|| {
+                    available[..required_bucket]
+                        .iter_mut()
+                        .find_map(VecDeque::pop_front)
+                })
+        };
+        let mut pipe = match available_pipe {
+            Some(pipe) => pipe,
+            None => match CompioSplicePipe::new() {
+                Ok(pipe) => pipe,
+                Err(error) => {
+                    if let Some(metrics) = metrics {
+                        metrics.record_splice_event("pipe_acquire", "error");
                     }
+                    return Err(CompioReadError::ordinary(error));
                 }
-            }
+            },
         };
         if pipe.capacity < required_capacity {
             if let Some(metrics) = metrics {
@@ -356,7 +373,7 @@ impl CompioSplicePool {
         }
         if let Err(error) = pipe.ensure_capacity(required_capacity) {
             if !self.slots.closed.get() {
-                self.available.borrow_mut().push_back(pipe);
+                self.available.borrow_mut()[splice_pipe_bucket(pipe.capacity)].push_back(pipe);
             }
             if let Some(metrics) = metrics {
                 metrics.record_splice_event("pipe_acquire", "fallback");
@@ -404,7 +421,7 @@ impl Drop for CompioSpliceLease {
             return;
         };
         if self.reusable && !self.pool.slots.closed.get() {
-            self.pool.available.borrow_mut().push_back(pipe);
+            self.pool.available.borrow_mut()[splice_pipe_bucket(pipe.capacity)].push_back(pipe);
         }
     }
 }
@@ -2109,11 +2126,12 @@ impl std::error::Error for CompioReadError {}
 #[cfg(test)]
 mod tests {
     use super::{
-        encode_compio_splice_prefix, splice_fallback_error, splice_pipe_capacity,
-        splice_unsupported_error, CompioConnectionIo, CompioLocalFile, CompioReadBufferPool,
-        CompioReadResult, CompioShardReadAdmission, CompioShardReadCancellation, CompioSplicePipe,
-        CompioSplicePool, LocalAdmissionResource, LocalAdmissionTryError,
-        MAX_COMPIO_SPLICE_PIPE_BYTES, MAX_REUSABLE_READ_BUFFER_BYTES, PROTOCOL_USIZE,
+        encode_compio_splice_prefix, splice_fallback_error, splice_pipe_bucket,
+        splice_pipe_capacity, splice_unsupported_error, CompioConnectionIo, CompioLocalFile,
+        CompioReadBufferPool, CompioReadResult, CompioShardReadAdmission,
+        CompioShardReadCancellation, CompioSplicePipe, CompioSplicePool, LocalAdmissionResource,
+        LocalAdmissionTryError, MAX_COMPIO_SPLICE_PIPE_BYTES, MAX_REUSABLE_READ_BUFFER_BYTES,
+        PROTOCOL_USIZE,
     };
     use crate::message::Builder;
     use crate::server::rpc_metrics::CompioShardMetrics;
@@ -2201,7 +2219,7 @@ mod tests {
                 assert!(result > 0);
                 written += result as usize;
             }
-            pool.available.borrow_mut().push_back(pipe);
+            pool.available.borrow_mut()[splice_pipe_bucket(pipe.capacity)].push_back(pipe);
 
             let io = CompioConnectionIo::with_splice_pool(
                 Some(admission.clone()),
@@ -2228,6 +2246,39 @@ mod tests {
             assert!(io.read_buffers.borrow().reusable.is_none());
         });
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn splice_pipe_capacity_uses_next_bucket() {
+        assert_eq!(splice_pipe_bucket(8 * 1024), 0);
+        assert_eq!(splice_pipe_bucket(8 * 1024 + 1), 1);
+        assert_eq!(splice_pipe_bucket(65 * 1024), 4);
+        assert_eq!(splice_pipe_bucket(256 * 1024), 5);
+        assert_eq!(splice_pipe_bucket(MAX_COMPIO_SPLICE_PIPE_BYTES), 6);
+    }
+
+    #[test]
+    fn splice_pool_selects_smallest_sufficient_bucket() {
+        let runtime = compio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let pool = CompioSplicePool::new(2);
+            let small = CompioSplicePipe::new().unwrap();
+            let mut large = CompioSplicePipe::new().unwrap();
+            large.ensure_capacity(256 * 1024).unwrap();
+            let small_identity = small.identity();
+            let large_identity = large.identity();
+            {
+                let mut available = pool.available.borrow_mut();
+                available[splice_pipe_bucket(small.capacity)].push_back(small);
+                available[splice_pipe_bucket(large.capacity)].push_back(large);
+            }
+
+            let lease = pool.acquire(128 * 1024, None).await.unwrap();
+            assert_eq!(lease.pipe().identity(), large_identity);
+            drop(lease);
+            let lease = pool.acquire(8 * 1024, None).await.unwrap();
+            assert_eq!(lease.pipe().identity(), small_identity);
+        });
     }
 
     #[test]
@@ -2587,8 +2638,9 @@ mod tests {
             };
             assert!(io.file.borrow().is_some());
             assert!(io.splice_unsupported.get());
-            assert!(
-                splice_pool.available.borrow().is_empty(),
+            assert_eq!(
+                splice_pool.available_pipe_count(),
+                0,
                 "prefix-containing dirty pipe was recycled"
             );
             let (actual, guard, _) = read.into_parts();
