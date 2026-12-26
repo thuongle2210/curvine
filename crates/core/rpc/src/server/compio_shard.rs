@@ -41,6 +41,8 @@ use tokio::sync::mpsc::{channel, Receiver, Sender};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const START_TIMEOUT: Duration = Duration::from_secs(10);
+/// Upper bound of the preallocated cross-thread wake queue.
+const MAX_WAKE_QUEUE: usize = 1 << 16;
 /// How long a stopping shard waits for its connections to finish.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
@@ -293,7 +295,9 @@ fn build_runtime(config: ShardConfig) -> std::io::Result<Runtime> {
         .with_proactor(proactor)
         .thread_affinity(HashSet::from([config.cpu]))
         .event_interval(config.event_interval)
-        .sync_queue_size(config.command_capacity)
+        // Wakes from other threads. A task queues at most one, so room for every
+        // connection plus the accepting task means a waking thread never spins.
+        .sync_queue_size(config.max_connections.saturating_add(1).min(MAX_WAKE_QUEUE))
         .local_queue_size(config.command_capacity)
         .build()
 }
