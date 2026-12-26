@@ -1815,6 +1815,7 @@ impl Drop for MasterHandler {
 
 impl MessageHandler for MasterHandler {
     type Error = FsError;
+    type CompioState = ();
 
     fn is_sync(&self, msg: &Message) -> bool {
         let code = RpcCode::from(msg.code());

@@ -386,6 +386,7 @@ mod shutdown_tests {
 
     impl MessageHandler for Echo {
         type Error = CommonErrorExt;
+        type CompioState = ();
 
         fn handle(&self, message: &Message) -> CommonResultExt<Message> {
             Ok(message.success())

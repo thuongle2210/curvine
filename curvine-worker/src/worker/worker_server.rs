@@ -157,8 +157,6 @@ impl HandlerService for WorkerService {
         WorkerHandler {
             store: self.store.clone(),
             handler: FastMutex::new(None),
-            #[cfg(all(feature = "compio-net", target_os = "linux"))]
-            pending_compio_read: FastMutex::new(None),
             connection_peer: FastMutex::new(ConnectionPeer::Unknown),
             task_manager: self.task_manager.clone(),
             rt: self.rt.clone(),
