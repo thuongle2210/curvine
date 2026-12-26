@@ -63,10 +63,6 @@ members = [
     "curvine-ufs",
     "curvine-cli",
 ]
-exclude = [
-    "third_party/compio-driver",
-    "third_party/compio-runtime",
-]
 
 # Mirror members here unless a crate is intentionally opt-in.
 # curvine-lancedb stays opt-in because it pulls heavy Lance/Arrow dependencies.
@@ -279,7 +275,3 @@ arrow-schema = "57.2"
 mimalloc = "0.1.48"
 tikv-jemallocator = { version = "0.7.0", features = ["unprefixed_malloc_on_supported_platforms"] }
 tikv-jemalloc-sys = "0.7.1"
-
-[patch.crates-io]
-compio-driver = { path = "third_party/compio-driver" }
-compio-runtime = { path = "third_party/compio-runtime" }
