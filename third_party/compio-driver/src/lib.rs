@@ -316,6 +316,40 @@ impl Proactor {
         }
     }
 
+    /// Queue an io_uring linked pair for the next normal driver flush.
+    ///
+    /// The pair is consecutive and the first operation receives `IOSQE_IO_LINK`,
+    /// but this method does not enter the kernel itself. The driver's next
+    /// `poll` or `flush` validates the complete submission before allowing
+    /// completions to be observed.
+    pub fn push_linked_deferred<T: sys::OpCode + 'static, U: sys::OpCode + 'static>(
+        &mut self,
+        first: T,
+        second: U,
+    ) -> io::Result<LinkedSubmission<T, U>> {
+        #[cfg(io_uring)]
+        {
+            let first = Key::new(first, self.default_extra().with_link(), self.driver_type());
+            let second = Key::new(second, self.default_extra(), self.driver_type());
+            let enter_count = self
+                .driver
+                .push_linked_deferred(first.clone().erase(), second.clone().erase())?;
+            Ok(LinkedSubmission {
+                first,
+                second,
+                enter_count,
+            })
+        }
+        #[cfg(not(io_uring))]
+        {
+            drop((first, second));
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "linked submission requires the io_uring driver",
+            ))
+        }
+    }
+
     /// Flush the pushed operations to the kernel. It is roughly equivalent to
     /// calling [`poll`](Proactor::poll) with `Some(Duration::ZERO)` on
     /// io-uring, but is only needed if you're waiting on the driver fd with an
