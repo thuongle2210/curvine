@@ -725,7 +725,14 @@ mod tests {
         let mut first = server.connect();
         assert!(call(&mut first, &request(ECHO, 1, b"x")).is_success());
 
-        assert_closed(&mut server.connect());
+        // A connection reaches a shard, or is refused, with its first request.
+        // The request is never read, so the close can arrive as a reset.
+        let mut second = server.connect();
+        send(&mut second, &request(ECHO, 1, b"x"));
+        match second.read(&mut [0; 1]) {
+            Ok(read) => assert_eq!(read, 0, "the connection was served"),
+            Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset, "{e}"),
+        }
         assert!(call(&mut first, &request(ECHO, 2, b"x")).is_success());
     }
 
@@ -839,6 +846,10 @@ mod tests {
         let mut encoded = BytesMut::new();
         request(ECHO, 1, b"x").encode(&mut encoded).unwrap();
         partial.write_all(&encoded[..PROTOCOL_USIZE]).unwrap();
+        // This one sends no first request, so no runtime serves it yet.
+        let mut silent = TcpStream::connect(&addr).unwrap();
+        silent.set_read_timeout(Some(WAIT)).unwrap();
+        // Accepted after them, so the server holds all three once this is answered.
         let mut client = TcpStream::connect(&addr).unwrap();
         client.set_read_timeout(Some(WAIT)).unwrap();
         assert!(call(&mut client, &request(ECHO, 1, b"x")).is_success());
@@ -847,10 +858,11 @@ mod tests {
         stop.notify_one();
         rt.block_on(listener.wait_stop()).unwrap();
 
-        // Neither is waited for until the shard's grace period ends.
+        // None is waited for until the shard's grace period ends.
         assert!(started.elapsed() < Duration::from_secs(2));
         assert_closed(&mut client);
         assert_closed(&mut partial);
+        assert_closed(&mut silent);
     }
 
     /// The error `run` returns for a server that must not start.
@@ -913,6 +925,8 @@ mod tests {
         assert!(NetUtils::take_held_listener(port).is_some(), "it bound");
     }
 
+    /// A connection that starts with this is served on Tokio by `ShardService`.
+    const TOKIO_FIRST: i8 = 31;
     /// Taken on the shard by `ShardHandler`; every other code is given back.
     const LOCAL: i8 = 11;
     const LOCAL_FAIL: i8 = 12;
@@ -921,6 +935,8 @@ mod tests {
 
     #[derive(Default)]
     struct ShardProbe {
+        /// Requests offered to `compio_handle`, so received by a shard.
+        offered: AtomicUsize,
         forwarded: AtomicUsize,
         completed: Mutex<Vec<bool>>,
         aborted: Mutex<Vec<(Option<i64>, String)>>,
@@ -952,6 +968,7 @@ mod tests {
             state: &mut ShardState,
         ) -> impl Future<Output = Result<CompioDispatch, Self::Error>> {
             async move {
+                self.0.offered.fetch_add(1, Ordering::SeqCst);
                 state.requests += 1;
                 let response = match msg.code() {
                     LOCAL => {
@@ -1001,6 +1018,10 @@ mod tests {
 
         fn get_message_handler(&self, _state: Option<ConnState>) -> Self::Item {
             ShardHandler(self.0.clone())
+        }
+
+        fn compio_accepts(&self, first: &crate::message::Protocol) -> bool {
+            first.code != TOKIO_FIRST
         }
     }
 
@@ -1063,6 +1084,61 @@ mod tests {
         assert_eq!(server.probe.forwarded.load(Ordering::SeqCst), 2);
         assert_eq!(*server.probe.completed.lock().unwrap(), [true; 3]);
         assert!(server.probe.aborted.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_first_request_chooses_the_runtime_of_a_connection() {
+        if ring_runtime().is_none() {
+            return;
+        }
+        let server = ShardServer::start(compio_conf());
+        let probe = &server.probe;
+
+        // Refused by the service, so this connection never reaches a shard, not
+        // even for the requests the handler would take there.
+        let mut on_tokio = server.connect();
+        for (req_id, code) in [(1, TOKIO_FIRST), (2, LOCAL), (3, ECHO)] {
+            let response = call(&mut on_tokio, &request(code, req_id, b""));
+            assert_eq!(response.req_id(), req_id);
+            assert!(response.is_success());
+            assert!(response.data.is_empty(), "served on a shard");
+        }
+        assert_eq!(probe.offered.load(Ordering::SeqCst), 0);
+        assert_eq!(probe.forwarded.load(Ordering::SeqCst), 3);
+        assert!(probe.completed.lock().unwrap().is_empty());
+
+        // Accepted, so it stays on its shard: a later request the service would
+        // have refused is given back to Tokio, and the connection does not move.
+        let mut on_shard = server.connect();
+        for (req_id, code) in [(1, LOCAL), (2, TOKIO_FIRST), (3, LOCAL)] {
+            let response = call(&mut on_shard, &request(code, req_id, b""));
+            assert_eq!(response.req_id(), req_id);
+            assert!(response.is_success());
+            assert_eq!(response.data.is_empty(), code == TOKIO_FIRST);
+        }
+        assert_eq!(probe.offered.load(Ordering::SeqCst), 3);
+        assert_eq!(probe.forwarded.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn a_first_request_sent_in_pieces_still_chooses_the_runtime() {
+        if ring_runtime().is_none() {
+            return;
+        }
+        let server = ShardServer::start(compio_conf());
+        for (code, offered) in [(LOCAL, 1), (TOKIO_FIRST, 1)] {
+            let mut client = server.connect();
+            client.set_nodelay(true).unwrap();
+            let mut encoded = BytesMut::new();
+            request(code, 1, b"").encode(&mut encoded).unwrap();
+            for piece in encoded.chunks(PROTOCOL_USIZE / 2) {
+                client.write_all(piece).unwrap();
+                thread::sleep(Duration::from_millis(20));
+            }
+
+            assert!(receive(&mut client).is_success());
+            assert_eq!(server.probe.offered.load(Ordering::SeqCst), offered);
+        }
     }
 
     #[test]
