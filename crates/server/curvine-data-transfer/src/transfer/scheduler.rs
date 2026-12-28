@@ -2682,6 +2682,7 @@ mod tests {
 
         impl MessageHandler for RejectUnsupported {
             type Error = FsError;
+            type CompioState = ();
 
             fn handle(&self, msg: &Message) -> FsResult<Message> {
                 let request: SubmitTaskRequest = msg.parse_header()?;
@@ -2999,6 +3000,7 @@ mod tests {
 
         impl MessageHandler for AcceptingWorker {
             type Error = FsError;
+            type CompioState = ();
 
             fn handle(&self, msg: &Message) -> FsResult<Message> {
                 Ok(MessageBuilder::success_with_header(
@@ -3149,6 +3151,7 @@ mod tests {
 
         impl MessageHandler for Worker {
             type Error = FsError;
+            type CompioState = ();
 
             fn handle(&self, msg: &Message) -> FsResult<Message> {
                 let _: SubmitTaskRequest = msg.parse_header()?;
