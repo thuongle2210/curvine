@@ -194,7 +194,15 @@ async fn serve_requests<M: MessageHandler>(
         let written = if response.not_empty() {
             let response = limit_response(response, settings.max_frame_size);
             let write = frame.write(&mut writer, response);
-            write_within(write, &socket, settings.timeout).await
+            write_within(write, &socket, settings.timeout)
+                .await
+                .map(|buffer| {
+                    // Only the shard's own buffers: one from elsewhere may be a
+                    // small part of a large allocation.
+                    if let Some(buffer) = buffer.filter(|_| on_shard) {
+                        io.recycle(buffer);
+                    }
+                })
         } else {
             Ok(())
         };
@@ -226,16 +234,17 @@ async fn discard_input<R: AsyncRead>(reader: &mut R) {
 }
 
 /// Give the peer `timeout` to take a response. Until then its read buffers count
-/// against the shard's budget, which other connections wait for.
+/// against the shard's budget, which other connections wait for. Returns the
+/// payload buffer of a response that was sent.
 async fn write_within(
     write: impl Future<Output = (IOResult<()>, Option<BytesMut>)>,
     socket: &TcpStream,
     timeout: Duration,
-) -> IOResult<()> {
+) -> IOResult<Option<BytesMut>> {
     let deadline = compio::time::sleep(timeout.min(MAX_WATCHDOG_PAUSE));
     futures::pin_mut!(write, deadline);
     match select(write, deadline).await {
-        Either::Left(((written, _), _)) => written,
+        Either::Left(((written, buffer), _)) => written.map(|()| buffer),
         Either::Right((_, write)) => {
             // Ends the write. It is awaited, so the kernel is done with the
             // buffers before they are released.
@@ -997,7 +1006,11 @@ mod tests {
         pending: Option<i64>,
         refuse_completion: bool,
         refuse_abort: bool,
+        held: Vec<BytesMut>,
     }
+
+    /// Answers with where the bytes of its read were.
+    const READ_ADDRESS: i8 = 19;
 
     struct ShardHandler(Arc<ShardProbe>);
 
@@ -1054,6 +1067,14 @@ mod tests {
                         let (offset, len) = FILE_RANGE;
                         let data = io.read_local_file(offset, len, len).await?;
                         msg.success_with_data(None, DataSlice::Buffer(data))
+                    }
+                    READ_ADDRESS => {
+                        // Takes a freed buffer's memory, so that the read does
+                        // not get the same address back by chance.
+                        state.held.push(BytesMut::with_capacity(FILE_RANGE.1));
+                        let data = io.read_local_file(0, FILE_RANGE.1, FILE_RANGE.1).await?;
+                        let address = BytesMut::from(&(data.as_ptr() as usize).to_le_bytes()[..]);
+                        msg.success_with_data(Some(address), DataSlice::Buffer(data))
                     }
                     READ_BUDGET => {
                         let data = io.read_local_file(0, BUDGET / 2, BUDGET).await?;
@@ -1389,6 +1410,28 @@ mod tests {
         assert!(call(&mut other, &request(ECHO, 4, b"")).is_success());
         let completed = server.probe.completed.lock().unwrap().clone();
         assert_eq!(completed, [true, true, false, true]);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn the_buffer_of_a_sent_response_is_read_into_again() {
+        if ring_runtime().is_none() {
+            return;
+        }
+        let path = temp_file(&vec![9; FILE_RANGE.1]);
+        let server = ShardServer::start(compio_conf());
+        let mut client = server.connect();
+        let attach = request(ATTACH, 1, path.to_str().unwrap().as_bytes());
+        assert!(call(&mut client, &attach).is_success());
+
+        let mut read = |req_id| {
+            let response = call(&mut client, &request(READ_ADDRESS, req_id, b""));
+            assert_eq!(response.data_len(), FILE_RANGE.1);
+            response.header.as_ref().unwrap().to_vec()
+        };
+        let first = read(2);
+        assert_eq!(read(3), first);
+        assert_eq!(read(4), first);
         std::fs::remove_file(path).unwrap();
     }
 }

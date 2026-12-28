@@ -95,8 +95,13 @@ impl CompioConnectionIo {
         self.held.replace(held);
 
         let _operation = self.reads.operation().await?;
+        // Nothing to read, as for a range in a sparse tail.
+        let buffer = match len {
+            0 => BytesMut::new(),
+            len => self.reads.buffer(len),
+        };
         let started = Instant::now();
-        let data = file.read_exact(offset, len).await;
+        let data = file.read_exact(offset, buffer, len).await;
         self.read_time.set(started.elapsed());
         data
     }
@@ -105,6 +110,11 @@ impl CompioConnectionIo {
     /// its wait for the shard's limits.
     pub fn last_read_time(&self) -> Duration {
         self.read_time.get()
+    }
+
+    /// Keep the buffer of a sent response for a later read on this shard.
+    pub(super) fn recycle(&self, buffer: BytesMut) {
+        self.reads.recycle(buffer);
     }
 
     /// Return the byte budget, once the response is sent or given up.

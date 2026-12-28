@@ -12,13 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Limits that the connections of one Compio shard share for their file reads.
+//! What the connections of one Compio shard share for their file reads: the
+//! limits, and buffers to read into again.
 
+use bytes::BytesMut;
 use curvine_io::{IOError, IOResult};
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
+
+/// The largest buffer a shard keeps for later reads, and how much it keeps in
+/// all. Kept buffers are not part of the byte budget.
+const MAX_SPARE_BUFFER: usize = 4 * 1024 * 1024;
+const MAX_SPARE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Reads in flight and bytes held by read buffers. Waiters are served in order,
 /// and a waiter that is dropped takes nothing.
@@ -26,6 +33,13 @@ pub(super) struct ReadAdmission {
     operations: Semaphore,
     bytes: Arc<Semaphore>,
     max_bytes: usize,
+    spare: RefCell<SpareBuffers>,
+}
+
+#[derive(Default)]
+struct SpareBuffers {
+    buffers: Vec<BytesMut>,
+    bytes: usize,
 }
 
 impl ReadAdmission {
@@ -34,6 +48,7 @@ impl ReadAdmission {
             operations: Semaphore::new(max_operations),
             bytes: Arc::new(Semaphore::new(max_bytes)),
             max_bytes,
+            spare: RefCell::default(),
         }
     }
 
@@ -62,6 +77,35 @@ impl ReadAdmission {
         permit.map_err(|_| IOError::create("read admission is closed"))
     }
 
+    /// An empty buffer for a read of `len` bytes: a kept one that is not much
+    /// larger than that, or a new one.
+    pub(super) fn buffer(&self, len: usize) -> BytesMut {
+        let mut spare = self.spare.borrow_mut();
+        // The latest first, as it is the most likely to be in the CPU cache.
+        let fits = |buffer: &BytesMut| (len..=len.saturating_mul(2)).contains(&buffer.capacity());
+        match spare.buffers.iter().rposition(fits) {
+            Some(index) => {
+                let buffer = spare.buffers.swap_remove(index);
+                spare.bytes -= buffer.capacity();
+                buffer
+            }
+            None => BytesMut::with_capacity(len),
+        }
+    }
+
+    /// Keep a buffer whose response has been sent, if there is room.
+    pub(super) fn recycle(&self, mut buffer: BytesMut) {
+        buffer.clear();
+        let capacity = buffer.capacity();
+        let mut spare = self.spare.borrow_mut();
+        if capacity == 0 || capacity > MAX_SPARE_BUFFER || spare.bytes + capacity > MAX_SPARE_BYTES
+        {
+            return;
+        }
+        spare.bytes += capacity;
+        spare.buffers.push(buffer);
+    }
+
     /// Take one of the in-flight reads.
     pub(super) async fn operation(&self) -> IOResult<SemaphorePermit<'_>> {
         let permit = self.operations.acquire().await;
@@ -71,9 +115,10 @@ impl ReadAdmission {
 
 #[cfg(test)]
 mod tests {
-    use super::ReadAdmission;
+    use super::{ReadAdmission, MAX_SPARE_BUFFER, MAX_SPARE_BYTES};
     use crate::server::compio_test_util::{ring_runtime, temp_file};
     use crate::server::CompioConnectionIo;
+    use bytes::BytesMut;
     use std::fs::File;
     use std::future::Future;
     use std::rc::Rc;
@@ -148,6 +193,40 @@ mod tests {
             assert!(error.to_string().contains("over the shard's budget"));
         });
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_recycled_buffer_serves_a_read_of_about_its_size() {
+        let reads = ReadAdmission::new(1, 1);
+        let mut first = reads.buffer(1000);
+        first.extend_from_slice(b"sent");
+        let address = first.as_ptr();
+        reads.recycle(first);
+
+        // Too large to lend to a small read, too small for a larger one.
+        assert_ne!(reads.buffer(100).as_ptr(), address);
+        assert_ne!(reads.buffer(1001).as_ptr(), address);
+        let again = reads.buffer(600);
+        assert_eq!((again.as_ptr(), again.len()), (address, 0));
+        // It is lent once.
+        assert_ne!(reads.buffer(1000).as_ptr(), address);
+    }
+
+    #[test]
+    fn the_kept_buffers_are_bounded() {
+        let reads = ReadAdmission::new(1, 1);
+        reads.recycle(BytesMut::with_capacity(MAX_SPARE_BUFFER + 1));
+        assert_eq!(reads.spare.borrow().bytes, 0);
+
+        for _ in 0..2 * MAX_SPARE_BYTES / MAX_SPARE_BUFFER {
+            reads.recycle(BytesMut::with_capacity(MAX_SPARE_BUFFER));
+        }
+        assert_eq!(reads.spare.borrow().bytes, MAX_SPARE_BYTES);
+        assert_eq!(reads.buffer(MAX_SPARE_BUFFER).capacity(), MAX_SPARE_BUFFER);
+        assert_eq!(
+            reads.spare.borrow().bytes,
+            MAX_SPARE_BYTES - MAX_SPARE_BUFFER
+        );
     }
 
     #[test]
